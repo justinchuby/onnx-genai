@@ -273,6 +273,7 @@ ORT_BACKED = frozenset(
         "nxrt-ort",
         "nxrt-ort-sys",
         "nxrt-server",
+        "nxrt-serving",
     }
 )
 
@@ -518,6 +519,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-runtime-config",
         "nxrt-scheduler",
         "nxrt-server",
+        "nxrt-serving",
         "nxrt-fancy-regex",
         "nxrt-llguidance",
         "nxrt-minijinja",
@@ -560,7 +562,9 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
             or (dep.startswith("nxrt-ep-") and dep.endswith("-plugin") and dep != "nxrt-ep-plugin")
         ):
             return True
-        if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
+        if package == "nxrt-serving" and dep in {"nxrt-server", "nxrt-cli", "nxrt-python", "nxrt"}:
+            return True
+        if package in {"nxrt-server", "nxrt-serving"} and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
             return True
         if package == "nxrt-model-io" and dep in {
             "nxrt-cuda-memory", "nxrt-cuda-version-guard", "cudarc"
@@ -3348,6 +3352,27 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-cuda-memory")},
             1,
             ["nxrt-server", "nxrt-cuda-memory"],
+        ),
+        (
+            "verify rejects serving reaching up to HTTP",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-serving", "dependencies", "nxrt-server")},
+            1,
+            ["nxrt-serving", "nxrt-server"],
+        ),
+        (
+            "verify rejects direct serving access to the loader",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-serving", "dependencies", "nxrt-loader")},
+            1,
+            ["nxrt-serving", "nxrt-loader"],
+        ),
+        (
+            "verify rejects general runtime depending on serving",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-serving")},
+            1,
+            ["nxrt-session", "nxrt-serving"],
         ),
         (
             "verify rejects CUDA runtime discovery in Model I/O",

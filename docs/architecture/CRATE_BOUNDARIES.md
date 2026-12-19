@@ -21,7 +21,7 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   runtime interop owned by `nxrt-cuda-memory`.
 - `nxrt-loader` reads physical containers; `nxrt-model-io` interprets GGUF and
   PEFT adapter factors. The pipeline binds those normalized factors to graph
-  targets and retains their memory leases. HTTP cache code owns access to
+  targets and retains their memory leases. The serving cache owns access to
   cached files. Model I/O selects GGUF roles and complete shard groups from
   an admitted catalog, verifies headers when the cache opens its files, and
   validates changes to complete companion roles. The cache owns immutable
@@ -79,12 +79,16 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   remains a separate deployment artifact.
 - Resource limits remain coarse admission/allocation controls. Moving contracts
   never adds accounting for ordinary wrappers, elements or kernel calls.
-- HTTP code maps requests and applies serving policy. Shared media codecs
-  belong to `nxrt-preprocess`; device-limit transactions and pool lifetimes
-  belong to the engine's memory authority.
+- `nxrt-serving` hosts engine owners and exposes the same scheduling, session
+  placement, model lifecycle, catalog and request preparation APIs to all
+  transports. `nxrt-server` maps HTTP, SSE and WebSocket requests, authentication,
+  connection lifetimes and wire errors to these APIs. The serving library must
+  not depend on the HTTP service, CLI, Python bindings or Rust facade.
+- Shared media codecs belong to `nxrt-preprocess`. Device-limit transactions
+  and pool lifetimes belong to the engine's memory authority.
 - Metadata owns tool envelope syntax and grammar source. Engine links each
-  standalone argument document and compiles the grammar; HTTP decides when
-  the request calls for a forced tool constraint.
+  standalone argument document and compiles the grammar. Serving resolves
+  tool selection and output constraints before submitting a turn.
 
 ## Retained boundaries
 
@@ -100,7 +104,7 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 | Metadata, Preprocess, Mobius | Canonical workflow semantics, request preprocessing and graph construction have distinct responsibilities. |
 | KV and Scheduler | Storage/ownership and admission/preemption policy remain separately usable. |
 | ComfyUI importer | Offline conversion of external workflows to canonical native metadata. |
-| Engine, Server, CLI, Router, Rust facade | Execution orchestration and deployment interfaces. Do not split Engine/Server by line count or route directory alone. Router is a standalone service. |
+| Engine, Serving, Server, CLI, Router, Rust facade | Execution orchestration and deployment interfaces. Do not split Engine/Server by line count or route directory alone. Router is a standalone service. |
 | C/Python bindings and DLPack | Foreign ownership, ABI and packaging boundaries. |
 | Runtime configuration and CUDA version guard | Shared cold runtime policy and build-time feature diagnostics. Manual benchmark configuration belongs to its harness instead. |
 | Tracer, Hostmon, Protocol trace, Bench, xtask | Runtime observability, contention diagnosis, independent protocol replay, measurements and repository automation. |
@@ -180,6 +184,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-runtime-config`](../../crates/nxrt-runtime-config/Cargo.toml) | Typed, process-wide runtime environment configuration for nxrt |
 | [`nxrt-scheduler`](../../crates/nxrt-scheduler/Cargo.toml) | Continuous batching and preemption scheduler for LLM inference |
 | [`nxrt-server`](../../crates/nxrt-server/Cargo.toml) | OpenAI-compatible HTTP server for nxrt |
+| [`nxrt-serving`](../../crates/nxrt-serving/Cargo.toml) | Transport-independent model hosting, scheduling and generation for nxrt |
 | [`nxrt-symphonia-isomp4`](../../crates/nxrt-symphonia-isomp4/Cargo.toml) | Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation |
 | [`nxrt-symphonia-mkv`](../../crates/nxrt-symphonia-mkv/Cargo.toml) | Maintained Symphonia Matroska reader with explicit bounded Opus presentation |
 | [`nxrt-symphonia-ogg`](../../crates/nxrt-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |

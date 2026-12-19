@@ -222,6 +222,7 @@ jobs:
           publish_crate nxrt-mobius
           publish_crate nxrt-ort
           publish_crate nxrt-engine
+          publish_crate nxrt-serving
           publish_crate nxrt
           publish_crate nxrt-server
 

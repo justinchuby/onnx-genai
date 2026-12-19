@@ -1,6 +1,6 @@
 //! Native Jina/TEI reranking over declared text/image-pair workflows.
 use super::*;
-use nxrt_engine::ranking::{PreparedRerankingPair, RerankingInput};
+use nxrt_serving::ranking::{Item, Ranking};
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
@@ -17,10 +17,6 @@ pub(crate) struct RerankRequest {
     top_n: Option<usize>,
     #[serde(default)]
     return_text: bool,
-}
-struct Item {
-    text: String,
-    images: Vec<String>,
 }
 fn item(item: Value, field: &str) -> Result<Item, ApiError> {
     if let Value::String(text) = item {
@@ -82,10 +78,10 @@ pub(crate) async fn rerank(
             "documents or texts must provide a nonempty reranking input array",
         )
     })?;
-    if documents.is_empty() || documents.len() > state.config.max_rerank_documents.get() {
+    if documents.is_empty() || documents.len() > state.runtime.config.max_rerank_documents.get() {
         return Err(ApiError::invalid_request(format!(
             "documents/texts must contain 1..={} items; split larger requests or raise --max-rerank-documents",
-            state.config.max_rerank_documents
+            state.runtime.config.max_rerank_documents
         )));
     }
     let query = item(request.query, "query")?;
@@ -95,97 +91,17 @@ pub(crate) async fn rerank(
         .map(|(index, value)| item(value, &format!("documents[{index}]")))
         .collect::<Result<Vec<_>, _>>()?;
     let handle = resolve_model(&state.registry, &request.model).await?;
-    let contract=handle.engine.reranking.as_deref().ok_or_else(||ApiError::invalid_request(format!("model '{}' declares no reranking profile; load a package with a pair-scoring workflow and profiles.<name>.outputs.score",handle.id)))?;
-    // Admit all image positions before any remote fetch or engine submission.
-    for (index, document) in documents.iter().enumerate() {
-        contract
-            .admit_images(query.images.len(), document.images.len())
-            .map_err(|error| {
-                ApiError::invalid_request(format!(
-                    "documents[{index}] could not be prepared for reranking: {error}"
-                ))
-            })?;
-    }
-    let mut media = crate::media_input::MediaRequest::new(
-        state.config.max_rerank_media_bytes,
-        "--max-rerank-media-bytes",
-        nxrt_preprocess::audio::AudioDecodeLimits {
-            mp4_packet_staging: nxrt_preprocess::audio::Mp4PacketStagingLimit::APPLICATION_POLICY,
-            max_decoded_bytes: state.config.max_decoded_audio_bytes,
-        },
-    );
-    let query_images = media
-        .load(
-            nxrt_metadata::EncodedMediaKind::Image,
-            &query.images,
-            "query.image",
-        )
-        .await?;
-    let mut document_images = Vec::with_capacity(documents.len());
-    for (index, document) in documents.iter().enumerate() {
-        document_images.push(
-            media
-                .load(
-                    nxrt_metadata::EncodedMediaKind::Image,
-                    &document.images,
-                    &format!("documents[{index}].image"),
-                )
-                .await?,
-        );
-    }
-    let limit = state
-        .config
-        .max_rerank_input_tokens
-        .get()
-        .min(handle.model_max_context.unwrap_or(usize::MAX));
-    let limit=std::num::NonZeroUsize::new(limit).ok_or_else(||ApiError::internal("reranking resolved a zero input budget; repair model context metadata or server limits"))?;
-    // Validate every pair before submitting any model work. Each execution owns
-    // one ordinary driver permit, so cancellation never strands queued pairs.
-    let pairs = documents
-        .iter()
-        .enumerate()
-        .map(|(index, document)| {
-            PreparedRerankingPair::prepare(
-                &handle.tokenizer,
-                contract,
-                RerankingInput {
-                    text: &query.text,
-                    images: &query_images,
-                },
-                RerankingInput {
-                    text: &document.text,
-                    images: &document_images[index],
-                },
-                limit,
-            )
-            .map_err(|err| {
-                ApiError::invalid_request(format!(
-                    "documents[{index}] could not be prepared for reranking: {err:#}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut ranked = Vec::with_capacity(pairs.len());
-    let mut prompt_tokens = 0usize;
-    for (index, pair) in pairs.into_iter().enumerate() {
-        let score = handle
-            .engine
-            .score_pair(pair)
-            .await
-            .map_err(map_generate_submit_error)?;
-        prompt_tokens = prompt_tokens
-            .checked_add(score.prompt_tokens)
-            .ok_or_else(|| {
-                ApiError::internal("reranking token count overflow; split the document request")
-            })?;
-        ranked.push((index, score.probability));
-    }
-    ranked.sort_by(|(left_index, left), (right_index, right)| {
-        right
-            .total_cmp(left)
-            .then_with(|| left_index.cmp(right_index))
-    });
-    ranked.truncate(request.top_n.unwrap_or(ranked.len()));
+    let Ranking {
+        ranked,
+        prompt_tokens,
+    } = nxrt_serving::ranking::rerank(
+        &handle,
+        &state.runtime.config,
+        &query,
+        &documents,
+        request.top_n,
+    )
+    .await?;
     let rows = ranked
         .into_iter()
         .map(|(index, score)| {

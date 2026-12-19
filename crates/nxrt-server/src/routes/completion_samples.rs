@@ -105,7 +105,7 @@ pub(super) async fn serve(
     let count = CompletionCount::select(&body)?;
     body.remove("n");
     body.remove("n_cmpl");
-    if state.config.speculative_aliases {
+    if state.runtime.config.speculative_aliases {
         let exact_model_registered = body
             .get("model")
             .and_then(Value::as_str)
@@ -140,7 +140,7 @@ pub(super) async fn serve(
     } else {
         Vec::new()
     }));
-    let limit = state.config.max_completion_prompts.get();
+    let limit = state.runtime.config.max_completion_prompts.get();
     if count.get() > limit {
         return Err(ApiError::invalid_request(format!(
             "n_cmpl/n={} exceeds max_completion_prompts={limit} sample-item limit; reduce n or raise that coarse limit",
@@ -154,7 +154,7 @@ pub(super) async fn serve(
             )
         })?;
         let super::prompt::PromptBatch { first, rest } =
-            super::prompt::PromptBatch::parse(prompt, state.config.max_completion_prompts)?;
+            super::prompt::PromptBatch::parse(prompt, state.runtime.config.max_completion_prompts)?;
         std::iter::once(first)
             .chain(rest)
             .map(Some)

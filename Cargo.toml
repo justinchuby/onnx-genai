@@ -23,6 +23,7 @@ members = [
     "crates/nxrt-toktrie-hf-tokenizers",
     "crates/nxrt-ort",
     "crates/nxrt-model-io",
+    "crates/nxrt-serving",
     "crates/nxrt-server",
     "crates/nxrt-router",
     "crates/nxrt-bench",
@@ -112,6 +113,7 @@ default-members = [
     "crates/nxrt-engine",
     "crates/nxrt-ort",
     "crates/nxrt-model-io",
+    "crates/nxrt-serving",
     "crates/nxrt-server",
     "crates/nxrt-router",
     "crates/nxrt-bench",
@@ -232,6 +234,7 @@ nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.8" }
 nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.8" }
 nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.8" }
 nxrt-genai-capi = { path = "crates/nxrt-genai-capi", version = "=0.1.0-dev.8" }
+nxrt-serving = { path = "crates/nxrt-serving", version = "=0.1.0-dev.8", default-features = false }
 nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.8" }
 # ORT 2.0 runtime layer (new)
 nxrt-ir = { path = "crates/nxrt-ir", version = "=0.1.0-dev.8" }

@@ -2511,6 +2511,7 @@ name = "nxrt"
 version = "0.1.0-dev.8"
 dependencies = [
  "anyhow",
+ "axum",
  "nxrt-comfyui-config",
  "nxrt-engine",
  "nxrt-kv",
@@ -2519,7 +2520,9 @@ dependencies = [
  "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-scheduler",
+ "nxrt-serving",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3472,7 +3475,6 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
- "cap-std",
  "clap",
  "futures-util",
  "getrandom 0.3.4",
@@ -3480,8 +3482,51 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
- "libc",
  "nxrt-apple-placement",
+ "nxrt-engine",
+ "nxrt-fancy-regex",
+ "nxrt-loader",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
+ "nxrt-metadata",
+ "nxrt-model-io",
+ "nxrt-ort",
+ "nxrt-preprocess",
+ "nxrt-scheduler",
+ "nxrt-serving",
+ "prost",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "nxrt-serving"
+version = "0.1.0-dev.8"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "cap-std",
+ "futures-util",
+ "getrandom 0.3.4",
+ "half",
+ "image",
+ "libc",
  "nxrt-engine",
  "nxrt-fancy-regex",
  "nxrt-loader",
@@ -3501,17 +3546,14 @@ dependencies = [
  "serde_path_to_error",
  "serde_yaml",
  "sha2",
- "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tokio",
  "tokio-stream",
- "tokio-tungstenite",
  "toml 0.8.23",
  "tower",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

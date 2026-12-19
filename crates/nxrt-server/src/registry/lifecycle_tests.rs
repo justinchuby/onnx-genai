@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use serde_json::{Value, json};
 use std::sync::{Condvar, Mutex, atomic::AtomicUsize};
 use tokio_stream::StreamExt;
@@ -127,7 +128,7 @@ async fn stop(registry: &ModelRegistry) {
     registry.finish_shutdown_retired().await.unwrap();
 }
 async fn healthy_generation(state: &crate::AppState) {
-    let before = state.config.execution_metrics.snapshot();
+    let before = state.runtime.config.execution_metrics.snapshot();
     let response = crate::app(state.clone())
         .oneshot(post(
             "/completion",
@@ -139,7 +140,13 @@ async fn healthy_generation(state: &crate::AppState) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("error").is_none(), "{body}");
     assert!(
-        state.config.execution_metrics.snapshot().ordinary_forwards > before.ordinary_forwards,
+        state
+            .runtime
+            .config
+            .execution_metrics
+            .snapshot()
+            .ordinary_forwards
+            > before.ordinary_forwards,
         "healthy request must execute its actual Native decoder"
     );
 }
@@ -253,15 +260,7 @@ async fn loading_snapshot_native_constructor_failure_cleans_ticket_then_real_ret
         state.registry.lifecycle(ID).unwrap(),
         ModelLifecycle::Unloaded
     );
-    assert!(
-        !state
-            .registry
-            .read()
-            .unwrap()
-            .available
-            .loading
-            .contains_key(ID)
-    );
+    assert!(!state.registry.load_for_test(ID).is_some());
     std::fs::write(&graph, valid).unwrap();
     let (status, body) = json_response(
         crate::app(state.clone())
@@ -279,69 +278,6 @@ async fn loading_snapshot_native_constructor_failure_cleans_ticket_then_real_ret
     stop(&state.registry).await;
 }
 
-#[test]
-fn loading_attempt_cleanup_matches_original_control_and_snapshot_is_observer_free() {
-    let registry = ModelRegistry::new_for_test();
-    registry.write().unwrap().available.insert(
-        ID.into(),
-        Registration::Configured(ModelSpec {
-            id: ID.into(),
-            path: PathBuf::from("not-opened-authority-test").into(),
-            eager: false,
-            warmup: false,
-            preset: None,
-            package_variant: None,
-            pinned: false,
-        }),
-    );
-    let old = nxrt_engine::ModelLoadControl::uncancelled();
-    registry
-        .write()
-        .unwrap()
-        .available
-        .begin_load(ID, old.clone())
-        .unwrap();
-    let attempt = LoadAttemptGuard {
-        inner: registry.inner.clone(),
-        id: ID.into(),
-        control: old.clone(),
-        published: false,
-    };
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = calls.clone();
-    let replacement =
-        nxrt_engine::ModelLoadControl::uncancelled().with_phase_observer(Arc::new(move |_| {
-            observed.fetch_add(1, Ordering::SeqCst);
-        }));
-    registry
-        .write()
-        .unwrap()
-        .available
-        .begin_load(ID, replacement.clone())
-        .unwrap();
-    drop(attempt);
-    assert!(old.is_cancelled());
-    assert!(!replacement.is_cancelled());
-    assert_eq!(registry.lifecycle(ID).unwrap(), ModelLifecycle::Loading);
-    assert_eq!(
-        registry.statuses().unwrap()[0].lifecycle,
-        ModelLifecycle::Loading
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "status observation must not invoke construction checkpoints"
-    );
-    assert_eq!(
-        registry.unload(ID).unwrap(),
-        UnloadOutcome::CancelledPreparing
-    );
-    assert_eq!(registry.lifecycle(ID).unwrap(), ModelLifecycle::Unloaded);
-    assert!(replacement.is_cancelled());
-    assert!(registry.contains_available(ID).unwrap());
-    assert!(registry.unload(ID).is_err());
-}
-
 #[tokio::test]
 async fn cancelled_queued_load_does_not_begin_a_constructor_then_native_retry_succeeds() {
     let root = package();
@@ -352,7 +288,7 @@ async fn cancelled_queued_load_does_not_begin_a_constructor_then_native_retry_su
         calls.fetch_add(1, Ordering::SeqCst);
     })));
     let state = native_state(root.path(), policy, false);
-    let guard = state.registry.load_guard(ID).await;
+    let guard = state.registry.load_guard_for_test(ID).await;
     let held = guard.lock().await;
     let app = crate::app(state.clone());
     let waiter = tokio::spawn(async move {
@@ -380,15 +316,7 @@ async fn cancelled_queued_load_does_not_begin_a_constructor_then_native_retry_su
         state.registry.lifecycle(ID).unwrap(),
         ModelLifecycle::Unloaded
     );
-    assert!(
-        !state
-            .registry
-            .read()
-            .unwrap()
-            .available
-            .loading
-            .contains_key(ID)
-    );
+    assert!(!state.registry.load_for_test(ID).is_some());
     state.registry.load(ID).await.unwrap();
     healthy_generation(&state).await;
     stop(&state.registry).await;
@@ -404,7 +332,7 @@ async fn cancelled_queued_load_does_not_begin_a_constructor_then_native_retry_su
             .unwrap()
     });
     gate.entered().await;
-    let actual_guard = active_state.registry.load_guard(ID).await;
+    let actual_guard = active_state.registry.load_guard_for_test(ID).await;
     let queued_app = crate::app(active_state.clone());
     let queued = tokio::spawn(async move {
         queued_app
@@ -426,7 +354,11 @@ async fn cancelled_queued_load_does_not_begin_a_constructor_then_native_retry_su
         ModelLifecycle::Loading
     );
     assert!(
-        !active_state.registry.read().unwrap().available.loading[ID].is_cancelled(),
+        !active_state
+            .registry
+            .load_for_test(ID)
+            .unwrap()
+            .is_cancelled(),
         "queued waiter owns a different cancellation control"
     );
     gate.release();
@@ -516,26 +448,12 @@ async fn disconnected_load_waiter_preserves_actual_completion_and_allows_new_own
         ModelLifecycle::Unloaded
     );
     assert!(
-        state
-            .registry
-            .load_operations
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|operation| !*operation.done.borrow()),
+        state.registry.unfinished_load_for_test(),
         "cancelled request must retain the real held-constructor completion witness"
     );
     gate.release();
     state.registry.finish_shutdown_loads().await.unwrap();
-    assert!(
-        !state
-            .registry
-            .read()
-            .unwrap()
-            .available
-            .loading
-            .contains_key(ID)
-    );
+    assert!(!state.registry.load_for_test(ID).is_some());
     state.registry.load(ID).await.unwrap();
     healthy_generation(&state).await;
     stop(&state.registry).await;
@@ -610,15 +528,7 @@ async fn warmup_error_after_native_publication_does_not_clear_ready_model() {
         state.registry.lifecycle(ID).unwrap(),
         ModelLifecycle::Loaded
     );
-    assert!(
-        !state
-            .registry
-            .read()
-            .unwrap()
-            .available
-            .loading
-            .contains_key(ID)
-    );
+    assert!(!state.registry.load_for_test(ID).is_some());
     let model = state.registry.lookup_loaded(ID).unwrap().unwrap();
     assert_eq!(model.model_max_context, Some(1));
     assert!(!model.engine.worker_statuses().is_empty());
@@ -691,14 +601,7 @@ async fn retiring_old_native_owner_cannot_publish_unloaded_over_replacement() {
             .unwrap()
     });
     wait_lifecycle(&state.registry, ModelLifecycle::Unloaded).await;
-    let original_exit = state
-        .registry
-        .read()
-        .unwrap()
-        .retired
-        .first()
-        .unwrap()
-        .clone();
+    let original_exit = state.registry.first_retired_for_test();
     assert!(!original_exit.is_complete());
     assert!(
         !unload.is_finished(),

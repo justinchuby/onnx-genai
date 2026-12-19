@@ -300,7 +300,7 @@ pub struct ServeArgs {
     /// budget thinking and emit no answer. Setting this gives the operator a
     /// floor without overriding clients that do ask. Unset leaves the model's
     /// own default in place. Falls back to ONNX_GENAI_DEFAULT_REASONING_EFFORT.
-    #[arg(long, env = "ONNX_GENAI_DEFAULT_REASONING_EFFORT", value_enum)]
+    #[arg(long, env = "ONNX_GENAI_DEFAULT_REASONING_EFFORT")]
     pub default_reasoning_effort: Option<ReasoningEffort>,
     /// Default thinking token budget: -1 unrestricted, 0 immediate close, N>0 limited.
     #[arg(
@@ -726,8 +726,7 @@ pub(crate) async fn prepare_serve(
             alias,
             preset_path: args.source.models_preset,
             output_mode,
-            #[cfg(test)]
-            hub: None,
+            ..Default::default()
         },
         &options,
     )

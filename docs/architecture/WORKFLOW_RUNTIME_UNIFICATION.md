@@ -476,7 +476,7 @@ touched, so a reviewer can check the claim rather than take it.
   is `pub(crate) pipeline::WorkflowRuntime`, held by `Engine`.
 - `Engine::from_dir` resolves the package shape itself, so no caller runs
   `PipelineModelDirectory::load_if_declared` and picks a constructor.
-- `crates/nxrt-server/src/driver.rs`: one `DriverCommand::Generate`
+- `crates/nxrt-serving/src/driver/worker_loop.rs`: one `DriverCommand::Generate`
   carrying an optional session and optional bound tensors, one
   `run_generation`, and one `run_engine_driver` whose only question is whether
   the decode path reports it can batch — a capability, not a package kind.

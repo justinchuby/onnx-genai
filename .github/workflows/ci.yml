@@ -788,8 +788,8 @@ jobs:
       - name: Check the native backend compiles
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
-          -p nxrt-engine -p nxrt-server
-          --features nxrt-engine/native-backend,nxrt-server/native-backend
+          -p nxrt-engine -p nxrt-serving -p nxrt-server
+          --features nxrt-engine/native-backend,nxrt-serving/native-backend,nxrt-server/native-backend
           -- -D warnings
 
       # The mirror image of the step above, and the other half of the same hole.
@@ -801,8 +801,8 @@ jobs:
       # no longer true: it selects `cargo-args lint`, which includes both. The
       # reason to keep this step is now a different one -- with `resolver = "2"`
       # features unify across every package selected in a single invocation, so
-      # the 55-package `lint` run can turn features on for engine/server that
-      # neither crate enables by itself. Naming the two in isolation is the only
+      # the workspace lint run can enable features outside the normal engine,
+      # serving and server defaults. Selecting these crates together is one
       # way to lint the default resolve that ships.
       #
       # So the *default* configuration of both crates was compiled by
@@ -818,7 +818,7 @@ jobs:
       - name: Check the default features compile clean
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
-          -p nxrt-engine -p nxrt-server
+          -p nxrt-engine -p nxrt-serving -p nxrt-server
           -- -D warnings
 
       # Preserve exact refusal evidence without uploading source staging or
@@ -1367,12 +1367,12 @@ jobs:
       #
       # `nxrt-cli/native-cuda` pulls in `nxrt-server/native-cuda`
       # transitively, but `-D warnings` is only enforced for packages named
-      # with `-p`, so the server is listed explicitly.
-      - name: Clippy nxrt-cli and nxrt-server with native CUDA
+      # with `-p`, so both serving crates are listed explicitly.
+      - name: Clippy CLI and serving crates with native CUDA
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
-          -p nxrt-cli -p nxrt-server
-          --features nxrt-cli/native-cuda,nxrt-server/native-cuda
+          -p nxrt-cli -p nxrt-serving -p nxrt-server
+          --features nxrt-cli/native-cuda,nxrt-serving/native-cuda,nxrt-server/native-cuda
           --all-targets -- -D warnings
 
   cuda-compile-linux:

@@ -948,7 +948,7 @@ recreated; it is not silently rebound to a healthy worker.
 ### 4.2 The routing lease
 
 ✅ **Shipped (Phase 2).** The lease described below exists as
-`crates/nxrt-server/src/lease.rs`: `SessionLeases`, a sharded map of
+`crates/nxrt-serving/src/lease.rs`: `SessionLeases`, a sharded map of
 `ModelSessionPlacement`, owned by the `SessionRegistry` — the one routing-layer
 map of client id → conversation, shared by every loaded model — and acquired
 through `SessionRegistry::acquire` before any command is built. `SessionLeaseGuard` is the RAII half, and it is `#[must_use]`. The
@@ -1321,7 +1321,7 @@ separate contracts; see [Native session state](../NATIVE_SESSION_STATE.md).
 
 The server maps client `X-Session-Id` strings to conversations through
 `SessionRegistry`, an `Arc<Mutex<SessionRegistryInner>>` with its own LRU
-(`crates/nxrt-server/src/session.rs:11-20`,
+(`crates/nxrt-serving/src/session.rs`,
 `routes/completions.rs:1310-1340`). That map is already thread-safe and already
 handles the create race explicitly with `SessionClaim::{Existing, Claimed}`, a
 loser closing the session it opened rather than leaking it
@@ -2204,7 +2204,7 @@ The gate is §12.2's `W = 1` bit-identity requirement against the pre-migration
 driver, which is unconditional at `W = 1` and therefore a real gate.
 
 ✅ **Landed: the routing lease itself, and the refusal it makes reachable.**
-`crates/nxrt-server/src/lease.rs` holds `SessionLeases` (a sharded map
+`crates/nxrt-serving/src/lease.rs` holds `SessionLeases` (a sharded map
 keyed by `ModelSessionPlacement`) and the `#[must_use]` RAII `SessionLeaseGuard`.
 The `SessionRegistry` owns the one map, because §4.2 requires it be readable
 before a command exists and §5.1 requires the same map answer for every loaded

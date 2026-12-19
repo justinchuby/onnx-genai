@@ -841,7 +841,7 @@ async fn speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued
         "worker cannot join while its admitted PCM turn is held"
     );
     assert!(
-        handle.engine.workers.reserve_stateless_turn().is_err(),
+        handle.engine.test_workers().reserve_stateless_turn().is_err(),
         "shutdown must withdraw new admission"
     );
     drop(release);

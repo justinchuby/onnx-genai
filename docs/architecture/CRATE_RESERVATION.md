@@ -147,6 +147,12 @@ No crate/wheel publication is authorized by adding these packages. Scoped
 verification and outstanding compiler/runtime boundaries are recorded in
 [the foundation evidence](../validation/2026-11-29-contextual-regex-foundation/README.md).
 
+## Serving library
+
+`nxrt-serving` contains the transport-independent runtime. Its release follows
+`nxrt-engine` and precedes the HTTP adapter `nxrt-server`. This Rust library
+uses the workspace version and has no separate CLI or Python wheel.
+
 ## Canonical Python surface
 
 `nxrt-python` owns the single `nxrt` distribution: inference sessions,
