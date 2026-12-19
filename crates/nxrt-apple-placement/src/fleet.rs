@@ -2,6 +2,7 @@
 //! weight budget a second time on each model's independent local ranking.
 use super::ApplePlacement;
 use anyhow::{Context, Result, ensure};
+use nxrt_engine::engine::PipelineScope;
 use nxrt_engine::{EngineConfig, NativeDecodeDevice, NativePluginHostResources};
 use nxrt_ep_ane::prefill::RegionEstimate;
 use serde::{Deserialize, Serialize};
@@ -65,7 +66,7 @@ pub enum Route {
     DynamicDrift,
     Pipeline {
         #[serde(default)]
-        prefill_only: bool,
+        scope: PipelineScope,
         cut: NonZeroUsize,
         regions: Regions,
     },
@@ -188,7 +189,7 @@ impl FleetPlan {
                         && matches!(
                             m.route,
                             Route::Pipeline {
-                                prefill_only: false,
+                                scope: PipelineScope::All,
                                 ..
                             }
                         ),
@@ -208,15 +209,11 @@ impl FleetPlan {
                     m.id
                 );
             }
-            if let Route::Pipeline {
-                regions,
-                prefill_only,
-                ..
-            } = &m.route
-            {
+            if let Route::Pipeline { regions, scope, .. } = &m.route {
                 ensure!(
-                    !prefill_only || m.prompt_rows.get() > 1,
-                    "prefill pipeline '{}' needs a multi-row calibration prompt. Re-run --serve-plan",
+                    *scope == PipelineScope::All
+                        || (m.prompt_rows.get() > 1 && scope.accepts(m.prompt_rows.get())),
+                    "prefill pipeline '{}' needs a multi-row calibration prompt matching {scope:?}. Re-run --serve-plan",
                     m.id
                 );
                 ensure!(
@@ -430,7 +427,7 @@ impl FleetPlan {
                 Arc::make_mut(&mut primary).siblings = shared.clone();
                 let owner = primary.assigned.clone();
                 let mut pipeline = nxrt_engine::engine::FixedPipeline::new(*cut, primary, false);
-                pipeline.prefill_only = true;
+                pipeline.scope = PipelineScope::Prefill;
                 for branch in prefixes {
                     let mut other = policy(&branch.regions, false, false);
                     let p = Arc::make_mut(&mut other);
@@ -448,16 +445,16 @@ impl FleetPlan {
             Route::Pipeline {
                 cut,
                 regions,
-                prefill_only,
+                scope,
             } => {
                 let mut pipeline = nxrt_engine::engine::FixedPipeline::new(
                     *cut,
-                    policy(regions, !prefill_only, false),
+                    policy(regions, scope.accepts(1), false),
                     false,
                 );
-                pipeline.prefill_only = *prefill_only;
+                pipeline.scope = *scope;
                 config.fixed_pipeline = Some(pipeline);
-                if *prefill_only {
+                if !scope.accepts(1) {
                     "prefill_pipeline"
                 } else {
                     "pipeline"
@@ -667,13 +664,13 @@ mod tests {
         plan.models[0].ane_linear = false;
         let cut = NonZeroUsize::new(3).unwrap();
         plan.models[0].route = Route::Pipeline {
-            prefill_only: false,
+            scope: PipelineScope::All,
             cut,
             regions: Regions(vec![]),
         };
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::Pipeline {
-            prefill_only: false,
+            scope: PipelineScope::All,
             cut,
             regions: Regions(vec![(1, NonZeroUsize::new(10).unwrap())]),
         };
@@ -688,8 +685,8 @@ mod tests {
         plan.configure("local", path, &mut pipeline)?;
         assert!(pipeline.gguf_import.fixed_attention);
         assert_eq!(pipeline.fixed_pipeline.unwrap().cut, cut);
-        if let Route::Pipeline { prefill_only, .. } = &mut plan.models[0].route {
-            *prefill_only = true;
+        if let Route::Pipeline { scope, .. } = &mut plan.models[0].route {
+            *scope = PipelineScope::Prefill;
         }
         assert!(plan.validate().is_err());
         plan.models[0].decode_pair_us = None;
@@ -698,7 +695,21 @@ mod tests {
         plan.models[0].prompt_rows = NonZeroUsize::new(2).unwrap();
         let mut prompt = base.clone();
         plan.configure("local", path, &mut prompt)?;
-        assert!(prompt.fixed_pipeline.unwrap().prefill_only);
+        assert_eq!(prompt.fixed_pipeline.unwrap().scope, PipelineScope::Prefill);
+        if let Route::Pipeline { scope, .. } = &mut plan.models[0].route {
+            *scope = PipelineScope::Exact(NonZeroUsize::new(4).unwrap());
+        }
+        assert!(plan.validate().is_err());
+        plan.models[0].prompt_rows = NonZeroUsize::new(4).unwrap();
+        let mut exact = base.clone();
+        let wire = serde_json::to_value(&plan)?;
+        assert_eq!(wire["models"][0]["route"]["pipeline"]["scope"]["exact"], 4);
+        let loaded: FleetPlan = serde_json::from_value(wire)?;
+        loaded.configure("local", path, &mut exact)?;
+        assert_eq!(
+            exact.fixed_pipeline.unwrap().scope,
+            PipelineScope::Exact(plan.models[0].prompt_rows)
+        );
         plan.models[0].workers = None;
         assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());
@@ -807,7 +818,10 @@ mod tests {
             2
         );
         assert!(guarded.host_prefill.is_none());
-        assert!(guarded.fixed_pipeline.unwrap().prefill_only);
+        assert_eq!(
+            guarded.fixed_pipeline.unwrap().scope,
+            PipelineScope::Prefill
+        );
         assert!(Arc::ptr_eq(
             &guarded.prefill_load.unwrap().load,
             &primary.load

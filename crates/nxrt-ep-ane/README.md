@@ -858,7 +858,7 @@ and Drift suffix. The next single row uses the original whole decoder,
 which appends to the same fixed KV allocations. No session transfer or
 KV reconstruction is needed. This is a row-count policy. Single-token
 prompts use whole Drift too. Only multi-row work earns ANE savings in
-the residency calculation. The exported pipeline has `prefill_only=true`
+the residency calculation. The exported pipeline has `"scope":"prefill"`
 and cannot use decode pairing. Calibrate with at least two prompt tokens.
 
 Cuts require distinct positive boundaries within each phase, positive decode steps and
@@ -2459,15 +2459,40 @@ cuts through two Native workers with a shared program pool. For multi-row
 prompts it also prices each prefill-only cut on its own optimized graph,
 even if the mixed decode path failed the token comparison. Each candidate
 needs funded regions. Prefill-only workers keep all single-row forwards
-on whole Drift and skip decode pairing. Each replica round includes
-`prefill_only` and per-request `timings` in prompt order. Prefill includes
-reset and first-token selection. Decode covers the remaining steps.
+on whole Drift and skip decode pairing. If the two prompts have distinct
+multi-row lengths, the probe also tests splitting only the longer one.
+A pipeline scope of `"all"` splits both phases, `"prefill"` splits every
+multi-row call and `{"exact":460}` splits only 460-row calls. The exact
+length must match the calibrated prompt length. Other sizes use the
+whole decoder. Regenerate pipeline plans that used `prefill_only`.
+Each replica round includes `scope` and per-request `timings` in prompt
+order. Prefill includes reset and first-token selection. Decode covers
+the remaining steps.
 Both token sequences and the whole and split forward counts for each
-worker must match the candidate's contract. A replay failure stops export. The `deployment` result compares these pair medians against
+worker must match the candidate's contract. A replay failure stops export.
+The `deployment` result compares these pair medians against
 the faster of one and two whole Drift workers using the same gain margin.
 Timing excludes HTTP and queueing. Only the final line after successful
 completion is the selected plan. A conflicting explicit `--parallel`
 is rejected. Older plans without `workers` retain server defaults.
+
+A Qwen2.5 1.5B GGUF HTTP replay on M5 Ultra used two workers, eight CPU
+threads, 512 context positions and simultaneous 460- and 11-token prompts.
+Each request generated six greedy tokens with prompt caching disabled.
+The calibrated cut used 13 blocks, linear prefill and a 460-row tile.
+Launch the three configurations in table order and then reverse order.
+These medians cover the last eight of twelve pairs per launch. First text
+is measured by the streaming client from the start of each request.
+
+| Route | Pair wall ms | Long first text ms | Short first text ms |
+|---|---:|---:|---:|
+| Whole Drift | 305.15 | 271.50 | 31.24 |
+| Both prefills split | 258.95 | 231.24 | 206.67 |
+| Only 460 rows split | 250.30 | 223.08 | 11.35 |
+
+All 72 pairs matched the whole decoder's texts. The exact plan recorded
+12 split forwards per launch across the two workers. These numbers apply
+to this workload. Recalibrate for other prompt lengths and generation budgets.
 
 On M5 Ultra, Qwen2.5 Instruct Q4_0 with 84/78 prompt tokens and 25
 generated tokens per request chose two whole Drift workers for both

@@ -1,7 +1,7 @@
 //! Compare serial and overlapping two-request schedules on one checkpoint.
 use super::apple;
 use anyhow::{Context, Result, ensure};
-use nxrt_engine::engine::FixedResidual;
+use nxrt_engine::engine::{FixedResidual, PipelineScope};
 use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
     HostMemoryAuthority, MemoryAuthorityProvider, NativeDecodeDevice, NativePluginHostResources,
@@ -310,22 +310,18 @@ fn prefix(
     #[cfg(feature = "ane")]
     if let Some(id) = config.id.as_deref() {
         let cut = NonZeroUsize::new(cut).context("empty prefix")?;
-        let mut offer = |graph: &nxrt_ir::Graph, prefill_only: bool| -> Result<()> {
+        let mut offer = |graph: &nxrt_ir::Graph, scope: PipelineScope| -> Result<()> {
             let offers = config
-                .profile(!prefill_only)
+                .profile(scope.accepts(1))
                 .estimate_regions(graph, baseline.rows)?;
             if !offers.is_empty() {
-                let prefix = Prefix {
-                    cut,
-                    offers,
-                    prefill_only,
-                };
+                let prefix = Prefix { cut, offers, scope };
                 plans.push(assignment(config, baseline, id, Some(prefix), true)?);
             }
             Ok(())
         };
         if matches {
-            offer(stage.compiled_graph(), false)?;
+            offer(stage.compiled_graph(), PipelineScope::All)?;
         }
         if baseline.rows.get() > 1 {
             // Fusion boundaries can change with phase. Node IDs and bank
@@ -334,7 +330,16 @@ fn prefix(
             let prefill = model.open_fixed_prefix(cut.get(), |cpu| {
                 Ok(Arc::new(apple::provider(cpu, config.profile(false), None)?))
             })?;
-            offer(prefill.compiled_graph(), true)?;
+            offer(prefill.compiled_graph(), PipelineScope::Prefill)?;
+            if prompts
+                .iter()
+                .any(|p| p.len() > 1 && p.len() < baseline.rows.get())
+            {
+                offer(
+                    prefill.compiled_graph(),
+                    PipelineScope::Exact(baseline.rows),
+                )?;
+            }
         }
     }
     Ok(Candidate {
@@ -528,12 +533,9 @@ impl MemoryAuthorityProvider for PairBudget {
     }
 }
 
-fn expected_forwards(rounds: u64, total: u64, prefill_only: bool, rows: usize) -> [u64; 3] {
-    let split = if prefill_only {
-        if rows > 1 { rounds } else { 0 }
-    } else {
-        total
-    };
+fn expected_forwards(rounds: u64, total: u64, scope: PipelineScope, rows: usize) -> [u64; 3] {
+    let split =
+        rounds * u64::from(scope.accepts(rows)) + (total - rounds) * u64::from(scope.accepts(1));
     [total - split, split, 0]
 }
 
@@ -574,18 +576,21 @@ fn replicas(
         device: OnceLock::new(),
     });
     let steps = config.decode_steps.get();
-    let prefill_only = target
-        .fixed_pipeline
-        .as_ref()
-        .is_some_and(|p| p.prefill_only);
+    let pipeline_scope = target.fixed_pipeline.as_ref().map(|p| p.scope);
     let total = config
         .runs
         .get()
         .checked_add(1)
         .and_then(|r| r.checked_mul(steps.checked_add(1)?))
         .context("too many forwards")? as u64;
-    let expected =
-        |rows| expected_forwards(config.runs.get() as u64 + 1, total, prefill_only, rows);
+    let expected = |rows| {
+        expected_forwards(
+            config.runs.get() as u64 + 1,
+            total,
+            pipeline_scope.unwrap_or_default(),
+            rows,
+        )
+    };
     let source = Engine::prepare_model_source(
         &config.path,
         &target,
@@ -644,7 +649,7 @@ fn replicas(
                 );
                 println!(
                     "{}",
-                    json!({"round":round,"cut":cut,"replicas":true,"prefill_only":prefill_only,"timings":[first,second],"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
+                    json!({"round":round,"cut":cut,"replicas":true,"scope":pipeline_scope,"timings":[first,second],"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
                 );
                 if round > 0 {
                     samples.push(wall);
@@ -735,7 +740,7 @@ pub fn run(path: &Path) -> Result<()> {
             let pairable = matches!(
                 plan.models[0].route,
                 nxrt_apple_placement::fleet::Route::Pipeline {
-                    prefill_only: false,
+                    scope: PipelineScope::All,
                     ..
                 }
             );
@@ -794,7 +799,7 @@ pub fn run(path: &Path) -> Result<()> {
 struct Prefix {
     cut: NonZeroUsize,
     offers: Vec<nxrt_ep_ane::prefill::RegionEstimate>,
-    prefill_only: bool,
+    scope: PipelineScope,
 }
 
 #[cfg(feature = "ane")]
@@ -809,12 +814,7 @@ fn assignment(
     let profile = config.profile(true);
     let mut bytes = 0u64;
     let split = prefix.is_some();
-    let route = if let Some(Prefix {
-        cut,
-        offers,
-        prefill_only,
-    }) = prefix
-    {
+    let route = if let Some(Prefix { cut, offers, scope }) = prefix {
         let mut regions = Vec::new();
         for offer in offers {
             bytes = bytes
@@ -823,7 +823,7 @@ fn assignment(
             regions.push((offer.node.0, offer.weight_bytes));
         }
         Route::Pipeline {
-            prefill_only,
+            scope,
             cut,
             regions: Regions(regions),
         }
@@ -865,10 +865,19 @@ fn choose(direct: Choice, candidate: Choice, margin: f64) -> Choice {
 
 #[test]
 fn verify_each_workers_phase_counts_including_warmup() {
-    assert_eq!(expected_forwards(6, 36, false, 20), [0, 36, 0]);
-    assert_eq!(expected_forwards(6, 36, true, 20), [30, 6, 0]);
+    assert_eq!(expected_forwards(6, 36, PipelineScope::All, 20), [0, 36, 0]);
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, 20),
+        [30, 6, 0]
+    );
+    let exact = PipelineScope::Exact(NonZeroUsize::new(20).unwrap());
+    assert_eq!(expected_forwards(6, 36, exact, 20), [30, 6, 0]);
+    assert_eq!(expected_forwards(6, 36, exact, 3), [36, 0, 0]);
     // The peer of a long request can have a single-token prompt.
-    assert_eq!(expected_forwards(6, 36, true, 1), [36, 0, 0]);
+    assert_eq!(
+        expected_forwards(6, 36, PipelineScope::Prefill, 1),
+        [36, 0, 0]
+    );
 }
 
 #[cfg(feature = "ane")]
@@ -890,9 +899,13 @@ fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
         identity: Some([1; 32]),
         rows: NonZeroUsize::new(192).unwrap(),
     };
-    for (prefill_only, node) in [(false, 4), (true, 7)] {
-        let profile = config.profile(!prefill_only);
-        assert_eq!(profile.min_rows.get(), if prefill_only { 2 } else { 1 });
+    for (scope, node) in [
+        (PipelineScope::All, 4),
+        (PipelineScope::Prefill, 7),
+        (PipelineScope::Exact(reference.rows), 7),
+    ] {
+        let profile = config.profile(scope.accepts(1));
+        assert_eq!(profile.min_rows.get(), if scope.accepts(1) { 1 } else { 2 });
         let prefix = Prefix {
             cut: NonZeroUsize::new(2).unwrap(),
             offers: vec![nxrt_ep_ane::prefill::RegionEstimate {
@@ -901,7 +914,7 @@ fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
                 prefill_saved_us: 8.,
                 decode_saved_us: 0.,
             }],
-            prefill_only,
+            scope,
         };
         let plan = assignment(&config, &reference, "test", Some(prefix), true)?;
         plan.validate()?;
@@ -910,14 +923,14 @@ fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
         assert_eq!(m.ane_tile_rows, Some(profile.tile_rows));
         assert!(m.decode_pair_us.is_none());
         let Route::Pipeline {
-            prefill_only: actual,
+            scope: actual,
             regions,
             ..
         } = &m.route
         else {
             panic!("missing pipeline")
         };
-        assert_eq!(*actual, prefill_only);
+        assert_eq!(*actual, scope);
         assert_eq!(regions.0[0].0, node);
     }
     let direct = assignment(&config, &reference, "test", None, true)?;
