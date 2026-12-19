@@ -526,6 +526,15 @@ impl MatmulAlgorithmContract {
         dtype: GemmDtype,
         available_alignments: MatmulPointerAlignments,
     ) -> Result<Self> {
+        Self::with_split_k(algo, dtype, available_alignments, Self::split_k(algo)?)
+    }
+
+    fn with_split_k(
+        algo: &sys::cublasLtMatmulAlgo_t,
+        dtype: GemmDtype,
+        available_alignments: MatmulPointerAlignments,
+        split_k: i32,
+    ) -> Result<Self> {
         let required_alignments = MatmulPointerAlignments {
             a: algo_cap_u32(
                 algo,
@@ -558,11 +567,6 @@ impl MatmulAlgorithmContract {
                  actual typed pointers prove only {available_alignments:?}"
             )));
         }
-        let split_k = algo_config_i32(
-            algo,
-            sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
-            "SPLITK_NUM",
-        )?;
         if split_k < 1 {
             return Err(EpError::KernelFailed(format!(
                 "cuda_ep: cuBLASLt selected invalid split-K count {split_k}"
@@ -585,6 +589,14 @@ impl MatmulAlgorithmContract {
             split_k,
             reduction_scheme,
         })
+    }
+
+    fn split_k(algo: &sys::cublasLtMatmulAlgo_t) -> Result<i32> {
+        algo_config_i32(
+            algo,
+            sys::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+            "SPLITK_NUM",
+        )
     }
 
     fn supports(self, dtype: GemmDtype, pointers: MatmulPointers) -> bool {
@@ -1323,11 +1335,18 @@ impl MatmulDesc {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GemmExPlanning {
+    Standard,
+    PackedPrefill,
+}
+
 fn plan_gemm_ex(
     handle: &CublasLt,
     p: &GemmEx,
     alignment_authority: PointerAlignmentAuthority,
     max_workspace_bytes: usize,
+    planning: GemmExPlanning,
 ) -> Result<PlannedMatmul> {
     if p.m == 0 || p.n == 0 || p.k == 0 {
         return Err(EpError::KernelFailed(format!(
@@ -1363,34 +1382,62 @@ fn plan_gemm_ex(
         desc.set_epilogue(epilogue)?;
     }
     let pointers = MatmulPointers::column_major(p.a, p.b, p.c);
-    let available_alignments = pointers.alignments(p.dtype, alignment_authority);
-    let pref = MatmulPref::new(max_workspace_bytes, available_alignments, p.dtype)?;
-    // SAFETY: all descriptor/layout handles are live for the call.
-    let heuristic = unsafe {
-        result::get_matmul_algo_heuristic(
-            handle.handle,
-            desc.0,
-            a_layout.0,
-            b_layout.0,
-            c_layout.0,
-            c_layout.0,
-            pref.0,
-        )
+    let query = |max_bytes, alignments| {
+        let pref = MatmulPref::new(max_bytes, alignments, p.dtype)?;
+        // SAFETY: all descriptor/layout handles are live for the call.
+        unsafe {
+            result::get_matmul_algo_heuristic(
+                handle.handle,
+                desc.0,
+                a_layout.0,
+                b_layout.0,
+                c_layout.0,
+                c_layout.0,
+                pref.0,
+            )
+        }
+        .map_err(|e| {
+            cublas_err(
+                &format!(
+                    "no cuBLASLt algorithm for GEMM M={} N={} K={} transa={} transb={} dtype={:?} with {max_bytes} workspace bytes",
+                    p.m, p.n, p.k, p.transa, p.transb, p.dtype
+                ),
+                e,
+            )
+        })
+    };
+    let mut authority = alignment_authority;
+    let mut alignments = pointers.alignments(p.dtype, authority);
+    let mut heuristic = query(max_workspace_bytes, alignments)?;
+    let mut split_k = MatmulAlgorithmContract::split_k(&heuristic.algo)?;
+    if planning == GemmExPlanning::PackedPrefill && split_k < 1 {
+        // Recover the algorithm used to size this workspace. The aligned
+        // re-query can select an invalid split when its budget contracts to the
+        // allocated size (including zero). Never launch beyond that allocation.
+        let discovered_authority = PointerAlignmentAuthority::TypedMinimum;
+        let discovered_alignments = pointers.alignments(p.dtype, discovered_authority);
+        let discovered = query(WORKSPACE_BYTES, discovered_alignments)?;
+        let discovered_split_k = MatmulAlgorithmContract::split_k(&discovered.algo)?;
+        if discovered_split_k < 1 || discovered.workspaceSize > max_workspace_bytes {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep packed prefill GEMM M={} N={} K={}: selected split-K {split_k}; \
+                 workspace discovery found split-K {discovered_split_k} using {} bytes, \
+                 but only {max_workspace_bytes} bytes are available. Retry with a CUDA/cuBLASLt \
+                 version that provides a valid plan for this shape",
+                p.m, p.n, p.k, discovered.workspaceSize,
+            )));
+        }
+        authority = discovered_authority;
+        alignments = discovered_alignments;
+        heuristic = discovered;
+        split_k = discovered_split_k;
     }
-    .map_err(|e| {
-        cublas_err(
-            &format!(
-                "no cuBLASLt algorithm for attention GEMM M={} N={} K={} transa={} transb={} dtype={:?}",
-                p.m, p.n, p.k, p.transa, p.transb, p.dtype
-            ),
-            e,
-        )
-    })?;
-    let contract = MatmulAlgorithmContract::query(&heuristic.algo, p.dtype, available_alignments)?;
+    let contract =
+        MatmulAlgorithmContract::with_split_k(&heuristic.algo, p.dtype, alignments, split_k)?;
     let epilogue_kind = p.epilogue.map(|epilogue| epilogue.kind);
     let bias_alignment = p
         .epilogue
-        .map(|epilogue| pointer_alignment(epilogue.bias, p.dtype, alignment_authority));
+        .map(|epilogue| pointer_alignment(epilogue.bias, p.dtype, authority));
     Ok(PlannedMatmul {
         a_layout,
         b_layout,
@@ -1412,6 +1459,7 @@ pub fn gemm_ex_workspace_bytes(handle: &CublasLt, p: &GemmEx) -> Result<usize> {
         p,
         PointerAlignmentAuthority::TypedMinimum,
         WORKSPACE_BYTES,
+        GemmExPlanning::Standard,
     )?
     .workspace_bytes)
 }
@@ -1495,6 +1543,28 @@ impl GemmExPlan {
         p: &GemmEx,
         max_workspace_bytes: usize,
     ) -> Result<Self> {
+        Self::plan_aligned(handle, p, max_workspace_bytes, GemmExPlanning::Standard)
+    }
+
+    pub(crate) fn plan_packed_prefill(
+        handle: &CublasLt,
+        p: &GemmEx,
+        max_workspace_bytes: usize,
+    ) -> Result<Self> {
+        Self::plan_aligned(
+            handle,
+            p,
+            max_workspace_bytes,
+            GemmExPlanning::PackedPrefill,
+        )
+    }
+
+    fn plan_aligned(
+        handle: &CublasLt,
+        p: &GemmEx,
+        max_workspace_bytes: usize,
+        planning: GemmExPlanning,
+    ) -> Result<Self> {
         let bias_ok = p.epilogue.is_none_or(|ep| ep.bias != 0);
         let authority = if p.a != 0 && p.b != 0 && p.c != 0 && bias_ok {
             PointerAlignmentAuthority::ActualAddress
@@ -1506,6 +1576,7 @@ impl GemmExPlan {
             p,
             authority,
             max_workspace_bytes.min(WORKSPACE_BYTES),
+            planning,
         )?;
         Ok(Self {
             plan,
@@ -1647,7 +1718,7 @@ pub unsafe fn gemm_ex(
     } else {
         workspace_bytes.min(WORKSPACE_BYTES)
     };
-    let plan = plan_gemm_ex(handle, p, authority, max_ws)?;
+    let plan = plan_gemm_ex(handle, p, authority, max_ws, GemmExPlanning::Standard)?;
     if workspace_bytes < plan.workspace_bytes || (plan.workspace_bytes != 0 && workspace == 0) {
         return Err(EpError::KernelFailed(format!(
             "cuda_ep attention GEMM: cuBLASLt selected {} workspace bytes, supplied {workspace_bytes}",
@@ -1676,6 +1747,7 @@ pub unsafe fn governed_gemm_ex(
         p,
         PointerAlignmentAuthority::TypedMinimum,
         WORKSPACE_BYTES,
+        GemmExPlanning::Standard,
     )?;
     let ptr = governed_workspace_ptr(workspace, plan.workspace_bytes, op)?;
     // SAFETY: forwarded from the caller; `ptr` covers the exact selected bytes.

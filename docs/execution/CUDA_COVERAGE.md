@@ -1006,6 +1006,12 @@ contain one row and launch geometry permits it. CPU can stream decoded
 rows for multiple activation rows. Neither fused path materializes the
 full decoded weight matrix.
 
+For eager `BlockQuantizedMatMul` prefill, CUDA materializes FP32 weight chunks
+and uses the cuBLASLt workspace sized at preparation. If the aligned re-query
+returns an invalid split-K count, CUDA retries the workspace-discovery plan
+and validates that it fits the existing allocation before launch. The direct
+packed path and the prefill threshold are unchanged.
+
 Packed Gather fuses when axis 0 selects whole block-aligned slices, preserving
 the decoded dtype. Packed `GroupedMatMul` fuses unbiassed FLOAT projections
 with integer routes and `transB=1` when the `[experts, outputs, depth]`
