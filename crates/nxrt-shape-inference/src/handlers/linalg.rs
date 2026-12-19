@@ -156,9 +156,35 @@ fn validate_projection_residual(
     shape: &[DimExpr],
     slot: usize,
 ) -> Result<(), ShapeInferError> {
-    let base = if ctx.node.op_type == "BlockQuantizedMatMulResidual"
-        && let Some(opset) = ctx.node.attr("input_attention_opset")
-    {
+    let linear = ctx.node.op_type == "BlockQuantizedMatMulResidual";
+    let base = if linear && let Some(gate) = ctx.node.attr("input_head_gate") {
+        let heads = packed_positive_i64_attr(ctx, "input_heads")?;
+        if gate.as_int() != Some(1)
+            || ctx.node.attr("input_attention_opset").is_some()
+            || shape.len() != 3
+            || ctx.node.inputs().get(3).copied().flatten().is_none()
+            || ctx.input_dtype(3).is_some_and(|t| t != DataType::Float32)
+            || ctx
+                .input_shape(0)
+                .and_then(|s| s.last())
+                .and_then(|d| d.as_const())
+                .is_some_and(|k| k % heads != 0)
+            || ctx.input_shape(3).is_some_and(|s| {
+                s.len() != 4
+                || s[2].as_const().is_some_and(|n| n != heads)
+                || s[3].as_const().is_some_and(|d| d != 1)
+                || s[..2].iter().zip(shape).any(
+                    |(a, b)| matches!((a.as_const(), b.as_const()), (Some(x), Some(y)) if x != y),
+                )
+            })
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a Float32 head gate [batch, sequence, input_heads, 1] with input_heads dividing the activation width".into(),
+            });
+        }
+        4
+    } else if linear && let Some(opset) = ctx.node.attr("input_attention_opset") {
         if !matches!(opset.as_int(), Some(23..))
             || shape.len() != 3
             || ctx.node.inputs().len() != 6
@@ -189,10 +215,9 @@ fn validate_projection_residual(
         || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
         || ctx.input_shape(slot).is_some_and(|skip| {
             skip.len() != shape.len()
-                || skip
-                    .iter()
-                    .zip(shape)
-                    .any(|(a, b)| matches!((a.as_const(),b.as_const()),(Some(x),Some(y)) if x!=y))
+                || skip.iter().zip(shape).any(
+                    |(a, b)| matches!((a.as_const(), b.as_const()), (Some(x), Some(y)) if x != y),
+                )
         })
     {
         return Err(ShapeInferError::Invalid {

@@ -251,6 +251,15 @@ credits the equivalent host transpose. Host fallback packs the same rows
 in its planned workspace. At sequence length one the layouts coincide
 and the projection reads the original storage directly.
 
+A private reshape back to `[B,S,H,D]`, multiply by a Float32 gate
+`[B,S,H,1]` in either operand order and flatten can also fold into this
+write. Only the head dimension D broadcasts. The gate producer remains
+in the graph. Each head is scaled as it enters the surface, so this
+arithmetic write does not count as a staging copy. The host path still
+applies the gate for a single token even when no permutation is needed.
+Exposed intermediates and gates broadcast across heads keep the original
+operations.
+
 ### Shared-input linear projections
 
 The same `--ane-linear` option covers Float32
