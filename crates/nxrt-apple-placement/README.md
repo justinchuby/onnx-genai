@@ -107,8 +107,11 @@ within signed 32-bit range, fixed attention, positive decode steps and
 
 The ANE provider uses the funded FP16 bank sizes and prompt length to
 estimate dispatch and padded arithmetic time, excluding staging and host
-work. It samples the narrowest aligned width per launch count up to the
-cap. The configured baseline remains eligible even above that cap.
+work. For each launch count it finds the aligned width up to the cap
+with the fewest padded rows, preferring smaller widths on ties. For
+example, a 480-token prompt takes two launches at both 256 and 288 rows.
+The former executes 256 + 256 rows and the latter executes 288 + 192.
+The configured baseline remains eligible even above that cap.
 Inspect `tile_probe_model` for strict estimated improvements. Empty
 assignments and ties add no trial. Each proposed width gets its own
 admission, workload measurement and prediction checks. The estimate
