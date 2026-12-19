@@ -693,10 +693,13 @@ driver allocations and IOSurfaces. Actual dispatch checks each input shape.
 Independent workers share the primary model's program pool and reservation.
 The first binding of a different address verifies the original packed bytes
 before reuse. Each unpaired worker binds its own IOSurface views once
-per bank. Different workers can prepare independent requests even when
-they use the same compiled procedure. Storage scales with worker count
-and distinct port geometries. A single bank used by multiple workers
-can therefore allocate more surface memory than a serialized binding.
+per bank. Each worker reuses the largest allocation so far for each
+input or output port across projection shapes. When a port grows, earlier
+bindings retain their original storage. The worker holds the surface
+lock from input preparation through publication. Different workers can
+prepare independent requests even when they use the same compiled
+procedure. A single bank used by multiple workers can therefore allocate
+more surface memory than a serialized binding.
 Each worker owns its own KV and Drift bindings. Shutdown logs report
 per-worker compilations, calls, surface allocation and reuse, and
 logical activation bytes staged. Unfused boundaries copy valid F32 rows.

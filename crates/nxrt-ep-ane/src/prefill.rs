@@ -742,29 +742,34 @@ impl SharedProgram {
         let mut slots = self.lock_surfaces()?;
         let mut compiled: Vec<Program> = Vec::with_capacity(procedures.len());
         for procedure in procedures {
-            let mut surface = |port, spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
-                let size = spec.allocation_size();
-                let key = (port, size);
-                if let Some(storage) = full.or_else(|| slots.as_ref()?.get(&key)) {
-                    // SAFETY: view_as validates size and alignment and retains storage.
-                    // The bank lock covers private views, the surface lock covers
-                    // cross-bank views. Each port is initialized before reading.
-                    let view = unsafe { storage.view_as(spec).map_err(error)? };
-                    if full.is_none() {
-                        counters
-                            .reused_surface_bytes
-                            .fetch_add(size, Ordering::Relaxed);
+            let mut surface =
+                |port: usize, spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
+                    let size = spec.allocation_size();
+                    let slot = slots.as_mut().map(|ports| &mut ports[port]);
+                    if let Some(storage) = full.or_else(|| {
+                        slot.as_deref()?
+                            .as_ref()
+                            .filter(|s| s.allocation_size() >= size)
+                    }) {
+                        // SAFETY: view_as validates size and alignment and retains storage.
+                        // The bank lock covers private views, the surface lock covers
+                        // cross-bank views. Each port is initialized before reading.
+                        let view = unsafe { storage.view_as(spec).map_err(error)? };
+                        if full.is_none() {
+                            counters
+                                .reused_surface_bytes
+                                .fetch_add(size, Ordering::Relaxed);
+                        }
+                        Ok(view)
+                    } else {
+                        let storage = spec.allocate().map_err(error)?;
+                        counters.surface_bytes.fetch_add(size, Ordering::Relaxed);
+                        if let Some(slot) = slot {
+                            *slot = Some(storage.clone());
+                        }
+                        Ok(storage)
                     }
-                    Ok(view)
-                } else {
-                    let storage = spec.allocate().map_err(error)?;
-                    counters.surface_bytes.fetch_add(size, Ordering::Relaxed);
-                    if let Some(slots) = slots.as_mut() {
-                        slots.insert(key, storage.clone());
-                    }
-                    Ok(storage)
-                }
-            };
+                };
             let input = surface(0, &procedure.input, compiled.first().map(|p| &p.input))?;
             let outputs: Box<[_]> = procedure
                 .outputs
@@ -1158,12 +1163,13 @@ type SharedSurfaces = Arc<Mutex<Surfaces>>;
 #[derive(Default)]
 struct LocalCache {
     banks: HashMap<BankKey, LocalProgram>,
-    surfaces: HashMap<(usize, Box<[usize]>), SharedSurfaces>,
+    surfaces: SharedSurfaces,
 }
 
-// Port zero is the input. Keep simultaneous results distinct even when
-// they have identical sizes. Compiler padding can vary across programs.
-type Surfaces = HashMap<(usize, usize), ane::TensorData>;
+// Port zero is the input. Each output needs independent storage until
+// publication. Keep the largest allocation seen per port for this worker.
+// Previously bound views retain their original surface when a port grows.
+type Surfaces = [Option<ane::TensorData>; 1 + multi::MAX_BANKS];
 
 struct SharedProgram {
     compiled: Arc<CompiledBank>,
@@ -1733,13 +1739,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     let candidate = SharedProgram {
                         banks: banks.clone(),
                         // Paired decode writes rows from two workers into the same bank.
-                        surfaces: pairing.is_none().then(|| {
-                            cache
-                                .surfaces
-                                .entry((region.k, region.output_widths().into()))
-                                .or_default()
-                                .clone()
-                        }),
+                        surfaces: pairing.is_none().then(|| cache.surfaces.clone()),
                         compiled: Arc::default(),
                         programs: Default::default(),
                         pairing,
@@ -2102,23 +2102,25 @@ mod tests {
     fn workers_share_compilation_and_reuse_only_their_own_ports() -> Result<()> {
         const K: usize = 64;
         const TILE: usize = 128;
-        let region = Region {
-            rows: TILE,
-            k: K,
-            n: K,
-            op: Operation::Linear(Format::Q8_0),
-        };
         let pool = ProgramPool::default();
         let worker = |value: f32| -> Result<_> {
             let counters = Counters::default();
             let surfaces = Arc::default();
-            let mut addresses = vec![];
+            let mut bindings = vec![];
             for layer in 1..=5 {
+                // Grow the output independently of the input, then reuse
+                // the larger surface for narrower banks as well.
+                let region = Region {
+                    rows: TILE,
+                    k: K,
+                    n: if layer % 2 == 0 { 2 * K } else { K },
+                    op: Operation::Linear(Format::Q8_0),
+                };
                 // Each row projects column zero with a different layer gain.
                 let mut row = [0u8; 68];
                 row[..2].copy_from_slice(&f16::ONE.to_le_bytes());
                 row[2] = layer as u8;
-                let banks = [nxrt_ir::TensorBytes::from(row.repeat(K))];
+                let banks = [nxrt_ir::TensorBytes::from(row.repeat(region.n))];
                 let key = BankKey::new(&region, &banks);
                 let program = pool.bind(
                     nxrt_ir::NodeId(layer),
@@ -2135,7 +2137,13 @@ mod tests {
                     },
                 )?;
                 let bound = program.bind_procedures(&region, &counters)?;
-                let _ports = program.lock_surfaces()?;
+                bindings.push(bound);
+            }
+            let mut addresses = vec![];
+            // Exercise even the first binding after its slot was replaced.
+            let ports = surfaces.lock().unwrap();
+            for (i, bound) in bindings.iter().enumerate() {
+                let layer = i + 1;
                 let full = &bound[0];
                 full.input.as_f32_slice_mut().map_err(error)?.fill(value);
                 full.run().map_err(error)?;
@@ -2152,10 +2160,15 @@ mod tests {
                     output.base_address().as_ptr() as usize,
                 ));
             }
-            assert!(addresses.iter().all(|a| a == &addresses[0]));
-            let bytes = 2 * TILE * K * 4;
-            assert_eq!(counters.surface_bytes(), (bytes, 4 * bytes));
-            Ok((counters.snapshot().0, addresses[0], surfaces))
+            assert_eq!(addresses[0].0, addresses[1].0);
+            assert_ne!(addresses[0].1, addresses[1].1);
+            assert!(addresses[1..].iter().all(|a| a == &addresses[1]));
+            let bytes = TILE * K * 4;
+            // One input and two output allocations. Four input reuses and
+            // three output reuses of widths K, 2K and K.
+            assert_eq!(counters.surface_bytes(), (4 * bytes, 8 * bytes));
+            drop(ports);
+            Ok((counters.snapshot().0, addresses[1], surfaces))
         };
         std::thread::scope(|scope| {
             let peer = scope.spawn(|| worker(-2.));
