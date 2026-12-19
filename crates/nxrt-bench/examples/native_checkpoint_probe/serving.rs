@@ -901,7 +901,7 @@ struct Target<'a> {
     #[cfg(feature = "ane")]
     combination: Option<&'a Combo>,
     #[cfg(feature = "ane")]
-    anchor: Option<NonZeroUsize>,
+    approved: &'a [NonZeroUsize],
     drift: Option<&'a Path>,
     split: bool,
     tile_search: Option<NonZeroUsize>,
@@ -916,7 +916,7 @@ fn serve(
         tile_search,
         cut,
         #[cfg(feature = "ane")]
-        anchor,
+        approved,
         #[cfg(feature = "ane")]
         combination,
     }: Target<'_>,
@@ -988,22 +988,13 @@ fn serve(
         .collect::<anyhow::Result<Vec<_>>>()?;
     #[cfg(feature = "ane")]
     guard_prompts::check_lengths(model, prompt.len(), &extra_rows)?;
-    let admission_rows =
-        NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
+    let base = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
+    let demand = fleet_prefix::Demand::single(base);
     #[cfg(feature = "ane")]
-    let admission_rows = if model.guard_prompt_weights.is_some() {
-        ensure!(
-            prompt.len() > 1,
-            "weighted guard needs a multi-token base prompt. Supply at least two tokens"
-        );
-        anchor.unwrap_or_else(|| {
-            extra_rows
-                .iter()
-                .copied()
-                .fold(admission_rows, std::cmp::max)
-        })
+    let demand = if let Some(weights) = &model.guard_prompt_weights {
+        fleet_prefix::Demand::weighted(base, &extra_rows, weights, approved)?
     } else {
-        admission_rows
+        demand
     };
     #[cfg(feature = "ane")]
     let mut alternates = vec![];
@@ -1032,7 +1023,7 @@ fn serve(
             model.ane_decode || rows > 1,
             "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
         );
-        let policy = fleet_prefix::Prefix::new(model, admission_rows, admission.clone());
+        let policy = fleet_prefix::Prefix::new(model, demand.clone(), admission.clone());
         #[cfg(feature = "ane")]
         let policy = if let Some(combo) = combination {
             let mut policy = policy;
@@ -1041,10 +1032,12 @@ fn serve(
                 let alt = Arc::new(Admission::default());
                 let mut other = fleet_prefix::Prefix::new(
                     model,
-                    *branch
-                        .rows
-                        .last()
-                        .context("empty prefill prefix. Recalibrate guard lengths")?,
+                    fleet_prefix::Demand::single(
+                        *branch
+                            .rows
+                            .last()
+                            .context("empty prefill prefix. Recalibrate guard lengths")?,
+                    ),
                     alt.clone(),
                 );
                 other.pool = Some(Arc::new(pool.prefix_view(&combo.owner, &branch.regions.0)?));
@@ -1154,7 +1147,8 @@ fn serve(
         (vec![], counters)
     } else {
         (
-            profile.estimate_regions(native.compiled_graph(), admission_rows)?,
+            demand
+                .estimates(|rows| Ok(profile.estimate_regions(native.compiled_graph(), rows)?))?,
             counters,
         )
     };
@@ -1162,14 +1156,16 @@ fn serve(
     if let Some(max) = tile_search
         && let Some(probes) = NonZeroUsize::new(model.tile_probes())
     {
-        for tile_rows in profile.prefill_tile_candidates(admission_rows, max, probes)? {
+        for tile_rows in profile.prefill_tile_candidates(demand.anchor, max, probes)? {
             let alternative = nxrt_ep_ane::prefill::Profile {
                 tile_rows,
                 ..profile
             };
             tile_offers.push((
                 tile_rows,
-                alternative.estimate_regions(native.compiled_graph(), admission_rows)?,
+                demand.estimates(|rows| {
+                    Ok(alternative.estimate_regions(native.compiled_graph(), rows)?)
+                })?,
             ));
         }
     }
@@ -1927,7 +1923,11 @@ fn validate_ranked(
     let mut last = NoPlacement("no measured placement passed prediction and latency checks").into();
     for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
         match validate(&placement, &score) {
-            Err(error) if error.is::<NoPlacement>() || error.is::<ProgramPressure>() => {
+            Err(error)
+                if error.is::<NoPlacement>()
+                    || error.is::<ProgramPressure>()
+                    || error.is::<UnfundedCut>() =>
+            {
                 println!(
                     "{}",
                     json!({"validation_rank": index+1, "rejected_placement":placement,
@@ -2622,11 +2622,11 @@ fn with_workers<T>(
                             .as_ref()
                             .filter(|_| drift.decode_guard == Some(i)),
                         #[cfg(feature = "ane")]
-                        anchor: drift
-                            .guarded_rows
-                            .last()
-                            .copied()
-                            .filter(|_| drift.decode_guard == Some(i)),
+                        approved: if drift.decode_guard == Some(i) {
+                            &drift.guarded_rows
+                        } else {
+                            &[]
+                        },
                         drift: library,
                         split: drift.decode_only.contains(&i),
                         tile_search: model
@@ -2853,6 +2853,69 @@ mod tests {
             extra_rows: vec![],
         }
     }
+    #[cfg(feature = "ane")]
+    #[test]
+    fn weighted_prefill_funds_the_best_bank_across_models_and_keeps_replay_mass()
+    -> anyhow::Result<()> {
+        use fleet_prefix::Demand;
+        use std::num::NonZeroU32;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let weights = [9, 1].map(|w| NonZeroU32::new(w).unwrap());
+        let offer = |node, prefill_saved_us| RegionEstimate {
+            node: nxrt_ir::NodeId(node),
+            weight_bytes: nz(100),
+            prefill_saved_us,
+            decode_saved_us: 1.,
+        };
+        let estimate = |rows| {
+            Ok(if rows == nz(80) {
+                vec![offer(2, 100.), offer(4, 30.)]
+            } else {
+                // Node 2 stays on the host, and node 3 cannot be bound at the anchor.
+                vec![offer(3, 200.), offer(4, 20.)]
+            })
+        };
+        let config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":100, "setup_us_per_region":5, "runs":1,
+            "models":[model(1),model(1)]
+        }))?;
+        let peer = [offer(8, 15.)];
+        let winner = |d: Demand| -> anyhow::Result<_> {
+            let offers = d.estimates(estimate)?;
+            let allocation = residency(&config, [offers.as_slice(), &peer].into_iter())?;
+            let [index] = allocation.plan.selected[..] else {
+                anyhow::bail!("expected one funded region")
+            };
+            let (owner, r) = allocation.regions[index];
+            Ok((owner, r.node.0, allocation.plan.savings_ns))
+        };
+        assert_eq!(winner(Demand::single(nz(80)))?, (0, 2, 99_000));
+        let mix =
+            |approved: &[NonZeroUsize]| Demand::weighted(nz(8), &[nz(80)], &weights, approved);
+        let offers = mix(&[])?.estimates(estimate)?;
+        assert_eq!(offers.len(), 2);
+        assert_eq!(
+            (offers[0].prefill_saved_us, offers[1].prefill_saved_us),
+            (10., 21.)
+        );
+        // Four decode calls and a single setup charge, independent of the mix.
+        assert_eq!(winner(mix(&[])?)?, (0, 4, 20_000));
+        assert_eq!(winner(mix(&[nz(80)])?)?, (1, 8, 14_000));
+        assert_eq!(mix(&[nz(8)])?.anchor, nz(8));
+        assert!(
+            mix(&[])?
+                .estimates(|rows| {
+                    let mut offers = estimate(rows)?;
+                    if rows == nz(8) {
+                        offers[1].weight_bytes = nz(101);
+                    }
+                    Ok(offers)
+                })
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "ane")]
     #[test]
     fn guard_cut_sampling_uses_funded_bytes_and_interior_boundaries() {
@@ -3273,6 +3336,16 @@ mod tests {
                 Ok(())
             } else {
                 Err(ProgramPressure.into())
+            }
+        })
+        .unwrap();
+        // Losing traffic on replay can leave no prefix with enough
+        // expected savings to recover setup. Try the next measured plan.
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+            if p.cuts.is_empty() {
+                Ok(())
+            } else {
+                Err(UnfundedCut(0).into())
             }
         })
         .unwrap();

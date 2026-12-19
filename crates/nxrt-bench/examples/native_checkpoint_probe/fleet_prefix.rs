@@ -13,9 +13,93 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+/// Offers must be resolvable on the graph at the exported prompt length.
+/// Other lengths change the value of a bank, never its identity or size.
+#[derive(Clone, Debug)]
+pub(super) struct Demand {
+    pub anchor: NonZeroUsize,
+    mix: Vec<(Option<NonZeroUsize>, std::num::NonZeroU32)>,
+}
+
+impl Demand {
+    pub fn single(anchor: NonZeroUsize) -> Self {
+        Self {
+            anchor,
+            mix: vec![],
+        }
+    }
+
+    #[cfg(feature = "ane")]
+    pub fn weighted(
+        base: NonZeroUsize,
+        extra: &[NonZeroUsize],
+        weights: &[std::num::NonZeroU32],
+        approved: &[NonZeroUsize],
+    ) -> Result<Self> {
+        ensure!(
+            base.get() > 1 && weights.len() == extra.len() + 1,
+            "weighted admission requires one weight per prompt and a multi-token base. Check guard_prompt_weights"
+        );
+        let lengths = std::iter::once(base).chain(extra.iter().copied());
+        let anchor = approved
+            .last()
+            .copied()
+            .unwrap_or_else(|| lengths.clone().max().unwrap_or(base));
+        let mix = lengths
+            .zip(weights)
+            .map(|(rows, &weight)| {
+                // Requests retained on whole Drift contribute zero savings but
+                // remain in the denominator of the expected request count.
+                let active = approved.is_empty() || approved.binary_search(&rows).is_ok();
+                (active.then_some(rows), weight)
+            })
+            .collect();
+        Ok(Self { anchor, mix })
+    }
+
+    pub fn estimates(
+        &self,
+        mut estimate: impl FnMut(NonZeroUsize) -> Result<Vec<RegionEstimate>>,
+    ) -> Result<Vec<RegionEstimate>> {
+        let mut offers = estimate(self.anchor)?;
+        if self.mix.is_empty() || offers.is_empty() {
+            return Ok(offers);
+        }
+        let mut totals = vec![0.; offers.len()];
+        let mut mass = 0.;
+        for &(rows, weight) in &self.mix {
+            let w = f64::from(weight.get());
+            mass += w;
+            let Some(rows) = rows else { continue };
+            if rows == self.anchor {
+                for (sum, offer) in totals.iter_mut().zip(&offers) {
+                    *sum += w * offer.prefill_saved_us;
+                }
+            } else {
+                // A shape can leave a projection on the host. Match the EP's
+                // sorted offers by node, never by their position in the list.
+                for offer in estimate(rows)? {
+                    if let Ok(index) = offers.binary_search_by_key(&offer.node.0, |r| r.node.0) {
+                        ensure!(
+                            offers[index].weight_bytes == offer.weight_bytes,
+                            "region {:?} changed weight size at {rows} rows. Rebuild offers from a single optimized graph",
+                            offer.node
+                        );
+                        totals[index] += w * offer.prefill_saved_us;
+                    }
+                }
+            }
+        }
+        for (offer, sum) in offers.iter_mut().zip(totals) {
+            offer.prefill_saved_us = sum / mass;
+        }
+        Ok(offers)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Prefix {
-    rows: NonZeroUsize,
+    demand: Demand,
     profile: Profile,
     direct: bool,
     blockwise: bool,
@@ -75,16 +159,16 @@ impl Prepared {
 impl std::fmt::Debug for Prefix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prefix")
-            .field("rows", &self.rows)
+            .field("demand", &self.demand)
             .finish_non_exhaustive()
     }
 }
 
 impl Prefix {
-    pub fn new(model: &Model, rows: NonZeroUsize, admission: Arc<Admission>) -> Self {
+    pub fn new(model: &Model, demand: Demand, admission: Arc<Admission>) -> Self {
         let profile = model.profile(model.ane_decode);
         Self {
-            rows,
+            demand,
             profile,
             direct: model.ane_direct_input,
             blockwise: model.ane_blockwise,
@@ -127,8 +211,8 @@ impl HostPlacementRun for Run {
     fn commit(&self, graph: &nxrt_ir::Graph, scope: &ProcessorAllocationScope) -> Result<()> {
         let offers = self
             .prefix
-            .profile
-            .estimate_regions(graph, self.prefix.rows)?;
+            .demand
+            .estimates(|rows| Ok(self.prefix.profile.estimate_regions(graph, rows)?))?;
         // Optimizers can append an early layer at the end of the node
         // arena. Match prefix banks in dependency order after admission.
         #[cfg(feature = "ane")]
