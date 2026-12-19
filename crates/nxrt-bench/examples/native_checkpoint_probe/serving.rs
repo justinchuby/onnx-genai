@@ -670,6 +670,9 @@ struct Model {
     expected_requests: NonZeroU64,
     first_token_cost: Option<LatencyCost>,
     decode_gap_cost: Option<LatencyCost>,
+    completion_cost: Option<LatencyCost>,
+    max_completion_ms: Option<NonZeroU64>,
+    max_observed_completion_ms: Option<NonZeroU64>,
     max_first_token_ms: Option<NonZeroU64>,
     max_observed_first_token_ms: Option<NonZeroU64>,
     max_decode_gap_ms: Option<NonZeroU64>,
@@ -1495,6 +1498,10 @@ impl Measure {
         self.queue_ms + self.prefill_ms + self.handoff_ms
     }
 
+    fn completion_ms(&self) -> f64 {
+        self.queue_ms + self.service_ms()
+    }
+
     fn service_ms(&self) -> f64 {
         self.prefill_ms + self.handoff_ms + self.decode_ms
     }
@@ -1591,6 +1598,9 @@ impl RoundSamples {
                     model
                         .decode_gap_cost
                         .map(|c| c.sample(request.worst_gap_ms)),
+                    model
+                        .completion_cost
+                        .map(|c| c.sample(request.completion_ms())),
                 ]
                 .into_iter()
                 .flatten()
@@ -1624,6 +1634,7 @@ impl RoundSamples {
 struct LatencySamples {
     first: Vec<f64>,
     gaps: Vec<f64>,
+    completion: Vec<f64>,
 }
 
 fn median(samples: &mut [f64]) -> f64 {
@@ -1631,38 +1642,71 @@ fn median(samples: &mut [f64]) -> f64 {
     (samples[samples.len() / 2] + samples[(samples.len() - 1) / 2]) * 0.5
 }
 
+struct LatencyBounds {
+    median: Option<NonZeroU64>,
+    peak: Option<NonZeroU64>,
+}
+
+struct LatencyCheck {
+    median: f64,
+    peak: f64,
+    pass: bool,
+}
+
+impl LatencyBounds {
+    fn check(&self, samples: &mut [f64]) -> LatencyCheck {
+        let median = median(samples);
+        // Computing the median sorts the same set of measured requests.
+        let peak = samples[samples.len() - 1];
+        let pass = self.median.is_none_or(|limit| median <= limit.get() as f64)
+            && self.peak.is_none_or(|limit| peak <= limit.get() as f64);
+        LatencyCheck { median, peak, pass }
+    }
+}
+
+impl Model {
+    fn latency_bounds(&self) -> [LatencyBounds; 3] {
+        [
+            LatencyBounds {
+                median: self.max_first_token_ms,
+                peak: self.max_observed_first_token_ms,
+            },
+            LatencyBounds {
+                median: self.max_decode_gap_ms,
+                peak: self.max_observed_decode_gap_ms,
+            },
+            LatencyBounds {
+                median: self.max_completion_ms,
+                peak: self.max_observed_completion_ms,
+            },
+        ]
+    }
+}
+
 impl LatencySamples {
     fn record(&mut self, request: &Measure) {
         self.first.push(request.first_token_ms());
         self.gaps.push(request.worst_gap_ms);
+        self.completion.push(request.completion_ms());
     }
 
     fn meets(&mut self, model: &Model, index: usize, schedule: Schedule, phase: &str) -> bool {
-        let first = median(&mut self.first);
-        let gap = median(&mut self.gaps);
-        // median sorts the trials. Check the slowest one independently.
-        let peak_first = self.first[self.first.len() - 1];
-        let peak_gap = self.gaps[self.gaps.len() - 1];
-        let pass = model
-            .max_first_token_ms
-            .is_none_or(|limit| first <= limit.get() as f64)
-            && model
-                .max_observed_first_token_ms
-                .is_none_or(|limit| peak_first <= limit.get() as f64)
-            && model
-                .max_decode_gap_ms
-                .is_none_or(|limit| gap <= limit.get() as f64)
-            && model
-                .max_observed_decode_gap_ms
-                .is_none_or(|limit| peak_gap <= limit.get() as f64);
+        let [first_limit, gap_limit, completion_limit] = model.latency_bounds();
+        let first = first_limit.check(&mut self.first);
+        let gap = gap_limit.check(&mut self.gaps);
+        let completion = completion_limit.check(&mut self.completion);
+        let pass = first.pass && gap.pass && completion.pass;
         println!(
             "{}",
             json!({
                 "latency_check":phase,"model":index,"schedule":schedule,
                 "first_token_cost":model.first_token_cost,"decode_gap_cost":model.decode_gap_cost,
-                "median_first_token_ms":first,"median_worst_gap_ms":gap,
-                "observed_first_token_ms":peak_first,"max_observed_first_token_ms":model.max_observed_first_token_ms,
-                "observed_decode_gap_ms":peak_gap,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
+                "median_first_token_ms":first.median,"median_worst_gap_ms":gap.median,
+                "completion_cost":model.completion_cost,
+                "median_completion_ms":completion.median,"max_completion_ms":model.max_completion_ms,
+                "observed_completion_ms":completion.peak,"max_observed_completion_ms":model.max_observed_completion_ms,
+                "observed_first_token_ms":first.peak,"max_observed_first_token_ms":model.max_observed_first_token_ms,
+                "observed_decode_gap_ms":gap.peak,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
                 "max_first_token_ms":model.max_first_token_ms,"max_decode_gap_ms":model.max_decode_gap_ms,
                 "eligible":pass
             })
@@ -1866,12 +1910,11 @@ fn validate_latency(
     schedule: Schedule,
     reference: &mut Vec<Vec<u32>>,
 ) -> anyhow::Result<()> {
-    let constrained = config.models.iter().any(|m| {
-        m.max_first_token_ms.is_some()
-            || m.max_observed_first_token_ms.is_some()
-            || m.max_decode_gap_ms.is_some()
-            || m.max_observed_decode_gap_ms.is_some()
-    });
+    let constrained = config
+        .models
+        .iter()
+        .flat_map(Model::latency_bounds)
+        .any(|bounds| bounds.median.is_some() || bounds.peak.is_some());
     let mut samples = vec![LatencySamples::default(); workers.len()];
     let rounds = if constrained { config.runs.get() } else { 1 };
     for round in 0..rounds {
@@ -2454,6 +2497,9 @@ mod tests {
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
             first_token_cost: None,
             decode_gap_cost: None,
+            completion_cost: None,
+            max_completion_ms: None,
+            max_observed_completion_ms: None,
             max_first_token_ms: None,
             max_observed_first_token_ms: None,
             max_decode_gap_ms: None,
@@ -3766,6 +3812,50 @@ mod tests {
                 .to_string()
                 .contains("positive decode_steps")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_prices_each_arrival_and_checks_the_same_request_end_to_end() -> anyhow::Result<()>
+    {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":3, "setup_us_per_region":0,
+            "models":[model(1), model(1)]
+        }))?;
+        config.models[0].completion_cost = Some(serde_json::from_value(json!({
+            "target_ms":20,"weight_percent":50
+        }))?);
+        config.models[0].max_completion_ms = NonZeroU64::new(30);
+        config.models[0].max_observed_completion_ms = NonZeroU64::new(40);
+        let request = |prefill_ms, decode_ms| Measure {
+            guard_alternate: None,
+            queue_ms: 2.,
+            prefill_ms,
+            handoff_ms: 3.,
+            decode_ms,
+            worst_gap_ms: decode_ms,
+            predicted: vec![],
+        };
+        let mut samples = RoundSamples::default();
+        // Completion times 40, 30, 20. Median prefill + median decode + 5 is 25.
+        // Only request zero is priced. Paired round costs are 90, 105, 95.
+        for (wall, prefill, decode) in [(80., 25., 10.), (100., 5., 20.), (95., 10., 5.)] {
+            samples.record(
+                &config,
+                wall,
+                &[request(prefill, decode), request(50., 20.)],
+            )?;
+        }
+        let mut check = |config: &Config| samples.summarize(config, Schedule::Concurrent, "test");
+        assert_eq!(check(&config), (95., true));
+        config.models[0].max_completion_ms = NonZeroU64::new(29);
+        assert_eq!(check(&config), (95., false));
+        config.models[0].max_completion_ms = None;
+        config.models[0].max_observed_completion_ms = NonZeroU64::new(39);
+        assert_eq!(check(&config), (95., false));
+        config.models[0].decode_steps = 0;
+        config.placements()?;
+        assert_eq!(request(9., 0.).completion_ms(), 14.);
         Ok(())
     }
 

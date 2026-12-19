@@ -946,6 +946,26 @@ Calibration and paired guard replay use the same formula. A soft target
 never overrides a failed latency gate. The exported plan contains the
 chosen routes, so changing objectives requires a fresh calibration.
 
+To account for when each request finishes, set `completion_cost` on the
+models whose responses matter. The clock starts at that request's own
+arrival and includes queueing, prefill, handoff and all decode steps.
+It excludes HTTP overhead and time waiting for peers after the last
+prediction. A short request can finish much earlier even when the batch
+wall time barely changes.
+
+```python
+for model in plan["models"]:
+    model["completion_cost"] = {"target_ms": 0, "weight_percent": 100}
+small.update(max_completion_ms=180, max_observed_completion_ms=220)
+```
+
+These weights price one round as batch wall time plus the sum of individual
+completion times when no other costs are set. The two optional limits apply
+to the median and slowest observed completion for that model. They also
+work for a single prediction with `decode_steps=0`. Inspect
+`median_completion_ms` and `observed_completion_ms` in each `latency_check`.
+Choose limits from local service requirements.
+
 The probe checks hard limits before ranking by round cost and optional
 setup cost, then again over `runs` rounds with fresh sessions. By default
 it reopens only the winner. Set `plan["drift_search"]["max_validation_candidates"] = 3`
