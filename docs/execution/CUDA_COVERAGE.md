@@ -356,6 +356,12 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 
+The opt-in standalone CUDA residual RMSNorm fusion uses a private rewrite
+instead of emitting `com.microsoft::SkipSimplifiedLayerNormalization`. It
+retains the same BF16 add rounding, normalization kernel, and residual output.
+Serializable standalone graphs keep the standard operators. Direct contrib
+models and ORT's internal fusion still use the existing contrib registration.
+
 Standalone CUDA rewrites a closed `Sigmoid(X)` / `Mul(X, sigmoid)` pair in
 Float16 or BFloat16 to `pkg.nxrt._private.cuda::DecomposedSilu`. It preserves
 both narrow stores and can fuse into SwiGLU. This internal registration is
