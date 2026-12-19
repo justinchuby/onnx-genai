@@ -121,6 +121,27 @@ fn device() -> Device {
 // cannot tell whether Drift silently fell back to several separate shaders.
 #[cfg(target_os = "macos")]
 fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
+    let ports = record_shader_ports(|api| {
+        let device = Device::open_device(api, 0)?;
+        super::graph::compile(&device, graph).map_err(|error| {
+            anyhow::anyhow!(
+                "expected one fused shader with only reshape views, lowering failed: {error}"
+            )
+        })?;
+        Ok(())
+    })?;
+    assert_eq!(
+        ports,
+        [(graph.inputs().len(), graph.outputs().len())],
+        "expected one shader consuming all inputs and producing all outputs"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn record_shader_ports(
+    compile: impl FnOnce(Api) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<(usize, usize)>> {
     thread_local! {
         static PORTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -132,7 +153,11 @@ fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
         // SAFETY: Device::info provides writable descriptor storage.
         unsafe {
             out.write(ffi::NxrtDriftDeviceInfo {
-                capabilities: u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32),
+                capabilities: u64::from(
+                    ffi::NXRT_DRIFT_FFI_SUBGROUP_32
+                        | ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER
+                        | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE,
+                ),
                 subgroup_width: 32,
                 max_threads_per_group: 512,
                 max_group_size: [512, 512, 64],
@@ -172,19 +197,9 @@ fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
     table.reshape = Some(reshape);
     table.device_info = Some(info);
     table.shader = Some(shader);
-    let device = Device::open_device(Api::from_test_table(table), 0)?;
     PORTS.take();
-    super::graph::compile(&device, graph).map_err(|error| {
-        anyhow::anyhow!(
-            "expected one fused shader with only reshape views, lowering failed: {error}"
-        )
-    })?;
-    assert_eq!(
-        PORTS.take(),
-        [(graph.inputs().len(), graph.outputs().len())],
-        "expected one shader consuming all inputs and producing all outputs"
-    );
-    Ok(())
+    compile(Api::from_test_table(table))?;
+    Ok(PORTS.take())
 }
 
 #[test]
