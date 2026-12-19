@@ -1296,6 +1296,16 @@ For one whole reference, one guard, one extra width and two cuts per
 width, set `max_candidates` to at least seven. The baseline remains
 eligible even if every proposed width fails on the device.
 
+For two to four distinct lengths, a searched guard whose tile equals
+the longest prompt can compile each length as its own procedure in
+the same weight bank. With 433, 379, 307 and 84 rows, each prompt
+takes one launch per funded projection without padding. Linear outputs
+that cannot bind every width densely keep the ordinary tile schedule.
+The exported `ane_prefill_widths` list preserves the calibrated bank,
+including lengths later routed to Drift. Only approved guard lengths
+can select the alternate route. Plans without this field retain the
+ordinary schedule.
+
 On reopening a guard, the longest approved prompt determines the
 available banks. Lengths assigned to whole Drift still count toward
 request volume and contribute zero ANE savings. If a cut loses funding,

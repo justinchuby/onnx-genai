@@ -26,6 +26,7 @@ pub struct ApplePlacement {
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
     tile_rows: NonZeroUsize,
+    exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
     pub decode_steps: usize,
@@ -55,6 +56,7 @@ impl ApplePlacement {
     fn profile(&self) -> nxrt_ep_ane::prefill::Profile {
         nxrt_ep_ane::prefill::Profile {
             tile_rows: self.tile_rows,
+            exact_prefill: self.exact_prefill,
             linear_prefill: self.linear_prefill,
             ..provider::profile(self.decode)
         }
@@ -72,6 +74,7 @@ impl ApplePlacement {
             direct_input: true,
             decode_pair_us: None,
             tile_rows: provider::profile(decode).tile_rows,
+            exact_prefill: None,
             drift_projection: None,
             prefix_owner: None,
             assigned: None,
@@ -266,6 +269,7 @@ impl Drop for PlacementRun {
             rows,
             surface_bytes,
             reused_surface_bytes,
+            padding_rows = self.counters.padding_rows(),
             paired_dispatches = self.counters.paired_dispatches(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),

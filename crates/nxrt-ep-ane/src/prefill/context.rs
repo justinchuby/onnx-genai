@@ -175,6 +175,7 @@ mod tests {
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
         let shared = Arc::new(SharedProgram {
+            exact_prefill: None,
             banks: Arc::new([bank.clone()]),
             surfaces: Some(Arc::default()),
             compiled: Arc::default(),

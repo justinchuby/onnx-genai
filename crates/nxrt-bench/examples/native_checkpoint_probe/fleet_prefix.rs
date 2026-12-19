@@ -165,8 +165,7 @@ impl std::fmt::Debug for Prefix {
 }
 
 impl Prefix {
-    pub fn new(model: &Model, demand: Demand, admission: Arc<Admission>) -> Self {
-        let profile = model.profile(model.ane_decode);
+    pub fn new(model: &Model, profile: Profile, demand: Demand, admission: Arc<Admission>) -> Self {
         Self {
             demand,
             profile,
