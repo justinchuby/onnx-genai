@@ -869,12 +869,15 @@ pub fn combine_decode_partials(
 #[inline]
 fn softmax_in_place(scores: &mut [f32], exp: SoftmaxExp) {
     // Fixed-capacity and causal masks often leave a long -inf suffix.
-    // Locate it after all bias and mask operations so holes, finite fills
-    // and NaNs still take part in the original reduction, in order.
-    let end = scores
-        .iter()
-        .rposition(|&x| x != f32::NEG_INFINITY)
-        .map_or(0, |i| i + 1);
+    // Skip only fully masked chunks after all bias and mask operations.
+    // Holes, finite fills and NaNs still participate in the reduction.
+    let mut end = scores.len();
+    while end >= 8 && scores[end - 8..end] == [f32::NEG_INFINITY; 8] {
+        end -= 8;
+    }
+    while end > 0 && scores[end - 1] == f32::NEG_INFINITY {
+        end -= 1;
+    }
     let (active, masked) = scores.split_at_mut(end);
     masked.fill(0.0);
     let max = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1884,8 +1887,11 @@ mod tests {
                 &[OFF, f32::NAN],
                 &[0.5, f32::NAN, -1.0],
                 &[f32::INFINITY, OFF, 1.0],
+                &[0., OFF, 1., 2., 3., 4., 5., 6., 8.],
+                &[1., 2., OFF, 0., f32::NAN, 0., 8., 2., 3.],
+                &[f32::NAN; 16],
             ] {
-                for tail in [0, 1, 3, 16, 513] {
+                for tail in [0, 1, 3, 7, 8, 9, 16, 513] {
                     let mut row = prefix.to_vec();
                     row.resize(row.len() + tail, OFF);
                     let max = row.iter().copied().fold(OFF, f32::max);
