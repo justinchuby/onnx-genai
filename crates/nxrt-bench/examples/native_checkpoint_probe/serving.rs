@@ -731,6 +731,32 @@ impl LatencyCost {
     }
 }
 
+/// Calibration cases can tighten the model-wide response limits.
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a prompt string or an object with text and optional positive integer max_first_token_ms, max_observed_first_token_ms, max_completion_ms and max_observed_completion_ms"
+)]
+enum Prompt {
+    Text(String),
+    Timed {
+        text: String,
+        max_first_token_ms: Option<NonZeroU64>,
+        max_observed_first_token_ms: Option<NonZeroU64>,
+        max_completion_ms: Option<NonZeroU64>,
+        max_observed_completion_ms: Option<NonZeroU64>,
+    },
+}
+
+impl Prompt {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text) | Self::Timed { text, .. } => text,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
@@ -739,7 +765,7 @@ struct Model {
     path: PathBuf,
     host_bytes: NonZeroU64,
     context: NonZeroUsize,
-    prompt: String,
+    prompt: Prompt,
     decode_steps: usize,
     expected_requests: NonZeroU64,
     first_token_cost: Option<LatencyCost>,
@@ -779,7 +805,7 @@ struct Model {
     split_cut_probes: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     #[serde(default)]
-    guard_prompts: Vec<String>,
+    guard_prompts: Vec<Prompt>,
     #[cfg(feature = "ane")]
     guard_prompt_weights: Option<Vec<std::num::NonZeroU32>>,
     drift_projection: Option<PathBuf>,
@@ -999,7 +1025,7 @@ fn serve(
     let mut prefix = None;
     let prompt = source
         .tokenizer()?
-        .encode(&model.prompt)
+        .encode(model.prompt.text())
         .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
     #[cfg(feature = "ane")]
     let extra = if model.guard_prompt_weights.is_some()
@@ -1008,10 +1034,10 @@ fn serve(
         model
             .guard_prompts
             .iter()
-            .map(|text| {
+            .map(|prompt| {
                 source
                     .tokenizer()?
-                    .encode(text)
+                    .encode(prompt.text())
                     .map_err(|e| anyhow::anyhow!("tokenize additional guard prompt: {e}"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?
@@ -1837,9 +1863,15 @@ impl RoundSamples {
         Ok(())
     }
 
-    fn summarize(&mut self, config: &Config, schedule: Schedule, phase: &str) -> (f64, bool) {
+    fn summarize(
+        &mut self,
+        config: &Config,
+        schedule: Schedule,
+        phase: &str,
+        extra: Option<usize>,
+    ) -> (f64, bool) {
         let cost = median(&mut self.costs);
-        let eligible = meets_limits(config, &mut self.latency, schedule, phase);
+        let eligible = meets_limits(config, &mut self.latency, schedule, phase, extra);
         println!(
             "{}",
             json!({"round_cost":phase,"schedule":schedule,"median_wall_ms":median(&mut self.wall),"median_cost_ms":cost,"eligible":eligible})
@@ -1880,6 +1912,16 @@ impl LatencyBounds {
         }
     }
 
+    fn tighten(&mut self, median: Option<NonZeroU64>, peak: Option<NonZeroU64>) {
+        let other = Self::milliseconds(median, peak);
+        if let Some(limit) = other.median {
+            self.median = Some(self.median.map_or(limit, |v| v.min(limit)));
+        }
+        if let Some(limit) = other.peak {
+            self.peak = Some(self.peak.map_or(limit, |v| v.min(limit)));
+        }
+    }
+
     fn check(&self, samples: &mut [f64]) -> LatencyCheck {
         let median = median(samples);
         // Computing the median sorts the same set of measured requests.
@@ -1897,9 +1939,32 @@ impl Model {
         self.decode_steps as f64 * 1000. / f64::from(tps.get())
     }
 
-    fn latency_bounds(&self) -> [LatencyBounds; 4] {
+    fn latency_bounds(&self, extra: Option<usize>) -> [LatencyBounds; 4] {
+        #[cfg(feature = "ane")]
+        let prompt = extra
+            .and_then(|i| self.guard_prompts.get(i))
+            .unwrap_or(&self.prompt);
+        #[cfg(not(feature = "ane"))]
+        let _ = extra;
+        #[cfg(not(feature = "ane"))]
+        let prompt = &self.prompt;
+        let mut first =
+            LatencyBounds::milliseconds(self.max_first_token_ms, self.max_observed_first_token_ms);
+        let mut completion =
+            LatencyBounds::milliseconds(self.max_completion_ms, self.max_observed_completion_ms);
+        if let Prompt::Timed {
+            max_first_token_ms,
+            max_observed_first_token_ms,
+            max_completion_ms,
+            max_observed_completion_ms,
+            ..
+        } = prompt
+        {
+            first.tighten(*max_first_token_ms, *max_observed_first_token_ms);
+            completion.tighten(*max_completion_ms, *max_observed_completion_ms);
+        }
         [
-            LatencyBounds::milliseconds(self.max_first_token_ms, self.max_observed_first_token_ms),
+            first,
             LatencyBounds::milliseconds(self.max_decode_gap_ms, self.max_observed_decode_gap_ms),
             LatencyBounds {
                 median: self.min_decode_tps.map(|tps| self.decode_budget_ms(tps)),
@@ -1907,7 +1972,7 @@ impl Model {
                     .min_observed_decode_tps
                     .map(|tps| self.decode_budget_ms(tps)),
             },
-            LatencyBounds::milliseconds(self.max_completion_ms, self.max_observed_completion_ms),
+            completion,
         ]
     }
 }
@@ -1920,8 +1985,15 @@ impl LatencySamples {
         self.completion.push(request.completion_ms());
     }
 
-    fn meets(&mut self, model: &Model, index: usize, schedule: Schedule, phase: &str) -> bool {
-        let [first_limit, gap_limit, decode_limit, completion_limit] = model.latency_bounds();
+    fn meets(
+        &mut self,
+        model: &Model,
+        index: usize,
+        schedule: Schedule,
+        phase: &str,
+        extra: Option<usize>,
+    ) -> bool {
+        let [first_limit, gap_limit, decode_limit, completion_limit] = model.latency_bounds(extra);
         let first = first_limit.check(&mut self.first);
         let gap = gap_limit.check(&mut self.gaps);
         let completion = completion_limit.check(&mut self.completion);
@@ -1941,11 +2013,11 @@ impl LatencySamples {
                 "observed_min_decode_tps":rate(decode.peak),
                 "min_decode_tps":model.min_decode_tps,"min_observed_decode_tps":model.min_observed_decode_tps,
                 "completion_cost":model.completion_cost,
-                "median_completion_ms":completion.median,"max_completion_ms":model.max_completion_ms,
-                "observed_completion_ms":completion.peak,"max_observed_completion_ms":model.max_observed_completion_ms,
-                "observed_first_token_ms":first.peak,"max_observed_first_token_ms":model.max_observed_first_token_ms,
+                "median_completion_ms":completion.median,"max_completion_ms":completion_limit.median,
+                "observed_completion_ms":completion.peak,"max_observed_completion_ms":completion_limit.peak,
+                "observed_first_token_ms":first.peak,"max_observed_first_token_ms":first_limit.peak,
                 "observed_decode_gap_ms":gap.peak,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
-                "max_first_token_ms":model.max_first_token_ms,"max_decode_gap_ms":model.max_decode_gap_ms,
+                "max_first_token_ms":first_limit.median,"max_decode_gap_ms":model.max_decode_gap_ms,
                 "eligible":pass
             })
         );
@@ -1958,10 +2030,11 @@ fn meets_limits(
     samples: &mut [LatencySamples],
     schedule: Schedule,
     phase: &str,
+    extra: Option<usize>,
 ) -> bool {
     let mut pass = true;
     for (i, (model, stats)) in config.models.iter().zip(samples).enumerate() {
-        pass &= stats.meets(model, i, schedule, phase);
+        pass &= stats.meets(model, i, schedule, phase, extra);
     }
     pass
 }
@@ -2224,7 +2297,7 @@ fn measure(
     let (medians, eligible): (Vec<_>, Vec<_>) = schedules
         .iter()
         .zip(&mut samples)
-        .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration"))
+        .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration", case.extra))
         .unzip();
     let score = rank_schedules(
         config.arrival_mix(),
@@ -2250,7 +2323,7 @@ fn validate_latency(
     let constrained = config
         .models
         .iter()
-        .flat_map(Model::latency_bounds)
+        .flat_map(|m| m.latency_bounds(None))
         .any(|bounds| bounds.median.is_some() || bounds.peak.is_some());
     let mut samples = vec![LatencySamples::default(); workers.len()];
     let rounds = if constrained { config.runs.get() } else { 1 };
@@ -2261,7 +2334,7 @@ fn validate_latency(
         }
     }
     ensure!(
-        meets_limits(config, &mut samples, schedule, "validation"),
+        meets_limits(config, &mut samples, schedule, "validation", None),
         NoPlacement("reopened placement exceeded model latency limits")
     );
     Ok(())
@@ -2883,7 +2956,7 @@ mod tests {
             path: PathBuf::new(),
             host_bytes: NonZeroU64::MIN,
             context: NonZeroUsize::MIN,
-            prompt: "test".to_owned(),
+            prompt: Prompt::Text("test".into()),
             decode_steps: 4,
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
             first_token_cost: None,
@@ -4396,7 +4469,7 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.models[0]
                 .guard_prompts
-                .push("second prompt".into());
+                .push(Prompt::Text("second prompt".into()));
             assert!(weighted.placements().is_err());
             weighted.models[0].guard_prompt_weights = weights(json!([1, 7]));
             assert_eq!(weighted.placements().unwrap(), plans);
@@ -4944,19 +5017,19 @@ mod tests {
             samples.record(&config, wall, &[request(duration)])?;
         }
         assert_eq!(
-            samples.summarize(&config, Schedule::Concurrent, "calibration"),
+            samples.summarize(&config, Schedule::Concurrent, "calibration", None),
             (117., true)
         );
         config.models[0].min_observed_decode_tps = NonZeroU32::new(170);
         assert_eq!(
-            samples.summarize(&config, Schedule::Concurrent, "guard_trial"),
+            samples.summarize(&config, Schedule::Concurrent, "guard_trial", None),
             (117., false)
         );
         config.models[0].min_observed_decode_tps = None;
         config.models[0].min_decode_tps = NonZeroU32::new(201);
         assert!(
             !samples
-                .summarize(&config, Schedule::Concurrent, "validation")
+                .summarize(&config, Schedule::Concurrent, "validation", None)
                 .1
         );
         config.models[0].decode_steps = 0;
@@ -5004,12 +5077,12 @@ mod tests {
             samples.record(&config, wall, &[request(prefill, 10.), request(30., gap)])?;
         }
         assert_eq!(
-            samples.summarize(&config, Schedule::Concurrent, "calibration"),
+            samples.summarize(&config, Schedule::Concurrent, "calibration", None),
             (94., true)
         );
         config.models[0].max_observed_first_token_ms = NonZeroU64::new(29);
         assert_eq!(
-            samples.summarize(&config, Schedule::Concurrent, "guard_trial"),
+            samples.summarize(&config, Schedule::Concurrent, "guard_trial", None),
             (94., false)
         );
         config.models[1].decode_steps = 0;
@@ -5054,7 +5127,8 @@ mod tests {
                 &[request(prefill, decode), request(50., 20.)],
             )?;
         }
-        let mut check = |config: &Config| samples.summarize(config, Schedule::Concurrent, "test");
+        let mut check =
+            |config: &Config| samples.summarize(config, Schedule::Concurrent, "test", None);
         assert_eq!(check(&config), (95., true));
         config.models[0].max_completion_ms = NonZeroU64::new(29);
         assert_eq!(check(&config), (95., false));
@@ -5064,6 +5138,69 @@ mod tests {
         config.models[0].decode_steps = 0;
         config.placements()?;
         assert_eq!(request(9., 0.).completion_ms(), 14.);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_limits_preserve_strings_and_reject_invalid_budgets() -> anyhow::Result<()> {
+        let mut doc = serde_json::to_value(model(1))?;
+        assert_eq!(doc["prompt"], "test");
+        for invalid in [
+            json!({"text":"x","max_first_token_ms":0}),
+            json!({"text":"x","max_first_tokens_ms":1}),
+            json!({"max_completion_ms":10}),
+        ] {
+            doc["prompt"] = invalid;
+            assert!(serde_json::from_value::<Model>(doc.clone()).is_err());
+        }
+        doc["prompt"] =
+            json!({"text":"base","max_first_token_ms":55,"max_observed_completion_ms":80});
+        let parsed: Model = serde_json::from_value(doc)?;
+        assert_eq!(parsed.prompt.text(), "base");
+        let [first, _, _, completion] = parsed.latency_bounds(None);
+        assert_eq!(first.median, Some(55.));
+        assert_eq!(completion.peak, Some(80.));
+        Ok(())
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn prompt_limits_follow_the_measured_request_in_calibration_and_replay() -> anyhow::Result<()> {
+        let mut m = model(1);
+        m.max_first_token_ms = NonZeroU64::new(100);
+        m.prompt = serde_json::from_value(json!({"text":"short","max_first_token_ms":55}))?;
+        m.guard_prompts = serde_json::from_value(json!([
+            {"text":"long","max_first_token_ms":150,"max_completion_ms":75},
+            "plain",
+            {"text":"peak","max_observed_first_token_ms":69},
+            {"text":"completion","max_observed_completion_ms":84},
+            {"text":"median","max_completion_ms":74}
+        ]))?;
+        let mut samples = LatencySamples::default();
+        for prefill_ms in [55., 54., 65.] {
+            samples.record(&Measure {
+                guard_alternate: None,
+                queue_ms: 2.,
+                prefill_ms,
+                handoff_ms: 3.,
+                decode_ms: 15.,
+                worst_gap_ms: 4.,
+                predicted: vec![],
+            });
+        }
+        assert_eq!(m.latency_bounds(Some(0))[0].median, Some(100.));
+        for phase in ["calibration", "guard_trial", "guard_whole"] {
+            let mut meets = |extra| samples.meets(&m, 0, Schedule::Concurrent, phase, extra);
+            assert!(!meets(None));
+            assert!(meets(Some(0)));
+            assert!(meets(Some(1)));
+            assert!(!meets(Some(2)));
+            assert!(!meets(Some(3)));
+            assert!(!meets(Some(4)));
+        }
+        // Peers always replay their base request during a guard comparison.
+        m.guard_prompts.clear();
+        assert!(!samples.meets(&m, 1, Schedule::Concurrent, "guard_trial", Some(0)));
         Ok(())
     }
 
@@ -5083,7 +5220,7 @@ mod tests {
                 predicted: vec![1],
             });
         }
-        let mut meets = |m: &Model| samples.meets(m, 0, Schedule::Concurrent, "test");
+        let mut meets = |m: &Model| samples.meets(m, 0, Schedule::Concurrent, "test", None);
         m.max_first_token_ms = NonZeroU64::new(17);
         assert!(meets(&m));
         m.max_observed_first_token_ms = NonZeroU64::new(29);
@@ -5112,7 +5249,7 @@ mod tests {
         model.max_first_token_ms = NonZeroU64::new(17);
         model.max_decode_gap_ms = NonZeroU64::new(8);
         let meets = |samples: &mut LatencySamples, m: &Model| {
-            samples.meets(m, 0, Schedule::Concurrent, "test")
+            samples.meets(m, 0, Schedule::Concurrent, "test", None)
         };
         assert!(meets(&mut samples, &model));
         model.max_observed_decode_gap_ms = NonZeroU64::new(19);
