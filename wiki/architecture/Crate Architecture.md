@@ -26,8 +26,10 @@ nxrt 从模型导入一直覆盖到部署。单图推理可以直接使用原生
 
 ```mermaid
 flowchart TB
-    SURFACE[Product surfaces<br/>CLI · server · Python · C]
-    FACADE[Rust generation facade]
+    SURFACE[Local surfaces<br/>CLI · Python · C]
+    SERVER[HTTP server or Rust application]
+    SERVING[nxrt-serving · transport-independent runtime]
+    FACADE[Rust inference facade]
     DIRECT[Direct graph APIs]
     ENGINE[Generation engine]
     POLICY[Metadata · scheduler · KV · preprocess]
@@ -40,7 +42,9 @@ flowchart TB
     EPS[Execution providers]
 
     SURFACE --> ENGINE
+    SERVER --> SERVING --> ENGINE
     FACADE --> ENGINE
+    FACADE -->|serving feature| SERVING
     DIRECT --> SESSION
     ENGINE --> POLICY
     ENGINE --> INGRESS
@@ -58,9 +62,10 @@ flowchart TB
 
 | Crate | 角色 |
 |---|---|
-| `nxrt` | Rust 生成接口的入口，集中导出引擎、模型元数据等公共 API |
+| `nxrt` | Rust 推理接口的入口，导出引擎和模型元数据等公共 API；`serving` feature 提供服务 API |
 | `nxrt-cli` | 统一的 CLI 与交互式 REPL |
-| `nxrt-server` | 提供 OpenAI 风格的 HTTP/SSE 接口，管理服务端会话、访问权限和缓存发布 |
+| `nxrt-server` | 提供 HTTP 路由、鉴权、响应格式和 SSE/WebSocket 传输 |
+| `nxrt-serving` | 管理模型目录、加载与驱逐、worker、准入、会话租约和请求准备；可独立于 HTTP 使用 |
 | `nxrt-python` | Python 接口，生成入口为 `nxrt.genai` |
 | `nxrt-genai-capi` | 面向 C 的 GenAI API |
 | `nxrt-router` | 路由/模型选择支持 |
@@ -78,8 +83,9 @@ flowchart TB
 | `nxrt-preprocess` | 共享媒体编解码，以及按模型声明处理图像和音频 |
 | `nxrt-ort` | 适配 ONNX Runtime 会话、张量和设备接口 |
 
-例如，HTTP 服务负责接收一张图片，预处理库负责把它变成模型需要的张量，引擎再按工作流
-调用视觉组件和解码器。CLI 或 Python 可以复用同一套预处理和生成逻辑。
+例如，HTTP 层接收一张图片，服务运行时把请求交给指定模型的 worker。共享预处理按模型
+契约准备输入，引擎再按工作流调用视觉组件和解码器。Rust 应用可以复用同一套服务运行时，
+自己决定如何接收请求、返回结果。参见 [Rust 服务 API](../../docs/RUST_SERVING.md)。
 
 ## 原生运行时层
 
