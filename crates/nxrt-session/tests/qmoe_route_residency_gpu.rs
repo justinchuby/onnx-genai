@@ -423,7 +423,9 @@ fn reservation_ranges(
                 .expect("residency")
                 .coarse_route_bank_reservation(scope, value)
                 .expect("dedicated reservation");
-            let base = allocator.with_reservation_mut(|reservation, _| reservation.base_ptr());
+            let base = allocator
+                .with_reservation_mut(|reservation, _| reservation.base_ptr())
+                .expect("live coarse route reservation");
             let reserved = allocator.committed_and_reserved().1 as u64;
             (base, base + reserved, allocator.device_key())
         })

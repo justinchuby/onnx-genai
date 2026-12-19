@@ -424,6 +424,89 @@ fn lowering_an_authority_can_trim_unmapped_pool_handles() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn deferred_pool_disposal_restores_the_capture_threads_cuda_context() {
+    use cudarc::driver::sys as cu;
+    use nxrt_cuda_memory::capture_gate::CaptureExclusion;
+
+    struct RawContext(cu::CUcontext);
+    impl Drop for RawContext {
+        fn drop(&mut self) {
+            let _ = unsafe { cu::cuCtxDestroy_v2(self.0) };
+        }
+    }
+    fn current() -> cu::CUcontext {
+        let mut context = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { cu::cuCtxGetCurrent(&mut context) },
+            cu::CUresult::CUDA_SUCCESS
+        );
+        context
+    }
+
+    let pool_context = CudaContext::new(0).expect("CUDA driver");
+    let pool_identity = current();
+    assert!(!pool_identity.is_null());
+    let governor = LedgerGovernor::new(LeaseLedger::new(64 << 20, 0, 0));
+    let granule = CudaVirtualBacking::new(Arc::clone(&pool_context), 0).granularity();
+    let pool = PhysicalHandlePool::get_or_create(
+        pool_context,
+        0,
+        granule,
+        &governor,
+        HOLDER,
+        MemoryRole::KvCache,
+    )
+    .expect("pool");
+    let backing = CudaVirtualBacking::with_physical_pool(Arc::clone(&pool));
+    let mut reservation = backing.reserve(granule).expect("reservation");
+    backing.commit(&mut reservation, 0, granule).expect("map");
+    backing
+        .release(&mut reservation, 0, granule)
+        .expect("return to pool");
+    drop(reservation);
+    drop(backing);
+    assert_eq!(governor.used(Tier::Device), granule as u64);
+
+    let mut device = 0;
+    assert_eq!(
+        unsafe { cu::cuDeviceGet(&mut device, 0) },
+        cu::CUresult::CUDA_SUCCESS
+    );
+    let mut raw = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { cu::cuCtxCreate_v4(&mut raw, std::ptr::null_mut(), 0, device) },
+        cu::CUresult::CUDA_SUCCESS
+    );
+    let capture_context = RawContext(raw);
+    assert_ne!(capture_context.0, pool_identity);
+    assert_eq!(current(), capture_context.0);
+    let capture = CaptureExclusion::acquire();
+    std::thread::spawn(move || drop(pool))
+        .join()
+        .expect("queue the last pool owner");
+    assert_eq!(
+        governor.used(Tier::Device),
+        granule as u64,
+        "do not dispose during capture"
+    );
+    drop(capture);
+    assert_eq!(
+        governor.used(Tier::Device),
+        0,
+        "capture teardown drained pool disposal"
+    );
+    assert_eq!(
+        current(),
+        capture_context.0,
+        "cleanup must restore the draining thread's context"
+    );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn failed_teardown_synchronization_never_reuses_or_releases_a_live_handle() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
