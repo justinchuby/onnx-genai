@@ -225,6 +225,32 @@ fn equal_string_broadcasts_exact_values_to_bool_at_opset_19_and_later() {
 }
 
 #[test]
+fn equal_conversion_respects_the_source_operand_types() {
+    let build = |policy: &str, opset, dtype| {
+        InferenceSession::builder()
+            .model_graph(
+                equal_graph(opset, dtype),
+                std::sync::Arc::new(nxrt_loader::WeightStore::new()),
+            )
+            .option("opset_conversion", policy)
+            .build()
+    };
+    for policy in ["strict", "none"] {
+        let error = build(policy, 18, DataType::String)
+            .err()
+            .expect("string Equal requires opset 19");
+        let message = error.to_string();
+        assert!(
+            message.contains("Equal") && message.contains("opset 19"),
+            "{policy}: {message}"
+        );
+    }
+    // A blanket refusal to convert Equal would pass auto mode via fallback.
+    build("strict", 18, DataType::Float32).unwrap();
+    build("strict", 19, DataType::String).unwrap();
+}
+
+#[test]
 fn equal_string_requires_opset_19_without_changing_pre_19_numeric_equal() {
     let error = InferenceSession::from_graph(equal_graph(18, DataType::String))
         .err()
