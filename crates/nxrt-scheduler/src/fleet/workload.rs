@@ -19,6 +19,25 @@ pub fn round_cost_ms(
     wall_ms: f64,
     latencies: impl IntoIterator<Item = LatencySample>,
 ) -> Option<f64> {
+    price_ms(wall_ms, latencies, f64::INFINITY)
+}
+
+/// Rank work that could move to another resource. Credit at most the
+/// duration of this phase against each affected latency target. Pass only
+/// metrics whose measured interval includes the phase. This optimistic
+/// price is for prioritizing trials, never for admitting a placement.
+pub fn phase_cost_ms(
+    duration_ms: f64,
+    latencies: impl IntoIterator<Item = LatencySample>,
+) -> Option<f64> {
+    price_ms(duration_ms, latencies, duration_ms)
+}
+
+fn price_ms(
+    wall_ms: f64,
+    latencies: impl IntoIterator<Item = LatencySample>,
+    max_reduction_ms: f64,
+) -> Option<f64> {
     if !valid(wall_ms) {
         return None;
     }
@@ -28,7 +47,7 @@ pub fn round_cost_ms(
             return None;
         }
         let over = (sample.observed_ms - f64::from(sample.target_ms)).max(0.);
-        cost += over * (f64::from(sample.weight_percent.get()) / 100.);
+        cost += over.min(max_reduction_ms) * (f64::from(sample.weight_percent.get()) / 100.);
     }
     cost.is_finite().then_some(cost)
 }
@@ -291,6 +310,22 @@ mod tests {
             assert!(round_cost_ms(10., [sample(bad)]).is_none());
         }
         assert!(round_cost_ms(f64::MAX, [sample(f64::MAX)]).is_none());
+    }
+
+    #[test]
+    fn phase_price_caps_each_penalty_at_the_work_that_can_move() {
+        let sample = |observed_ms| LatencySample {
+            observed_ms,
+            target_ms: 50,
+            weight_percent: NonZeroU32::new(200).unwrap(),
+        };
+        let metrics = [sample(45.), sample(53.), sample(90.)];
+        assert_eq!(phase_cost_ms(10., []), Some(10.));
+        assert_eq!(phase_cost_ms(10., metrics), Some(36.));
+        assert_eq!(round_cost_ms(10., metrics), Some(96.));
+        assert_eq!(phase_cost_ms(0., metrics), Some(0.));
+        assert_eq!(phase_cost_ms(f64::NAN, metrics), None);
+        assert_eq!(phase_cost_ms(10., [sample(f64::INFINITY)]), None);
     }
 
     fn route<const N: usize>(setup_ms: f64, cases: [Option<f64>; N]) -> RouteCost {

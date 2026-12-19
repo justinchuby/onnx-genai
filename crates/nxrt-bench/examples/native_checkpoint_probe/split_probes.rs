@@ -1,7 +1,7 @@
 //! Use measured primary work to prioritize independent prefill handoffs.
 //! A proposal still has to pass normal calibration and replay.
 use super::*;
-use nxrt_scheduler::fleet::workload::{JointSearch, weighted_mean};
+use nxrt_scheduler::fleet::workload::{JointSearch, phase_cost_ms, weighted_mean};
 use std::num::NonZeroU32;
 
 fn eligible<'a>(config: &'a Config, search: &'a DriftSearch) -> impl Iterator<Item = usize> + 'a {
@@ -226,11 +226,18 @@ pub(super) fn tile_candidates(
     Ok(candidates)
 }
 
+#[derive(Clone, Default)]
+struct Prefills {
+    duration: Vec<f64>,
+    price: Vec<f64>,
+}
+
 pub(super) struct Samples<'a> {
+    config: &'a Config,
     search: &'a DriftSearch,
     limit: NonZeroUsize,
-    // Per schedule, then model. Exclude cold starts, queue and decode.
-    times: Vec<Vec<Vec<f64>>>,
+    // Warm rounds per schedule, then model.
+    times: Vec<Vec<Prefills>>,
 }
 
 impl<'a> Samples<'a> {
@@ -240,41 +247,53 @@ impl<'a> Samples<'a> {
         (placement.whole.len() == config.models.len()).then(|| Self {
             search,
             limit,
-            times: vec![vec![vec![]; config.models.len()]; config.schedules().len()],
+            config,
+            times: vec![vec![Prefills::default(); config.models.len()]; config.schedules().len()],
         })
     }
 
-    pub(super) fn record(&mut self, schedule: usize, requests: &[Measure]) {
-        for (times, request) in self.times[schedule].iter_mut().zip(requests) {
-            times.push(request.prefill_ms);
+    pub(super) fn record(&mut self, schedule: usize, requests: &[Measure]) -> anyhow::Result<()> {
+        for (i, (times, request)) in self.times[schedule].iter_mut().zip(requests).enumerate() {
+            let metrics = request.prefill_latencies(&self.config.models[i]);
+            let price = phase_cost_ms(request.prefill_ms, metrics.into_iter().flatten())
+                .with_context(|| format!("invalid prefill price for model {i}, schedule {schedule}. Check timings and latency weights"))?;
+            times.duration.push(request.prefill_ms);
+            times.price.push(price);
         }
+        Ok(())
     }
 
-    pub(super) fn propose(
-        mut self,
-        config: &Config,
-        whole: &Placement,
-    ) -> anyhow::Result<Vec<Placement>> {
+    pub(super) fn propose(mut self, whole: &Placement) -> anyhow::Result<Vec<Placement>> {
+        let config = self.config;
+        let mut durations = vec![];
         let mut ranking = vec![];
         for i in eligible(config, self.search) {
             let mut costs = Vec::new();
+            let mut raw = Vec::new();
             for (s, samples) in self.times.iter_mut().enumerate() {
                 let weight = config
                     .arrival_mix()
                     .map_or(NonZeroU32::MIN, |mix| mix[s].weight);
                 let times = &mut samples[i];
                 ensure!(
-                    !times.is_empty() && times.iter().all(|t| t.is_finite() && *t >= 0.),
+                    !times.duration.is_empty(),
                     "missing or invalid prefill time for model {i}, schedule {s}. Rerun whole calibration"
                 );
-                costs.push((weight, Some(median(times))));
+                raw.push((weight, Some(median(&mut times.duration))));
+                costs.push((weight, Some(median(&mut times.price))));
             }
+            durations.push((
+                i,
+                weighted_mean(&raw)
+                    .context("invalid prefill duration. Check schedule weights and timings")?,
+            ));
             ranking.push((
                 i,
                 weighted_mean(&costs)
                     .context("invalid prefill cost. Check schedule weights and timings")?,
             ));
         }
+        durations.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranking.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut plans = vec![];
         for &(index, _) in ranking.iter().take(self.limit.get()) {
@@ -282,7 +301,7 @@ impl<'a> Samples<'a> {
         }
         println!(
             "{}",
-            json!({"ranked_prefill_ms":ranking,"split_probes":self.limit,"split_candidates":plans.len()})
+            json!({"ranked_prefill_ms":durations,"ranked_prefill_cost_ms":ranking,"split_probes":self.limit,"split_candidates":plans.len()})
         );
         Ok(plans)
     }
