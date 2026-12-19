@@ -718,6 +718,153 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
 }
 
 #[test]
+#[ignore = "requires signed Qualcomm QAIRT HTP with registered I/O on Hexagon NPU hardware"]
+fn htp_real_hardware_opset29_runtime_a16w8_rhs_transpose() {
+    use nxrt_ep_qnn::{
+        ffi::{QNN_DATATYPE_SFIXED_POINT_8, QNN_DATATYPE_SFIXED_POINT_16},
+        lowering::QnnParamSpec,
+    };
+
+    const M: usize = 32;
+    const K: usize = 128;
+    const N: usize = 64;
+    const A_SCALE: f32 = 1.0 / 256.0;
+    const W_SCALE: f32 = 1.0 / 8.0;
+    const Y_SCALE: f32 = W_SCALE;
+
+    let mut g = Graph::new();
+    g.ensure_opset_import("", 29);
+    let a = add_val(&mut g, "a", DataType::Int16, &[M, K]);
+    let w = add_val(&mut g, "w", DataType::Int8, &[N, K]);
+    let y = add_val(&mut g, "y", DataType::Int16, &[M, N]);
+    let a_s = add_f32_init(&mut g, "a_s", &[], &[A_SCALE]);
+    let w_s = add_f32_init(&mut g, "w_s", &[], &[W_SCALE]);
+    let y_s = add_f32_init(&mut g, "y_s", &[], &[Y_SCALE]);
+    let zp16 = add_val(&mut g, "zp16", DataType::Int16, &[]);
+    set_inline_init(&mut g, zp16, DataType::Int16, vec![], vec![0, 0]);
+
+    let a_fp = add_val(&mut g, "a_fp", DataType::Float32, &[M, K]);
+    let w_fp = add_val(&mut g, "w_fp", DataType::Float32, &[N, K]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "DequantizeLinear",
+        vec![Some(a), Some(a_s), Some(zp16)],
+        vec![a_fp],
+    ));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "DequantizeLinear",
+        vec![Some(w), Some(w_s)],
+        vec![w_fp],
+    ));
+    let w_t = add_val(&mut g, "w_t", DataType::Float32, &[K, N]);
+    let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(w_fp)], vec![w_t]);
+    transpose
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+    g.insert_node(transpose);
+    let y_fp = add_val(&mut g, "y_fp", DataType::Float32, &[M, N]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(a_fp), Some(w_t)],
+        vec![y_fp],
+    ));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "QuantizeLinear",
+        vec![Some(y_fp), Some(y_s), Some(zp16)],
+        vec![y],
+    ));
+    g.set_inputs(vec![a, w]);
+    g.set_outputs(vec![y]);
+    g.validate()
+        .expect("valid standard opset 29 A16/W8 QDQ graph");
+
+    let runtime = QnnRuntime::new(QnnConfig::htp().with_library_dir(qnn_lib_dir()))
+        .expect("initialize the signed QAIRT HTP backend");
+    let shared = QnnSharedContext::new(runtime).expect("create signed HTP context");
+    let parts = partition_graph(&shared, &g, None, false).expect("partition without CPU fallback");
+    let [partition] = parts.as_slice() else {
+        panic!("expected exactly one HTP partition, got {parts:?}");
+    };
+    assert_eq!(partition.input_values, [a, w]);
+    assert_eq!(partition.output_values, [y]);
+    let [unit] = partition.units.as_slice() else {
+        panic!("expected one full-QDQ unit, got {:?}", partition.units);
+    };
+    assert_eq!(unit.consumed_nodes.len(), 5);
+    let [op] = unit.ops.as_slice() else {
+        panic!("expected one HTP MatMul, got {:?}", unit.ops);
+    };
+    assert_eq!(op.qnn_op_type, "MatMul");
+    assert!(op.params.contains(&QnnParamSpec::ScalarBool {
+        name: "transpose_in1",
+        value: true,
+    }));
+
+    let kernel = compile_partition(&shared, &g, None, partition, "runtime_a16w8".into())
+        .expect("compile transposed runtime-weight MatMul on signed HTP");
+    let kernel_debug = format!("{kernel:?}");
+    assert!(
+        kernel_debug.contains("zero_copy: true"),
+        "signed HTP fixture requires registered I/O; check rpcmem support and QAIRT libraries: {kernel_debug}"
+    );
+    let [a_spec, w_spec] = kernel.input_specs() else {
+        panic!(
+            "expected A16 and W8 APP_WRITE inputs, got {:?}",
+            kernel.input_specs()
+        );
+    };
+    assert_eq!(a_spec.data_type, QNN_DATATYPE_SFIXED_POINT_16);
+    assert_eq!(w_spec.onnx_name, "w");
+    assert_eq!(w_spec.data_type, QNN_DATATYPE_SFIXED_POINT_8);
+    assert_eq!(w_spec.dims, [N as u32, K as u32]);
+    assert_eq!(w_spec.byte_len, N * K);
+    assert_eq!(
+        kernel.output_specs()[0].data_type,
+        QNN_DATATYPE_SFIXED_POINT_16
+    );
+
+    let q: Vec<_> = (0..M * K)
+        .map(|i| {
+            let (m, k) = (i / K, i % K);
+            ((k * 13 + m * 7) % 11 + m / 11) as i16 - 6
+        })
+        .collect();
+    let a_bytes: Vec<_> = q.iter().flat_map(|&q| (q * 256).to_le_bytes()).collect();
+    let [first, second] = [0, 1].map(|case| {
+        let weights: Vec<_> = (0..N * K)
+            .map(|i| ((i * (11 + 2 * case) + (i / K) * 3 + case * 7) % 17) as i8 - 8)
+            .collect();
+        let w_bytes: Vec<_> = weights.iter().map(|&x| x as u8).collect();
+        let mut output = vec![0xa5; M * N * 2];
+        kernel
+            .execute_raw(&[&a_bytes, &w_bytes], &mut [&mut output])
+            .unwrap_or_else(|error| {
+                panic!("execute signed HTP with runtime weight set {case}: {error}")
+            });
+        for (i, &got) in output.as_chunks::<2>().0.iter().enumerate() {
+            let (m, n) = (i / N, i % N);
+            // A16 codes decode to q, and W8 and Y use the same scale.
+            let expected: i32 = (0..K)
+                .map(|k| i32::from(q[m * K + k]) * i32::from(weights[n * K + k]))
+                .sum();
+            assert_eq!(
+                i32::from(i16::from_le_bytes(got)),
+                expected,
+                "weight set {case}, y[{m}, {n}]"
+            );
+        }
+        output
+    });
+    assert_ne!(
+        first, second,
+        "changing only W8 must change the compiled partition output"
+    );
+}
+
+#[test]
 #[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
 fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
     htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int8);

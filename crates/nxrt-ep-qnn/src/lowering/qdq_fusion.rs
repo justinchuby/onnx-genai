@@ -1,4 +1,4 @@
-//! EP-internal standard ONNX opset 21 QDQ fusion built on `nxrt_ir::pattern`
+//! EP-internal standard ONNX QDQ fusion built on `nxrt_ir::pattern`
 //! (`LazyLock<Pattern>`, shared [`MatchSession`], [`BoundaryPolicy::OrtBoundary`]) and
 //! [`nxrt_ir::quantized_matmul::AffineMatMul`].
 //!
@@ -11,8 +11,10 @@
 //!
 //! 2. **Full-QDQ (`uint16` / `uint8` / `int16` / `int8`) activation & residual flow**:
 //!    Collapses `DequantizeLinear -> Op -> QuantizeLinear` chains via declarative
-//!    `Pattern::parse_ort` rules so fixed-point tensors stay quantized in
-//!    `QNN_TENSOR_TYPE_NATIVE` buffers without redundant FP32 round-trips.
+//!    `Pattern::parse_native` rules so fixed-point tensors stay quantized without
+//!    redundant FP32 round-trips.
+//!    With scalar A16/W8 QDQ, an explicit rank-two RHS transpose can be folded
+//!    into `MatMul` while keeping the signed INT8 weights as a runtime graph input.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -102,7 +104,8 @@ static QDQ_ACTIVATION_MATMUL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
         "(a_q, a_s, a_zp:slots[0:1], b_q, b_s, b_zp:slots[0:1], o_s, o_zp:slots[0:1]) => {
             a_fp = DequantizeLinear(a_q, a_s, ...a_zp)
             b_fp = DequantizeLinear(b_q, b_s, ...b_zp)
-            res = MatMul(a_fp, b_fp)
+            rhs = b_fp | Transpose(b_fp, perm=[1, 0])
+            res = MatMul(a_fp, rhs)
             out = QuantizeLinear(res, o_s, ...o_zp)
             return out
         }",
@@ -1572,8 +1575,42 @@ pub fn try_lower_qdq_matmul(
     }
 }
 
+fn has_immutable_scalar_qdq_params(
+    graph: &Graph,
+    node: &Node,
+    resolver: Option<&dyn InitializerResolver>,
+) -> bool {
+    let [Some(_), Some(scale), zero_point @ ..] = node.inputs() else {
+        return false;
+    };
+    let is_scalar_constant = |value| {
+        graph.is_constant_initializer(value)
+            && graph
+                .value(value)
+                .tensor_shape()
+                .is_some_and(|s| s.is_empty())
+    };
+    let quantizing = node.op_type == "QuantizeLinear";
+    is_scalar_constant(*scale)
+        && zero_point.iter().flatten().copied().all(is_scalar_constant)
+        && graph
+            .effective_opset(node)
+            .is_some_and(|opset| q16::validate_revision(node, opset, Some(0)).is_ok())
+        && node
+            .attributes
+            .iter()
+            .all(|(name, attr)| match (name.as_str(), attr) {
+                ("axis" | "output_dtype", Attribute::Int(_))
+                | ("block_size", Attribute::Int(0)) => true,
+                ("precision", Attribute::Int(0)) | ("saturate", Attribute::Int(1)) => quantizing,
+                _ => false,
+            })
+        && read_const_f32_vec(graph, *scale, resolver)
+            .is_some_and(|scales| matches!(scales.as_slice(), [s] if s.is_normal() && *s > 0.0))
+}
+
 /// Collapse closed `DequantizeLinear -> Op -> QuantizeLinear` residual chains anchored at
-/// the trailing `QuantizeLinear` via declarative `Pattern::parse_ort` + shared [`MatchSession`].
+/// the trailing `QuantizeLinear` using a shared [`MatchSession`].
 pub fn try_lower_qdq_residual_at_quantize(
     runtime: &QnnRuntime,
     graph: &Graph,
@@ -1608,17 +1645,72 @@ pub fn try_lower_qdq_residual_at_quantize(
         let res_id = capture_node(&matched, "res").ok()?;
         let a_dq_id = capture_node(&matched, "a_fp").ok()?;
         let b_dq_id = capture_node(&matched, "b_fp").ok()?;
-        if !inner_op_is_private(res_id)
-            || already_claimed.contains(&res_id)
-            || already_claimed.contains(&q_node.id())
-        {
-            return None;
-        }
         let a_dq = graph.node(a_dq_id);
         let b_dq = graph.node(b_dq_id);
         let a_q = capture_value(&matched, "a_q").ok()?;
         let b_q = capture_value(&matched, "b_q").ok()?;
         let out_q = capture_value(&matched, "out").ok()?;
+        let rhs = capture_value(&matched, "rhs").ok()?;
+        let transpose_rhs = capture_value(&matched, "b_fp").ok()? != rhs;
+        let mut consumed = vec![res_id, q_node.id()];
+        if transpose_rhs {
+            let tr_id = graph.value(rhs).producer()?;
+            if !graph.value(b_q).is_graph_input()
+                || graph.is_initializer(b_q)
+                || graph.value(b_q).dtype() != DataType::Int8
+                || !q16::is_code(graph.value(a_q).dtype())
+                || !q16::is_code(graph.value(out_q).dtype())
+                || graph.node(tr_id).attributes.len() != 1
+                || !graph.node(res_id).attributes.is_empty()
+                || matched.nodes().iter().any(|id| {
+                    graph
+                        .model_functions
+                        .contains_key(&ModelFunctionKey::from_node(graph.node(*id)))
+                })
+                || ![a_dq, b_dq, q_node]
+                    .into_iter()
+                    .all(|node| has_immutable_scalar_qdq_params(graph, node, resolver))
+            {
+                tracing::trace!(
+                    ?res_id,
+                    "transposed QDQ MatMul needs built-in scalar A16/W8 QDQ and a signed INT8 graph input without an initializer"
+                );
+                return None;
+            }
+            consumed.push(tr_id);
+        }
+        if consumed.iter().any(|id| already_claimed.contains(id))
+            || session.first_escaping_use(&consumed, &[out_q]).is_some()
+        {
+            tracing::trace!(
+                ?res_id,
+                "QDQ MatMul core has an escaping use or was already claimed"
+            );
+            return None;
+        }
+
+        for dq_id in [a_dq_id, b_dq_id] {
+            if !already_claimed.contains(&dq_id) && !consumed.contains(&dq_id) {
+                consumed.push(dq_id);
+                if session.first_escaping_use(&consumed, &[out_q]).is_some() {
+                    consumed.pop();
+                }
+            }
+        }
+        // The W8 graph input stays visible even if its DQ is kept in another partition.
+        // The same must be true of the A16 input when its DQ is kept.
+        if transpose_rhs
+            && !consumed.contains(&a_dq_id)
+            && !graph.value(a_q).is_graph_input()
+            && immutable_bytes(graph, a_q, resolver).is_none()
+        {
+            tracing::trace!(
+                ?res_id,
+                ?a_dq_id,
+                "shared DQ would hide the A16 operand from the partition boundary"
+            );
+            return None;
+        }
 
         let (a_dt, a_enc) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver).ok()?;
         let (b_dt, b_enc) = extract_qdq_encoding(backend, graph, b_dq, b_q, resolver).ok()?;
@@ -1627,12 +1719,13 @@ pub fn try_lower_qdq_residual_at_quantize(
         let b_dims = require_static_dims(backend, graph, b_q).ok()?;
         let o_dims = require_static_dims(backend, graph, out_q).ok()?;
 
-        let mut consumed = vec![res_id, q_node.id()];
-        if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
-            consumed.push(a_dq_id);
-        }
-        if b_dq_id != a_dq_id && dq_is_private(b_dq_id) && !already_claimed.contains(&b_dq_id) {
-            consumed.push(b_dq_id);
+        if transpose_rhs && b_dims.len() != 2 {
+            tracing::trace!(
+                ?res_id,
+                ?b_dims,
+                "transposed QDQ MatMul needs physical [N, K] weights"
+            );
+            return None;
         }
 
         let unit = LoweredUnit {
@@ -1647,7 +1740,7 @@ pub fn try_lower_qdq_residual_at_quantize(
                     },
                     QnnParamSpec::ScalarBool {
                         name: "transpose_in1",
-                        value: false,
+                        value: transpose_rhs,
                     },
                 ],
                 inputs: vec![
@@ -1672,8 +1765,9 @@ pub fn try_lower_qdq_residual_at_quantize(
                 }],
             }],
         };
-        if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
-            return Some(Ok(unit));
+        match validate_lowered_unit(runtime, graph, resolver, &unit) {
+            Ok(()) => return Some(Ok(unit)),
+            Err(error) => tracing::trace!(?res_id, %error, "backend rejected full QDQ MatMul"),
         }
     }
 
@@ -2219,13 +2313,14 @@ pub fn onnx_to_qnn_scale_offset(scale: f32, zero_point: i32) -> Qnn_ScaleOffset_
 mod tests {
     use super::*;
     use crate::ffi::{
-        QNN_DATATYPE_UFIXED_POINT_16, QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK,
-        QNN_TENSOR_TYPE_STATIC,
+        QNN_DATATYPE_SFIXED_POINT_16, QNN_DATATYPE_UFIXED_POINT_16,
+        QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK, QNN_TENSOR_TYPE_STATIC,
     };
     use crate::{
-        OwnedQnnTensor, QnnConfig, WeightId,
+        OwnedQnnTensor, QnnConfig, QnnSharedContext, WeightId, compile_partition,
         lowering::lower_graph_candidates,
         mock::{mock_runtime, mock_runtime_reject_lpbq_matmul},
+        partition_graph,
     };
     use nxrt_ir::{TensorData, WeightRef, static_shape};
     use std::sync::Arc;
@@ -2266,6 +2361,249 @@ mod tests {
             .iter()
             .flat_map(|&s| half::f16::from_f32_const(s).to_le_bytes())
             .collect()
+    }
+
+    struct RuntimeMatMulFixture {
+        graph: Graph,
+        a: ValueId,
+        w: ValueId,
+        y: ValueId,
+        rhs: ValueId,
+        w_dq: NodeId,
+        quantize: NodeId,
+    }
+
+    fn runtime_qdq_matmul_fixture(perm: Option<&[i64]>) -> RuntimeMatMulFixture {
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 29);
+        let w_dims = if perm.is_some_and(|perm| perm != [0, 1]) {
+            [4, 3]
+        } else {
+            [3, 4]
+        };
+        let a = graph.create_named_value("a", DataType::Int16, static_shape([2, 3]));
+        let w = graph.create_named_value("w", DataType::Int8, static_shape(w_dims));
+        let y = graph.create_named_value("y", DataType::Int16, static_shape([2, 4]));
+        let [a_s, w_s, y_s] =
+            [("a_s", 0.5f32), ("w_s", 0.25), ("y_s", 0.125)].map(|(name, scale)| {
+                init(
+                    &mut graph,
+                    name,
+                    DataType::Float32,
+                    &[],
+                    scale.to_le_bytes().to_vec(),
+                )
+            });
+        let zp = init(&mut graph, "zp", DataType::Int16, &[], vec![0, 0]);
+        let a_fp = graph.create_named_value("a_fp", DataType::Float32, static_shape([2, 3]));
+        let w_fp = graph.create_named_value("w_fp", DataType::Float32, static_shape(w_dims));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "DequantizeLinear",
+            vec![Some(a), Some(a_s), Some(zp)],
+            vec![a_fp],
+        ));
+        let w_dq = graph.insert_node(Node::new(
+            NodeId(0),
+            "DequantizeLinear",
+            vec![Some(w), Some(w_s)],
+            vec![w_fp],
+        ));
+        let rhs = if let Some(perm) = perm {
+            let rhs = graph.create_named_value("w_t", DataType::Float32, static_shape([3, 4]));
+            let mut tr = Node::new(NodeId(0), "Transpose", vec![Some(w_fp)], vec![rhs]);
+            if !perm.is_empty() {
+                tr.attributes
+                    .insert("perm".into(), Attribute::Ints(perm.to_vec()));
+            }
+            graph.insert_node(tr);
+            rhs
+        } else {
+            w_fp
+        };
+        let y_fp = graph.create_named_value("y_fp", DataType::Float32, static_shape([2, 4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(a_fp), Some(rhs)],
+            vec![y_fp],
+        ));
+        let quantize = graph.insert_node(Node::new(
+            NodeId(0),
+            "QuantizeLinear",
+            vec![Some(y_fp), Some(y_s), Some(zp)],
+            vec![y],
+        ));
+        graph.set_inputs(vec![a, w]);
+        graph.set_outputs(vec![y]);
+        graph.validate().unwrap();
+        RuntimeMatMulFixture {
+            graph,
+            a,
+            w,
+            y,
+            rhs,
+            w_dq,
+            quantize,
+        }
+    }
+
+    fn is_fused_runtime_matmul(runtime: &QnnRuntime, graph: &Graph, quantize: NodeId) -> bool {
+        lower_graph_candidates(runtime, graph, None)
+            .get(&quantize)
+            .and_then(|candidate| candidate.as_ref().ok())
+            .is_some_and(|unit| matches!(unit.ops.as_slice(), [op] if op.qnn_op_type == "MatMul"))
+    }
+
+    #[test]
+    fn runtime_qdq_matmul_preserves_physical_rhs_in_both_layouts() {
+        for perm in [None, Some(&[1, 0][..])] {
+            let f = runtime_qdq_matmul_fixture(perm);
+            let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let shared = QnnSharedContext::new(runtime).unwrap();
+            let partitions = partition_graph(&shared, &f.graph, None, false).unwrap();
+            let [partition] = partitions.as_slice() else {
+                panic!("expected one full-QDQ partition, got {partitions:?}");
+            };
+            assert_eq!(partition.input_values, [f.a, f.w]);
+            assert_eq!(partition.output_values, [f.y]);
+            let [unit] = partition.units.as_slice() else {
+                panic!("expected one full-QDQ unit, got {:?}", partition.units);
+            };
+            assert_eq!(
+                unit.consumed_nodes.iter().copied().collect::<HashSet<_>>(),
+                f.graph.nodes().keys().collect::<HashSet<_>>()
+            );
+            let [op] = unit.ops.as_slice() else {
+                panic!("expected only MatMul, got {:?}", unit.ops);
+            };
+            let w_dims = if perm.is_some() {
+                vec![4, 3]
+            } else {
+                vec![3, 4]
+            };
+            assert_eq!(op.qnn_op_type, "MatMul");
+            assert!(op.params.contains(&QnnParamSpec::ScalarBool {
+                name: "transpose_in1",
+                value: perm.is_some(),
+            }));
+            assert_eq!(
+                op.inputs[1],
+                LoweredTensor::OnnxValue {
+                    value_id: f.w,
+                    data_type: QNN_DATATYPE_SFIXED_POINT_8,
+                    dims: w_dims.clone(),
+                    quant: QuantEncoding::ScaleOffset {
+                        scale: 0.25,
+                        offset: 0
+                    },
+                }
+            );
+
+            let kernel =
+                compile_partition(&shared, &f.graph, None, partition, "runtime_matmul".into())
+                    .unwrap();
+            let [a, w] = kernel.input_specs() else {
+                panic!("activation and live weights must both be registered as inputs");
+            };
+            assert_eq!(a.data_type, QNN_DATATYPE_SFIXED_POINT_16);
+            assert_eq!(w.onnx_name, "w");
+            assert_eq!(w.data_type, QNN_DATATYPE_SFIXED_POINT_8);
+            assert_eq!(w.dims, w_dims);
+            assert_eq!(w.byte_len, 12);
+            let telemetry = telemetry.lock().unwrap();
+            assert_eq!(telemetry.ops_validated, 1);
+            assert_eq!(telemetry.ops_added, ["MatMul"]);
+            assert_eq!(telemetry.context_tensors_created, 0);
+        }
+    }
+
+    #[test]
+    fn runtime_qdq_matmul_declines_unsupported_transpose() {
+        let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        for perm in [&[0, 1][..], &[]] {
+            let f = runtime_qdq_matmul_fixture(Some(perm));
+            assert!(
+                !is_fused_runtime_matmul(&runtime, &f.graph, f.quantize),
+                "only an explicit [1, 0] permutation can be absorbed, got {perm:?}"
+            );
+        }
+
+        let mut f = runtime_qdq_matmul_fixture(Some(&[1, 0]));
+        let (rejecting, _) = mock_runtime(QnnConfig::htp(), true, false, false);
+        assert!(!is_fused_runtime_matmul(&rejecting, &f.graph, f.quantize));
+
+        let scale = init(
+            &mut f.graph,
+            "channel_scales",
+            DataType::Float32,
+            &[4],
+            [0.25f32, 0.5, 0.75, 1.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        );
+        f.graph.replace_input(f.w_dq, 1, Some(scale)).unwrap();
+        f.graph
+            .node_mut(f.w_dq)
+            .attributes_mut()
+            .insert("axis".into(), Attribute::Int(0));
+        assert!(!is_fused_runtime_matmul(&runtime, &f.graph, f.quantize));
+
+        let mut f = runtime_qdq_matmul_fixture(Some(&[1, 0]));
+        f.graph.value_mut(f.w).set_dtype(DataType::Int4);
+        assert!(!is_fused_runtime_matmul(&runtime, &f.graph, f.quantize));
+    }
+
+    #[test]
+    fn runtime_qdq_matmul_respects_transpose_and_dequantize_uses() {
+        let f = runtime_qdq_matmul_fixture(Some(&[1, 0]));
+        let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let mut graph = f.graph.clone();
+        graph.set_outputs(vec![f.y, f.rhs]);
+        assert!(!is_fused_runtime_matmul(&runtime, &graph, f.quantize));
+
+        let mut graph = f.graph.clone();
+        let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
+        let escaped = graph.create_named_value("escaped", DataType::Float32, static_shape([3, 4]));
+        let mut body = Graph::new();
+        let capture = body.create_named_value("w_t", DataType::Float32, static_shape([3, 4]));
+        let result = body.create_named_value("result", DataType::Float32, static_shape([3, 4]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(capture)],
+            vec![result],
+        ));
+        body.set_outputs(vec![result]);
+        let branch = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![escaped]));
+        graph.set_subgraph(branch, "then_branch", body.clone());
+        graph.set_subgraph(branch, "else_branch", body);
+        graph.set_inputs(vec![f.a, f.w, cond]);
+        graph.set_outputs(vec![f.y, escaped]);
+        let region: Vec<_> = f.graph.nodes().keys().collect();
+        let session = MatchSession::new(&graph).expect("prepare the indexed If branches");
+        assert_eq!(
+            session.first_escaping_use(&region, &[f.y]),
+            Some((
+                f.rhs,
+                nxrt_ir::pattern::EscapingUse::LexicalCapture { owner: branch }
+            )),
+            "the transpose result must escape to the If through a lexical capture"
+        );
+        assert!(!is_fused_runtime_matmul(&runtime, &graph, f.quantize));
+
+        let mut graph = f.graph.clone();
+        let w_fp = graph.node(f.w_dq).outputs()[0].unwrap();
+        graph.set_outputs(vec![f.y, w_fp]);
+        let units = lower_graph_candidates(&runtime, &graph, None);
+        let unit = units[&f.quantize].as_ref().unwrap();
+        assert_eq!(unit.ops[0].qnn_op_type, "MatMul");
+        assert!(!unit.consumed_nodes.contains(&f.w_dq));
+        assert_eq!(
+            units[&f.w_dq].as_ref().unwrap().ops[0].qnn_op_type,
+            "Dequantize"
+        );
     }
 
     fn bq_fixture(transposed: bool, k: usize, compute_dtype: DataType) -> BqFixture {
