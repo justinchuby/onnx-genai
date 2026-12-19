@@ -6311,6 +6311,7 @@ fn check_swiglu_router(transpose: bool, device: Option<Device>) -> anyhow::Resul
         vec![Some(sc_raw)],
         vec![sc_sig],
     ));
+    let projections: Vec<_> = g.nodes().iter().map(|(id, _)| id).collect();
     let add_q8 = |g: &mut nxrt_ir::Graph, id: u32, w, out| {
         let mut n = Node::new(
             NodeId(id),
@@ -6377,8 +6378,8 @@ fn check_swiglu_router(transpose: bool, device: Option<Device>) -> anyhow::Resul
     // router must preserve its Q8 block accumulation and activation exactly.
     g.set_outputs(vec![sw_out]);
     g.set_inputs(vec![x, wg, wu]);
-    for id in (0..5).rev() {
-        g.remove_node(NodeId(id));
+    for id in projections.into_iter().rev() {
+        g.remove_node(id);
     }
     g.gc_value_if_orphan(wr);
     g.gc_value_if_orphan(ws);
