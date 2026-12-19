@@ -6198,27 +6198,10 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a built Drift v5 Metal backend"]
-fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape};
-
+fn check_swiglu_router(transpose: bool) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
     let device = metal_device()?;
-    let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
-        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.set_initializer(
-            id,
-            WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
-                DataType::Int64,
-                vec![vals.len()],
-                bytes,
-            ))),
-        );
-        id
-    };
-
-    // 1) Fused Q8SwiGluRouter: Q8 SwiGLU ([16, 1024]) + FP32 router ([16, 1024]) + FP32 sigmoid gate ([1, 1024]).
+    // Fused Q8SwiGluRouter: Q8 SwiGLU ([16, 1024]) + FP32 router ([16, 1024]) + FP32 sigmoid gate ([1, 1024]).
     let depth = 1024usize;
     let sw_cols = 16usize;
     let rt_cols = 16usize;
@@ -6252,12 +6235,14 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     let wg = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
     let wu = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
     let wr = g.create_value(DataType::Float32, static_shape([rt_cols, depth]));
-    let ws = g.create_value(DataType::Float32, static_shape([1, depth]));
+    let ws = g.create_value(
+        DataType::Float32,
+        static_shape(if transpose { [1, depth] } else { [depth, 1] }),
+    );
     for id in [x, wg, wu, wr, ws] {
         g.add_input(id);
     }
     let wrt = g.create_value(DataType::Float32, static_shape([depth, rt_cols]));
-    let wst = g.create_value(DataType::Float32, static_shape([depth, 1]));
     let rt_out = g.create_value(DataType::Float32, static_shape([1, 1, rt_cols]));
     let sc_raw = g.create_value(DataType::Float32, static_shape([1, 1, 1]));
     let sc_sig = g.create_value(DataType::Float32, static_shape([1, 1, 1]));
@@ -6273,7 +6258,13 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
         vec![Some(x), Some(wrt)],
         vec![rt_out],
     ));
-    g.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(ws)], vec![wst]));
+    let wst = if transpose {
+        let wst = g.create_value(DataType::Float32, static_shape([depth, 1]));
+        g.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(ws)], vec![wst]));
+        wst
+    } else {
+        ws
+    };
     g.insert_node(Node::new(
         NodeId(3),
         "MatMul",
@@ -6374,7 +6365,32 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
         "Q8SwiGluRouter scalar gate mismatch"
     );
 
-    // 2) Paired Q + K RMSNorm + RoPE sharing (cos, sin).
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+
+    check_swiglu_router(true)?;
+    check_swiglu_router(false)?;
+    let device = metal_device()?;
+    let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
+        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        g.set_initializer(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![vals.len()],
+                bytes,
+            ))),
+        );
+        id
+    };
+
+    // Paired Q + K RMSNorm + RoPE sharing (cos, sin).
     let (hq, hk, width, rotary) = (4usize, 2usize, 32usize, 16usize);
     let half = rotary / 2;
     let eps = 1e-5_f32;
