@@ -7,6 +7,7 @@ use super::*;
 enum NativePipelineCache {
     Ordinary,
     MediaHost,
+    StatelessMediaHost,
     MediaDevice(SessionId),
 }
 
@@ -506,12 +507,18 @@ impl Engine {
             .and_then(|prepared| prepared.windowed_image_worker())
             .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
         let image = image.map(|input| worker.plan_image(input)).transpose()?;
-        self.generate_windowed_cpu_inner(request, image, control, None, None)
+        let cache = if image.is_some() {
+            NativePipelineCache::MediaHost
+        } else {
+            NativePipelineCache::Ordinary
+        };
+        self.generate_windowed_cpu_inner(request, image, cache, control, None, None)
     }
 
     /// Execute a model-bound chat image without reparsing its encoded header
     /// or accepting a replacement prompt or raw workflow inputs. Output
-    /// callbacks fire only after the Native owner commits.
+    /// callbacks fire only after the Native owner commits and the non-reusable
+    /// image state is retired. A pre-commit failure preserves the previous owner.
     #[cfg(feature = "native-backend")]
     pub fn generate_prepared_windowed_cpu(
         &mut self,
@@ -533,6 +540,7 @@ impl Engine {
                 options,
             },
             Some(image.input),
+            NativePipelineCache::StatelessMediaHost,
             control,
             admission,
             callback,
@@ -544,6 +552,7 @@ impl Engine {
         &mut self,
         request: GenerateRequest,
         image: Option<(usize, nxrt_preprocess::image::PlannedEncodedImage<'_>)>,
+        cache: NativePipelineCache,
         control: Option<crate::GenerationControl>,
         admission: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
@@ -582,13 +591,14 @@ impl Engine {
         );
         let retained = native.past_snapshot_bytes()?;
         let bound = worker.plan(tokens, request.options, image, retained, control)?;
-        self.generate_bound_windowed_cpu(bound, admission, callback)
+        self.generate_bound_windowed_cpu(bound, cache, admission, callback)
     }
 
     #[cfg(feature = "native-backend")]
     fn generate_bound_windowed_cpu(
         &mut self,
         bound: crate::multimodal::windowed_image::BoundWindowedTurn<'_>,
+        cache: NativePipelineCache,
         admission: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
@@ -606,11 +616,7 @@ impl Engine {
             callback,
             Some(NativePipelineInvocation {
                 request,
-                cache: if features.has_image() {
-                    NativePipelineCache::MediaHost
-                } else {
-                    NativePipelineCache::Ordinary
-                },
+                cache,
                 windowed: Some((prompt_rows, features)),
             }),
         )
@@ -1206,7 +1212,14 @@ impl Engine {
                 };
                 Ok((result, ()))
             },
-            |_, _| Ok(()),
+            |engine, _| {
+                if matches!(cache, NativePipelineCache::StatelessMediaHost) {
+                    engine.reset_session(retained).context(
+                        "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
+                    )?;
+                }
+                Ok(())
+            },
             |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),
             |engine| {
                 engine.scheduler.complete(scheduler_session_id);

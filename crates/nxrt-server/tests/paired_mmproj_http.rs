@@ -54,8 +54,17 @@ fn body(png: &[u8], stream: bool) -> Value {
     json!({"model":"paired","messages":[{"role":"user","content":[{"type":"text","text":"a "},{"type":"image_url","image_url":{"url":image}},{"type":"text","text":" b"}]}],"max_tokens":3,"temperature":0,"ignore_eos":true,"logprobs":true,"top_logprobs":7,"stream":stream,"stream_options":{"include_usage":true}})
 }
 
-#[tokio::test]
-async fn native_windowed_image_http_counts_positions_and_commits_buffered_and_sse() {
+const WINDOWED_PNG: &[u8] =
+    include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
+
+fn windowed_body(image: &[u8], stream: bool) -> Value {
+    let mut request = body(image, stream);
+    request["messages"][0]["content"][0]["text"] = json!("a b ");
+    request["messages"][0]["content"][2]["text"] = json!(" e");
+    request
+}
+
+fn windowed_image_app(peak_kv_bytes: usize) -> (tempfile::TempDir, axum::Router) {
     use std::num::NonZeroUsize;
 
     let root = tempfile::tempdir().unwrap();
@@ -76,7 +85,7 @@ async fn native_windowed_image_http_counts_positions_and_commits_buffered_and_ss
                 native_device: Some(NativeDecodeDevice::Cpu),
                 context_limit: NonZeroUsize::new(32),
                 gguf_import: nxrt_engine::GgufImportPolicy {
-                    windowed_image_max_peak_kv_bytes: NonZeroUsize::new(65536),
+                    windowed_image_max_peak_kv_bytes: NonZeroUsize::new(peak_kv_bytes),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -85,53 +94,62 @@ async fn native_windowed_image_http_counts_positions_and_commits_buffered_and_ss
         },
     )
     .unwrap());
-    let png = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
-    let request = |image: &[u8], stream| {
-        let mut request = body(image, stream);
-        request["messages"][0]["content"][0]["text"] = json!("a b ");
-        request["messages"][0]["content"][2]["text"] = json!(" e");
-        request
-    };
+    (root, router)
+}
+
+#[tokio::test]
+async fn native_windowed_image_http_counts_positions_and_commits_buffered_and_sse() {
+    let (_root, router) = windowed_image_app(65536);
+    let png = WINDOWED_PNG;
     let (status, wire) = post_path(
         router.clone(),
         "/v1/chat/completions/input_tokens",
-        request(png, false),
+        windowed_body(png, false),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{wire}");
     let count: Value = serde_json::from_str(&wire).unwrap();
     assert_eq!(count["input_tokens"], 11);
 
-    let (status, wire) = post(router.clone(), request(png, false)).await;
+    let (status, wire) = post(router.clone(), windowed_body(png, false)).await;
     assert_eq!(status, StatusCode::OK, "{wire}");
     let buffered: Value = serde_json::from_str(&wire).unwrap();
     assert_eq!(buffered["usage"]["prompt_tokens"], 11);
     assert_eq!(buffered["usage"]["completion_tokens"], 3);
 
-    let (status, wire) = post(router.clone(), request(&png[..png.len() / 2], true)).await;
+    let (status, wire) = post(router.clone(), windowed_body(&png[..png.len() / 2], true)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
     assert!(wire.contains("decode admitted image"), "{wire}");
 
-    let mut literal = request(png, false);
+    let mut literal = windowed_body(png, false);
     literal["messages"][0]["content"][0]["text"] = json!("abc<image>d");
+    literal["messages"][0]["content"][1]["image_url"]["url"] = json!("unsupported://not-an-image");
     let (status, wire) = post(router.clone(), literal).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
     assert!(wire.contains("reserved image tokens"), "{wire}");
 
-    let mut multiple = request(png, false);
+    let mut multiple = windowed_body(png, false);
     let parts = multiple["messages"][0]["content"].as_array_mut().unwrap();
     parts.push(parts[1].clone());
     let (status, wire) = post(router.clone(), multiple).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
     assert!(wire.contains("one still image"), "{wire}");
 
-    let mut over_context = request(png, false);
+    let mut lexical_over_context = windowed_body(png, false);
+    lexical_over_context["max_tokens"] = json!(27);
+    lexical_over_context["messages"][0]["content"][1]["image_url"]["url"] =
+        json!("unsupported://not-an-image");
+    let (status, wire) = post(router.clone(), lexical_over_context).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("at least 6 prompt positions"), "{wire}");
+
+    let mut over_context = windowed_body(png, false);
     over_context["max_tokens"] = json!(22);
     let (status, wire) = post(router.clone(), over_context).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
     assert!(wire.contains("11 prompt positions"), "{wire}");
 
-    let (status, wire) = post(router, request(png, true)).await;
+    let (status, wire) = post(router, windowed_body(png, true)).await;
     assert_eq!(status, StatusCode::OK, "{wire}");
     assert_eq!(wire.matches("data: [DONE]").count(), 1);
     let events = wire
@@ -155,6 +173,63 @@ async fn native_windowed_image_http_counts_positions_and_commits_buffered_and_ss
             .as_str()
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn native_windowed_chat_retires_stateless_image_kv_and_reports_a_real_cap() {
+    let (_root, router) = windowed_image_app(11 * 192);
+    let request = |image, max_tokens| {
+        let mut request = windowed_body(image, false);
+        request["max_tokens"] = json!(max_tokens);
+        request
+    };
+    let check_success = |status, wire: String| {
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        let value: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["usage"]["prompt_tokens"], 11);
+        assert_eq!(value["usage"]["completion_tokens"], 1);
+    };
+    for _ in 0..2 {
+        let (status, wire) = post(router.clone(), request(WINDOWED_PNG, 1)).await;
+        check_success(status, wire);
+    }
+
+    let (status, wire) = post(router.clone(), request(WINDOWED_PNG, 2)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(
+        wire.contains("4416 bytes") && wire.contains("2112-byte Host KV limit"),
+        "{wire}"
+    );
+    assert!(wire.contains("shorten the prompt or output"), "{wire}");
+
+    let truncated = &WINDOWED_PNG[..WINDOWED_PNG.len() / 2];
+    let (status, wire) = post(router.clone(), request(truncated, 1)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("decode admitted image"), "{wire}");
+
+    let (status, wire) = post(router, request(WINDOWED_PNG, 1)).await;
+    check_success(status, wire);
+}
+
+#[tokio::test]
+async fn native_windowed_images_are_not_admitted_by_responses_or_messages() {
+    let (_root, router) = windowed_image_app(65536);
+    let url = "unsupported://not-an-image";
+    let responses = json!({"model":"paired","stream":true,"input":[{"role":"user","content":[{"type":"input_image","image_url":url}]}]});
+    let messages = json!({"model":"paired","max_tokens":1,"stream":true,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":url}}]}]});
+    for (route, request) in [
+        ("/v1/responses", responses.clone()),
+        ("/v1/responses/input_tokens", responses),
+        ("/v1/messages", messages.clone()),
+        ("/v1/messages/count_tokens", messages),
+    ] {
+        let (status, wire) = post_path(router.clone(), route, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {wire}");
+        assert!(
+            wire.contains("only by /v1/chat/completions"),
+            "{route}: {wire}"
+        );
+    }
 }
 
 #[tokio::test]

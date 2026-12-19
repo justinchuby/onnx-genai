@@ -819,6 +819,15 @@ impl DriverFailure {
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
+        #[cfg(feature = "native-backend")]
+        if error.chain().any(|source| {
+            source.is::<nxrt_engine::multimodal::windowed_image::WindowedImageKvLimitExceeded>()
+        }) {
+            return Self {
+                message: format!("{error:#}"),
+                kind: DriverFailureKind::InvalidRequest,
+            };
+        }
         if error
             .chain()
             .any(|source| source.is::<nxrt_engine::ProcessorConfigurationError>())

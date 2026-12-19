@@ -1051,15 +1051,8 @@ async fn prepare_windowed_chat_input(
         media_reservation,
     )
     .map_err(invalid)?;
-    let encoded = crate::media_input::fetch_image(
-        url,
-        std::num::NonZeroUsize::new(crate::media_input::MAX_ENCODED_MEDIA_BYTES)
-            .expect("positive encoded media limit"),
-    )
-    .await
-    .map_err(invalid)?;
-    let image = model
-        .prepare_windowed_chat_image(&prompt, &control, encoded, limit)
+    let plan = model
+        .prepare_windowed_chat_prompt(&prompt, &control, limit)
         .map_err(invalid)?;
     let mut prepared = prepare_generate_request_with_prompt(
         request,
@@ -1068,10 +1061,18 @@ async fn prepare_windowed_chat_input(
         output_budget,
         config.replay_buffer_bytes,
         prompt,
-        image.token_ids().to_vec(),
+        plan.token_ids().to_vec(),
     )
     .map_err(invalid)?;
     crate::lora::apply_request(request, handle, &mut prepared.request.options, false)?;
+    let encoded = crate::media_input::fetch_image(
+        url,
+        std::num::NonZeroUsize::new(crate::media_input::MAX_ENCODED_MEDIA_BYTES)
+            .expect("positive encoded media limit"),
+    )
+    .await
+    .map_err(invalid)?;
+    let image = plan.bind_image(encoded).map_err(invalid)?;
     prepared.prompt_tokens = image.prompt_rows();
     Ok(PreparedChatInput {
         prepared,

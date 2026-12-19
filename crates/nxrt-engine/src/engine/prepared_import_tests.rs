@@ -2026,7 +2026,7 @@ mod windowed_source {
 
 #[test]
 fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow::Result<()> {
-    use crate::multimodal::windowed_image::WindowedImageInput;
+    use crate::multimodal::windowed_image::{WindowedImageInput, WindowedImageKvLimitExceeded};
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::MemoryGovernor;
     use nxrt_scheduler::{ByteBudget, Scheduler, SchedulerConfig};
@@ -2173,12 +2173,11 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
 
     // The same header is admissible, but a disconnected caller must not
     // reach the pixel decode that failed above.
-    let chat_image = |bytes: &[u8]| {
-        prepared.prepare_windowed_chat_image("a b c<image>d e", "a b e", bytes.to_vec(), 29)
-    };
+    let chat_prompt = || prepared.prepare_windowed_chat_prompt("a b c<image>d e", "a b e", 29);
+    let chat_image = |bytes: &[u8]| chat_prompt()?.bind_image(bytes.to_vec());
+    assert_eq!(chat_prompt()?.token_ids(), &[1, 2, 3, 4, 5]);
     let pending = chat_image(truncated().encoded)?;
     assert_eq!(pending.prompt_rows(), 11);
-    assert_eq!(pending.token_ids(), &[1, 2, 3, 4, 5]);
     let disconnected = crate::GenerationControl::from_cancellation_probe(|| true);
     let error = engine
         .generate_prepared_windowed_cpu(
@@ -2207,6 +2206,8 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
         None,
     )?;
     assert_eq!(retry.timings.as_ref().unwrap().prompt_tokens, 11);
+    assert!(engine.native_active_session.is_none());
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
     assert_eq!(
         engine
             .generate_windowed_cpu(request(false, 2), None, None)?
@@ -2224,11 +2225,22 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
         }
         Ok(())
     });
+    let mut delivered = 0;
     let error = engine
-        .generate_windowed_cpu(request(true, 3), Some(image_input()), Some(abort))
+        .generate_prepared_windowed_cpu(
+            chat_image(image)?,
+            request(true, 3).options,
+            Some(abort),
+            None,
+            Some(&mut |_| {
+                delivered += 1;
+                Ok(())
+            }),
+        )
         .unwrap_err();
     assert!(format!("{error:#}").contains("abort after the first advanced image rotary carry"));
     assert_eq!(forwards.load(Ordering::SeqCst), 3);
+    assert_eq!(delivered, 0);
     assert_eq!(engine.native_active_session, owner);
     let restored = engine.native_session.as_mut().unwrap().snapshot_past()?;
     assert_eq!(restored.len(), baseline.len());
@@ -2243,6 +2255,7 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
     assert_eq!(retry.timings.as_ref().unwrap().prompt_tokens, 11);
     assert_eq!(retry.token_ids, baseline_image.token_ids);
     assert_eq!(retry.retained_cache_tokens, 0);
+    assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 13);
     let text = engine.generate_windowed_cpu(request(false, 2), None, None)?;
     assert_eq!(text.token_ids, prior.token_ids);
 
@@ -2275,6 +2288,7 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
     let error = tight
         .generate_windowed_cpu(request(true, 1), Some(truncated()), None)
         .unwrap_err();
+    assert!(error.is::<WindowedImageKvLimitExceeded>(), "{error:#}");
     let error = format!("{error:#}");
     assert!(
         error.contains("retained Host rollback bytes") && error.contains("2112-byte Host KV limit"),

@@ -476,7 +476,7 @@ impl PreparedModel {
     }
 
     #[cfg(feature = "native-backend")]
-    pub(super) fn windowed_image_worker(
+    pub(crate) fn windowed_image_worker(
         &self,
     ) -> Option<&crate::multimodal::windowed_image::WindowedImageWorker> {
         self.import()
@@ -489,18 +489,18 @@ impl PreparedModel {
         self.windowed_image_worker().is_some()
     }
 
-    /// Bind one encoded image to the decoder's actual reserved image roles.
+    /// Validate the decoder's actual reserved image roles and the lower bound
+    /// on prefill rows before acquiring the encoded image.
     /// The caller renders the typed image and empty-part control with the
     /// same template and settings. This checks their token boundaries; it
     /// does not attest who rendered the supplied strings.
     #[cfg(feature = "native-backend")]
-    pub fn prepare_windowed_chat_image(
+    pub fn prepare_windowed_chat_prompt(
         self: &Arc<Self>,
         rendered: &str,
         empty_image_control: &str,
-        encoded: Vec<u8>,
         max_prompt_rows: usize,
-    ) -> anyhow::Result<crate::multimodal::windowed_image::PreparedWindowedChatImage> {
+    ) -> anyhow::Result<crate::multimodal::windowed_image::PreparedWindowedChatPrompt> {
         let worker = self.windowed_image_worker().context(
             "windowed chat image requires the explicit Native CPU worker and its original mmproj",
         )?;
@@ -514,11 +514,10 @@ impl PreparedModel {
                 },
             )
         };
-        worker.prepare_chat_image(
+        worker.prepare_chat_prompt(
             Arc::clone(self),
             encode(rendered).context("tokenize the complete typed image chat prompt")?,
             &encode(empty_image_control).context("tokenize the complete empty image control")?,
-            encoded,
             max_prompt_rows,
         )
     }

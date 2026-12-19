@@ -223,6 +223,47 @@ impl ImagePromptTokens {
     }
 }
 
+/// A delimiter-checked lexical prompt, admitted for at least one feature row.
+pub struct PreparedWindowedChatPrompt {
+    model: Arc<crate::PreparedModel>,
+    tokens: Vec<crate::TokenId>,
+    insert_at: usize,
+    max_prompt_rows: usize,
+}
+
+impl PreparedWindowedChatPrompt {
+    /// Lexical IDs with the image placeholder removed, retaining both flanks.
+    pub fn token_ids(&self) -> &[crate::TokenId] {
+        &self.tokens
+    }
+
+    /// Bind the exact encoded bytes and admit the complete image-expanded prompt.
+    pub fn bind_image(self, bytes: Vec<u8>) -> anyhow::Result<PreparedWindowedChatImage> {
+        let worker = self.model.windowed_image_worker().context(
+            "validated windowed chat prompt lost its prepared CPU worker; reload the model",
+        )?;
+        let image = worker.preparation.plan_image(Cow::Owned(bytes))?;
+        let prompt_rows = self
+            .tokens
+            .len()
+            .checked_add(image.grid().merged_feature_count())
+            .context(
+                "windowed chat image prompt exceeds the addressable row count; shorten the prompt",
+            )?;
+        let limit = self.max_prompt_rows;
+        ensure!(
+            prompt_rows <= limit,
+            "windowed chat image needs {prompt_rows} prompt positions including image features, above its {limit}-position budget; shorten the prompt or use a smaller image"
+        );
+        Ok(PreparedWindowedChatImage {
+            model: self.model,
+            tokens: self.tokens,
+            input: (self.insert_at, image),
+            prompt_rows,
+        })
+    }
+}
+
 /// An image and its delimiter-checked lexical prompt bound to a prepared CPU
 /// worker. The worker alone derives positions and admits retained decoder state.
 pub struct PreparedWindowedChatImage {
@@ -233,11 +274,6 @@ pub struct PreparedWindowedChatImage {
 }
 
 impl PreparedWindowedChatImage {
-    /// Lexical IDs with the image placeholder removed, retaining both flanks.
-    pub fn token_ids(&self) -> &[crate::TokenId] {
-        &self.tokens
-    }
-
     /// Exact prefill length including all projected image features.
     pub fn prompt_rows(&self) -> usize {
         self.prompt_rows
@@ -259,6 +295,17 @@ pub struct WindowedImageOptions {
 pub struct WindowedImageInput<'a> {
     pub encoded: &'a [u8],
     pub insert_at: usize,
+}
+
+/// The request does not fit the configured windowed-image Host KV ceiling.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "windowed CPU worker cache peak requests {requested} bytes including {retained_host_bytes} retained Host rollback bytes, exceeding its {limit}-byte Host KV limit; shorten the prompt or output, or use a smaller image"
+)]
+pub struct WindowedImageKvLimitExceeded {
+    requested: u64,
+    retained_host_bytes: u64,
+    limit: NonZeroUsize,
 }
 
 pub(crate) struct WindowedImageWorker {
@@ -552,14 +599,13 @@ impl WindowedImageWorker {
         })
     }
 
-    pub(crate) fn prepare_chat_image(
+    pub(crate) fn prepare_chat_prompt(
         &self,
         model: Arc<crate::PreparedModel>,
         mut tokens: Vec<crate::TokenId>,
         control_tokens: &[crate::TokenId],
-        bytes: Vec<u8>,
         max_prompt_rows: usize,
-    ) -> anyhow::Result<PreparedWindowedChatImage> {
+    ) -> anyhow::Result<PreparedWindowedChatPrompt> {
         let roles = self.preparation.delimiters;
         ensure!(
             control_tokens
@@ -586,23 +632,17 @@ impl WindowedImageWorker {
             "windowed chat template must emit exactly one contiguous image opener, placeholder and closer; remove literal image markers and use one typed image"
         );
         tokens.remove(insert_at);
-        let image = self.preparation.plan_image(Cow::Owned(bytes))?;
-        let prompt_rows = tokens
-            .len()
-            .checked_add(image.grid().merged_feature_count())
-            .context(
-                "windowed chat image prompt exceeds the addressable row count; shorten the prompt",
-            )?;
         let limit = max_prompt_rows.min(self.preparation.budget.get());
         ensure!(
-            prompt_rows <= limit,
-            "windowed chat image needs {prompt_rows} prompt positions including image features, above its {limit}-position budget; shorten the prompt or use a smaller image"
+            tokens.len() < limit,
+            "windowed chat image needs at least {} prompt positions including one image feature, above its {limit}-position budget; shorten the prompt or output budget",
+            tokens.len().saturating_add(1),
         );
-        Ok(PreparedWindowedChatImage {
+        Ok(PreparedWindowedChatPrompt {
             model,
             tokens,
-            input: (insert_at, image),
-            prompt_rows,
+            insert_at,
+            max_prompt_rows: limit,
         })
     }
 
@@ -663,10 +703,14 @@ impl WindowedImageWorker {
                 .context("windowed CPU worker Host rollback capture exceeds the addressable memory limit; reset the prior sequence")?;
             let requested = running.max(capture);
             let limit = self.preparation.max_peak_kv_bytes;
-            ensure!(
-                requested <= limit.get() as u64,
-                "windowed CPU worker cache peak requests {requested} bytes including {retained_host_bytes} retained Host rollback bytes, exceeding its {limit}-byte Host KV limit; shorten the prompt or output, or use a smaller image"
-            );
+            if requested > limit.get() as u64 {
+                return Err(WindowedImageKvLimitExceeded {
+                    requested,
+                    retained_host_bytes,
+                    limit,
+                }
+                .into());
+            }
             Ok(())
         };
         let (positions, image, insertion) = if let Some((insert_at, image)) = image {

@@ -154,11 +154,12 @@ nxrt serve /read-only/models/model.gguf --backend native --device cpu \
 ```
 
 Send one `image_url` part with text in the user message. The decoder's original
-template must render its image markers. The server counts the exact image
-features in prompt usage; streamed response content is released after the
-whole turn commits. Use a separate ordinary decoder for text-only serving.
-Audio, mixed media, persistent sessions, slots, and CUDA are not admitted by
-this opt-in route.
+template must render its image markers, which the server checks before fetching
+the image. Prompt usage counts the exact image features. After a successful
+turn the stateless image KV is retired before response content is published.
+Use a separate ordinary decoder for text-only serving. Responses and Messages
+endpoints do not admit this opt-in image path, nor does it admit audio, mixed
+media, persistent sessions, slots, or CUDA.
 
 ## Resources
 
