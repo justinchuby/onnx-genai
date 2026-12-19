@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        344,
+        347,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        409,
+        412,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -2134,6 +2134,28 @@ fn assert_quantized_matmul_shapes(n: &Node, n_in: usize) {
 fn block_quantized_matmul_uses_n_and_preserves_leading_dims() {
     let n = quantized_matmul_node("BlockQuantizedMatMul", "pkg.nxrt._private", 2, 4864);
     assert_quantized_matmul_shapes(&n, 2);
+}
+
+#[test]
+fn packed_projection_residual_preserves_rows_and_rejects_broadcast() {
+    let op = "BlockQuantizedMatMulResidual";
+    let n = quantized_matmul_node(op, "pkg.nxrt._private", 3, 64);
+    let inputs = |skip| vec![f32in(vec![sym(0), c(8), c(32)]), NodeIo::default(), skip];
+    let shape = vec![sym(0), c(8), c(64)];
+    let result = run(&n, inputs(f32in(shape.clone())), 1);
+    assert_eq!(out_shape(&result), shape);
+    assert_eq!(out_dtype(&result), DataType::Float32);
+    for skip in [
+        f32in(vec![sym(0), c(1), c(64)]),
+        f32in(vec![c(64)]),
+        tin(DataType::Float16, shape),
+    ] {
+        assert_invalid(
+            try_run(&n, inputs(skip), 1).unwrap_err(),
+            op,
+            "without broadcasting",
+        );
+    }
 }
 
 #[test]
@@ -9353,10 +9375,12 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "ArgMax", 1),
     ("pkg.nxrt._private", "ArgSort", 1),
     ("pkg.nxrt._private", "BlockQuantizedMatMul", 1),
+    ("pkg.nxrt._private", "BlockQuantizedMatMulResidual", 1),
     ("pkg.nxrt._private", "BlockQuantizedMoE", 1),
     ("pkg.nxrt._private", "BlockQuantizedMultiMatMul", 1),
     ("pkg.nxrt._private", "BlockQuantizedShortConv", 1),
     ("pkg.nxrt._private", "BlockQuantizedSwiGLU", 1),
+    ("pkg.nxrt._private", "BlockQuantizedSwiGLUResidual", 1),
     ("pkg.nxrt._private", "CompressedSparseAttention", 1),
     ("pkg.nxrt._private", "CountEqual", 1),
     ("pkg.nxrt._private", "CumSum", 1),
@@ -9391,6 +9415,11 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "RmsNorm", 1),
     ("pkg.nxrt._private", "RmsNormBack", 1),
     ("pkg.nxrt._private", "RmsNormMul", 1),
+    (
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedSwiGLUResidual",
+        1,
+    ),
     ("pkg.nxrt._private", "Round", 1),
     ("pkg.nxrt._private", "Sgn", 1),
     ("pkg.nxrt._private", "Sigmoid", 1),

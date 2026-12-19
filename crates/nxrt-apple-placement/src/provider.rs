@@ -10,6 +10,7 @@ pub fn profile(decode: bool) -> Profile {
         } else {
             NonZeroUsize::new(2).unwrap()
         },
+        linear_prefill: false,
         host_gflops: 500.,
         ane_gflops: 5000.,
         dispatch_us: 160.,

@@ -111,7 +111,7 @@ host compute estimate with ANE dispatch, activation staging and compute time.
 The per-program cap covers FP16 weights only. Budget separately for transient
 conversion, IOSurfaces and the complete set of distinct weight banks.
 
-Eligible regions are complete, bias-free `BlockQuantizedSwiGLU` operations
+By default, eligible regions are complete, bias-free `BlockQuantizedSwiGLU` operations
 with three immutable banks and F32 boundaries. First execution decodes the
 banks and compiles one ANE model per distinct set of weights and geometry.
 One multi-function model shares constants and a single input/output
@@ -156,6 +156,48 @@ of one quarter of the cap rounded up to a multiple of 32. Each launch
 uses the smallest shape covering its valid rows. The cost model prices
 the same padded tail, including a one-row tail when decode is enabled.
 The extra procedures increase first compilation work on a cache miss.
+
+### Standalone projection prefill
+
+Enable `Profile::linear_prefill` (probe flag `--ane-linear`) to include
+bias-free Float32 `BlockQuantizedMatMul` nodes with an immutable packed
+bank. The EP uses the same geometry and resident-weight budget for offers
+and concrete dispatch. Both feature dimensions must fit the 8192-channel
+limit used by the lowering, with full blocks along K. A single row stays
+on the host or configured packed target. A small multi-row input can
+also stay on the host when dispatch, staging and padded compute outweigh
+the estimated savings. The profile charges both F32 boundaries
+conservatively, even when a residual consumes the output in place.
+
+When a single private result feeds an equal-shape `Add(skip, result)`,
+the EP can add each tile directly from its locked output IOSurface.
+Only the activation is copied into the input surface. A configured
+packed target keeps the original node boundary when its single-row cost
+beats the host estimate or the bank geometry is unresolved.
+Enabling this option allows extra FP16 rounding and increases cold
+compilation and resident weights. Measure the serving workload before
+opting in.
+
+For the two Qwen2.5 Q4_0 GGUF checkpoints on M5 Ultra, compare the same
+probe with and without `--ane-linear`. Use eight Rayon threads,
+`ONNX_GENAI_PREFILL_LADDER=0`, context 512, seed IDs 100 200 300 and
+`--ane-fp16 --ane-timing --fixed-attention --benchmark 2 6 1
+--prompt-lens 84,379 --last-logits --greedy-feedback`. The table reports
+warm prefill medians in ABBA order with 12 samples per cell.
+
+| Parameters | ANE programs off → on | Tokens | Off (ms) | On (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 0.5B | 24 → 48 | 84 | 35.91 | 34.21 |
+| 0.5B | 24 → 48 | 379 | 114.39 | 111.73 |
+| 1.5B | 28 → 56 | 84 | 85.57 | 81.18 |
+| 1.5B | 28 → 56 | 379 | 265.33 | 234.93 |
+
+Greedy IDs agreed for all 96 paired predictions. The minimum cosine
+similarity of corresponding last-logit vectors was 0.99984 or higher.
+The single decode step varied from 14.77 to 15.90 ms on 0.5B and
+37.87 to 40.80 ms on 1.5B across the four conditions per model.
+These measurements cover mixed CPU and ANE execution including the
+remaining host attention and multi-projection work.
 
 ### Optional blockwise constants
 

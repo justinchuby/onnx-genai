@@ -1,16 +1,33 @@
-//! Consume a private SwiGLU result directly from its synchronous output
+//! Consume a private projection result directly from its synchronous output
 //! surface. The residual is always the left operand of an equal-shape Add.
 use super::*;
 use nxrt_ir::graph_rewrite::{PassContext, Result as PassResult};
 
 pub(super) const OP: &str = "BlockQuantizedSwiGLUResidual";
+pub(super) const LINEAR: &str = "BlockQuantizedMatMulResidual";
+
+/// The final input supplies the residual or normalization scale.
+pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
+    if n.domain() != nxrt_ir::RUNTIME_DOMAIN {
+        return None;
+    }
+    let count = match n.op_type.as_str() {
+        OP | norm::OP => 4,
+        LINEAR => 2,
+        _ => return None,
+    };
+    (n.inputs().len() == count + 1).then_some(count)
+}
+
 pub(super) struct Fuse {
+    pub linear: bool,
+    pub packed: Option<PackedTarget>,
     pub direct_normalization: bool,
 }
 
 impl OptimizationPass for Fuse {
     fn name(&self) -> &str {
-        "FuseSwiGLUResidual"
+        "FusePackedProjectionResidual"
     }
 
     fn run(&self, g: &mut Graph, _: &PassContext) -> PassResult<()> {
@@ -26,7 +43,9 @@ impl OptimizationPass for Fuse {
             .nodes()
             .iter()
             .filter_map(|(id, n)| {
-                (n.op_type == "BlockQuantizedSwiGLU" && candidate(g, n)).then_some(id)
+                ((n.op_type == "BlockQuantizedSwiGLU" && candidate(g, n))
+                    || (self.linear && packed::candidate(g, n)))
+                .then_some(id)
             })
             .collect();
         for id in ids {
@@ -58,15 +77,25 @@ impl OptimizationPass for Fuse {
                 continue;
             }
             let mut fused = n.clone();
-            fused.op_type = OP.into();
-            let mut inputs = n.inputs()[..4].to_vec();
+            let linear = n.op_type == "BlockQuantizedMatMul";
+            if linear
+                && self
+                    .packed
+                    .as_ref()
+                    .is_some_and(|peer| peer.preserve_boundary(g, n))
+            {
+                continue;
+            }
+            fused.op_type = if linear { LINEAR } else { OP }.into();
+            let mut inputs = n.inputs()[..if linear { 2 } else { 4 }].to_vec();
             inputs.push(Some(*skip));
             fused.set_inputs(inputs);
             fused.set_outputs(vec![Some(*sum)]);
             // Disconnect the old producer while keeping even dead outputs live.
             g.set_node_outputs(consumer, vec![]);
             g.remove_node(consumer);
-            if self.direct_normalization
+            if !linear
+                && self.direct_normalization
                 && let Some((normalized, producer)) = norm::fold(g, &fused)
             {
                 g.replace_node(id, normalized);
@@ -84,10 +113,7 @@ impl OptimizationPass for Fuse {
 // The residual addition has no persistent state or constant operands.
 // Ask the host about the projection it will actually compile.
 pub(super) fn host_node(n: &Node) -> std::borrow::Cow<'_, Node> {
-    if n.domain() == nxrt_ir::RUNTIME_DOMAIN
-        && matches!(n.op_type.as_str(), OP | norm::OP)
-        && n.inputs().len() == 5
-    {
+    if projection_inputs(n).is_some() {
         std::borrow::Cow::Owned(plain(n))
     } else {
         std::borrow::Cow::Borrowed(n)
@@ -99,16 +125,21 @@ pub(super) fn plain(n: &Node) -> Node {
     if node.op_type == norm::OP {
         node.attributes.remove(norm::EPS);
     }
-    node.op_type = "BlockQuantizedSwiGLU".into();
-    node.set_inputs(n.inputs()[..4].to_vec());
+    node.op_type = if n.op_type == LINEAR {
+        "BlockQuantizedMatMul"
+    } else {
+        "BlockQuantizedSwiGLU"
+    }
+    .into();
+    node.set_inputs(n.inputs()[..n.inputs().len() - 1].to_vec());
     node
 }
 
 pub(super) fn skip<'a>(x: &'a TensorView<'_>, y: &TensorMut<'_>) -> Result<&'a [f32]> {
-    host::validate_host_output("SwiGLU residual", y)?;
+    host::validate_host_output("projection residual", y)?;
     if x.shape != y.shape || y.dtype != DataType::Float32 || !y.is_contiguous() {
         return Err(error(format!(
-            "SwiGLU residual requires matching contiguous F32 tensors, got {:?} and {:?}",
+            "projection residual requires matching contiguous F32 tensors, got {:?} and {:?}",
             x.shape, y.shape
         )));
     }
@@ -117,7 +148,7 @@ pub(super) fn skip<'a>(x: &'a TensorView<'_>, y: &TensorMut<'_>) -> Result<&'a [
     let dst = (y.data.0 as usize).wrapping_add(y.byte_offset);
     if src.abs_diff(dst) < std::mem::size_of_val(values) {
         return Err(error(
-            "SwiGLU residual output overlaps its input. Bind a distinct output",
+            "projection residual output overlaps its input. Bind a distinct output",
         ));
     }
     Ok(values)
@@ -130,7 +161,7 @@ pub(super) fn add(
     skip: &[f32],
     tile: Option<(usize, &[f32])>,
 ) -> Result<()> {
-    host::validate_host_output("SwiGLU residual", y)?;
+    host::validate_host_output("projection residual", y)?;
     if !y.is_contiguous()
         || y.dtype != DataType::Float32
         || y.numel() != skip.len()
@@ -141,7 +172,7 @@ pub(super) fn add(
         })
     {
         return Err(error(
-            "invalid SwiGLU residual tile. Check F32 output and residual extents",
+            "invalid projection residual tile. Check F32 output and residual extents",
         ));
     }
     let dst = y.data_ptr_mut::<f32>();
@@ -167,6 +198,9 @@ pub(super) struct Host {
     pub projection: Box<dyn Kernel>,
     pub norm: Option<norm::Norm>,
 }
+fn without_residual<T>(inputs: &[T]) -> &[T] {
+    &inputs[..inputs.len().saturating_sub(1)]
+}
 impl Kernel for Host {
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         self.projection.shareable_constant_state()
@@ -178,8 +212,7 @@ impl Kernel for Host {
         self.projection.adopt_shareable_constant_state(state)
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
-        self.projection
-            .set_constant_inputs(&flags[..flags.len().min(4)])
+        self.projection.set_constant_inputs(without_residual(flags))
     }
     fn workspace_requirement(
         &self,
@@ -190,7 +223,52 @@ impl Kernel for Host {
             return norm.host_workspace(self.projection.as_ref(), inputs, outputs);
         }
         self.projection
-            .workspace_requirement(&inputs[..inputs.len().min(4)], outputs)
+            .workspace_requirement(without_residual(inputs), outputs)
+    }
+    // The residual is not a bias. The projection sees the same live inputs
+    // throughout planning, host cache admission and execution.
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        metadata: &[ep::TensorMetadata<'_>],
+        output_metadata: &[ep::OutputMetadata<'_>],
+        cached: Option<ep::WorkspacePreparation>,
+    ) -> Result<ep::WorkspaceExecutionPreparation> {
+        if self.norm.is_some() {
+            return match cached {
+                Some(plan) => plan,
+                None => self.workspace_requirement(metadata, output_metadata)?,
+            }
+            .require_ready()
+            .map(ep::WorkspaceExecutionPreparation::Ready);
+        }
+        self.projection.workspace_requirement_for_execution(
+            without_residual(inputs),
+            outputs,
+            without_residual(metadata),
+            output_metadata,
+            cached,
+        )
+    }
+    fn prepare_host_workspace_admission(
+        &self,
+        inputs: &[TensorView],
+        offer: ep::HostWorkspaceOffer,
+        attempt: ep::HostAdmissionAttempt,
+    ) -> Result<ep::HostAdmissionDecision> {
+        self.projection
+            .prepare_host_workspace_admission(without_residual(inputs), offer, attempt)
+    }
+    fn discard_host_workspace_admission(&self) {
+        self.projection.discard_host_workspace_admission();
+    }
+    fn workspace_requirement_for_bound_execution(
+        &self,
+        workspace: Option<ep::WorkspaceView>,
+    ) -> Result<ep::WorkspaceRequirement> {
+        self.projection
+            .workspace_requirement_for_bound_execution(workspace)
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.execute_in_context(
@@ -208,12 +286,14 @@ impl Kernel for Host {
         if let Some(norm) = &self.norm {
             return norm.run_host(self.projection.as_ref(), inputs, outputs, ctx);
         }
-        let ([_, _, _, _, residual], [out]) = (inputs, outputs) else {
-            return Err(error("SwiGLU residual expects five inputs and one output"));
+        let ([args @ .., residual], [out]) = (inputs, outputs) else {
+            return Err(error(
+                "projection residual expects a skip input and one output",
+            ));
         };
         let vals = skip(residual, out)?;
         self.projection
-            .execute_in_context(&inputs[..4], std::slice::from_mut(out), ctx)?;
+            .execute_in_context(args, std::slice::from_mut(out), ctx)?;
         add(out, vals, None)
     }
 }
@@ -224,68 +304,147 @@ mod tests {
     use nxrt_ir::{NodeId, TensorData, WeightRef, static_shape};
     #[test]
     fn only_fold_private_equal_shape_residuals() {
-        for (exposed, extra, broadcast) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (false, false, false),
-        ] {
-            let mut g = Graph::new();
-            g.set_opset_import("", 23);
-            g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-            let x = g.create_value(DataType::Float32, static_shape([2, 32]));
-            g.add_input(x);
-            let skip = g.create_value(
-                DataType::Float32,
-                static_shape([if broadcast { 1 } else { 2 }, 32]),
-            );
-            g.add_input(skip);
-            let w = g.create_value(DataType::Uint8, static_shape([32, 1, 18]));
-            g.set_initializer(
-                w,
-                WeightRef::Inline(Arc::new(TensorData::from_raw(
-                    DataType::Uint8,
-                    vec![32, 1, 18],
-                    vec![0; 32 * 18],
-                ))),
-            );
-            let y = g.create_value(DataType::Float32, static_shape([2, 32]));
-            let id = g.insert_node(
-                Node::new(
-                    NodeId(0),
-                    "BlockQuantizedSwiGLU",
-                    vec![Some(x), Some(w), Some(w), Some(w)],
-                    vec![y],
-                )
-                .with_domain(nxrt_ir::RUNTIME_DOMAIN),
-            );
-            if exposed {
-                g.add_output(y);
-            }
-            for _ in 0..=usize::from(extra) {
-                let z = g.create_value(DataType::Float32, static_shape([2, 32]));
-                g.insert_node(Node::new(
-                    NodeId(0),
-                    "Add",
-                    vec![Some(skip), Some(y)],
-                    vec![z],
-                ));
-                g.add_output(z);
-            }
-            Fuse {
-                direct_normalization: true,
-            }
-            .run(&mut g, &PassContext::new())
-            .unwrap();
-            let fused = !(exposed || extra || broadcast);
-            assert_eq!(g.node(id).op_type == OP, fused);
-            if fused {
-                assert_eq!(g.node(id).inputs()[4], Some(skip));
-                assert_eq!(g.node(id).outputs(), [Some(g.outputs()[0])]);
-                assert!(g.try_value(y).is_none());
+        for linear in [false, true] {
+            for (exposed, extra, broadcast) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (false, false, false),
+            ] {
+                let mut g = Graph::new();
+                g.set_opset_import("", 23);
+                g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+                let x = g.create_value(DataType::Float32, static_shape([2, 32]));
+                g.add_input(x);
+                let skip = g.create_value(
+                    DataType::Float32,
+                    static_shape([if broadcast { 1 } else { 2 }, 32]),
+                );
+                g.add_input(skip);
+                let w = g.create_value(DataType::Uint8, static_shape([32, 1, 18]));
+                g.set_initializer(
+                    w,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Uint8,
+                        vec![32, 1, 18],
+                        vec![0; 32 * 18],
+                    ))),
+                );
+                let y = g.create_value(DataType::Float32, static_shape([2, 32]));
+                let id = g.insert_node(
+                    Node::new(
+                        NodeId(0),
+                        if linear {
+                            "BlockQuantizedMatMul"
+                        } else {
+                            "BlockQuantizedSwiGLU"
+                        },
+                        if linear {
+                            vec![Some(x), Some(w)]
+                        } else {
+                            vec![Some(x), Some(w), Some(w), Some(w)]
+                        },
+                        vec![y],
+                    )
+                    .with_domain(nxrt_ir::RUNTIME_DOMAIN),
+                );
+                if exposed {
+                    g.add_output(y);
+                }
+                for _ in 0..=usize::from(extra) {
+                    let z = g.create_value(DataType::Float32, static_shape([2, 32]));
+                    g.insert_node(Node::new(
+                        NodeId(0),
+                        "Add",
+                        vec![Some(skip), Some(y)],
+                        vec![z],
+                    ));
+                    g.add_output(z);
+                }
+                Fuse {
+                    linear,
+                    packed: None,
+                    direct_normalization: true,
+                }
+                .run(&mut g, &PassContext::new())
+                .unwrap();
+                let fused = !(exposed || extra || broadcast);
+                assert_eq!(
+                    g.node(id).op_type == if linear { LINEAR } else { OP },
+                    fused
+                );
+                if fused {
+                    assert_eq!(g.node(id).inputs()[if linear { 2 } else { 4 }], Some(skip));
+                    assert_eq!(g.node(id).outputs(), [Some(g.outputs()[0])]);
+                    assert!(g.try_value(y).is_none());
+                }
             }
         }
     }
+    #[test]
+    fn single_row_host_projection_refines_deferred_workspace_without_residual_bias() -> Result<()> {
+        use nxrt_ir::ValueId;
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+        let mut n = Node::new(
+            NodeId(0),
+            LINEAR,
+            (0..3).map(|i| Some(ValueId(i))).collect(),
+            vec![ValueId(3)],
+        )
+        .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        n.attributes.insert("K".into(), Attribute::Int(64));
+        n.attributes.insert("N".into(), Attribute::Int(32));
+        n.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
+        let projection = cpu.get_kernel(&plain(&n), &[vec![1, 64], vec![32, 2, 18]], 1)?;
+        let mut host = Host {
+            projection,
+            norm: None,
+        };
+        host.set_constant_inputs(&[false, true, false]);
+        let x = [0f32; 64];
+        let w = [0u8; 32 * 2 * 18];
+        let skip = [1f32; 32];
+        let mut y = [0f32; 32];
+        let inputs = [
+            TensorView::new(
+                ep::DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 64],
+                &[64, 1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                ep::DevicePtr(w.as_ptr().cast()),
+                DataType::Uint8,
+                &[32, 2, 18],
+                &[36, 18, 1],
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                ep::DevicePtr(skip.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 32],
+                &[32, 1],
+                DeviceId::cpu(),
+            ),
+        ];
+        let outputs = [TensorMut::new(
+            ep::DevicePtrMut(y.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, 32],
+            &[32, 1],
+            DeviceId::cpu(),
+        )];
+        let metadata = inputs.map(|v| ep::TensorMetadata::new(v.dtype, v.shape, true));
+        let out = [ep::OutputMetadata::from_view(&outputs[0])];
+        let cached = host.workspace_requirement(&metadata, &out)?;
+        assert!(matches!(cached, ep::WorkspacePreparation::Deferred));
+        host.workspace_requirement_for_execution(&inputs, &outputs, &metadata, &out, Some(cached))?;
+        host.discard_host_workspace_admission();
+        Ok(())
+    }
+
     #[test]
     fn tiled_publication_respects_offsets_and_rejects_aliases() -> Result<()> {
         let mut data = [-10.0f32, 1., 2., 3., 4., -10.];

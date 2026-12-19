@@ -68,6 +68,9 @@ pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
         });
     };
     *last = DimExpr::constant(n);
+    if ctx.node.op_type == "BlockQuantizedMatMulResidual" {
+        validate_projection_residual(ctx, dtype, &shape, 2)?;
+    }
     ctx.set_output(0, dtype, shape);
     Ok(())
 }
@@ -106,6 +109,34 @@ fn block_fp8_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let mut output = prefix.to_vec();
     output.push(n.clone());
     ctx.set_output(0, dtype, output);
+    Ok(())
+}
+
+fn validate_projection_residual(
+    ctx: &InferenceContext,
+    dtype: DataType,
+    shape: &[DimExpr],
+    slot: usize,
+) -> Result<(), ShapeInferError> {
+    if ctx.node.inputs().len() != slot + 1
+        || ctx.node.inputs()[slot].is_none()
+        || dtype != DataType::Float32
+        || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
+        || ctx.input_shape(slot).is_some_and(|skip| {
+            skip.len() != shape.len()
+                || skip
+                    .iter()
+                    .zip(shape)
+                    .any(|(a, b)| matches!((a.as_const(),b.as_const()),(Some(x),Some(y)) if x!=y))
+        })
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "expected matching Float32 residual in input {slot}, without broadcasting"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -334,23 +365,14 @@ fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
             detail:"expected matching F32 residual width, down projection, rms_epsilon and a rank-one F32 scale".into(),
         });
     }
-    if ctx.node.op_type == "BlockQuantizedSwiGLUResidual"
-        && (!has_down
-            || ctx.node.inputs().len() != 5
-            || ctx.node.inputs()[4].is_none()
-            || dtype != DataType::Float32
-            || ctx.input_dtype(4).is_some_and(|d| d != dtype)
-            || ctx.input_shape(4).is_some_and(|skip| {
-                skip.len() != shape.len()
-                    || skip.iter().zip(&shape).any(
-                        |(a, b)| matches!((a.as_const(),b.as_const()),(Some(x),Some(y)) if x!=y),
-                    )
-            }))
-    {
-        return Err(ShapeInferError::Invalid {
-            op: ctx.node.op_type.clone(),
-            detail: "expected a down projection and matching Float32 residual in input 4, without broadcasting".into(),
-        });
+    if ctx.node.op_type == "BlockQuantizedSwiGLUResidual" {
+        if !has_down {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a down projection before residual addition".into(),
+            });
+        }
+        validate_projection_residual(ctx, dtype, &shape, 4)?;
     }
     ctx.set_output(0, dtype, shape);
     Ok(())
@@ -1850,6 +1872,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register_through(aten, "linalg_qr", 1, 1, qr);
     reg.register_through(aten, "linalg_svd", 1, 1, svd);
     reg.register_through(aten, "linalg_eigh", 1, 1, eigh);
+    reg.register(
+        "pkg.nxrt._private",
+        "BlockQuantizedMatMulResidual",
+        1,
+        packed_quantized_matmul,
+    );
     reg.register(
         "pkg.nxrt._private",
         "BlockQuantizedMatMul",

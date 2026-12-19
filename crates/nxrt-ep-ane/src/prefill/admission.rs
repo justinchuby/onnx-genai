@@ -20,7 +20,7 @@ impl Profile {
         self.validate()?;
         let mut regions = Vec::new();
         for (id, node) in g.nodes().iter() {
-            if !candidate(g, node) {
+            if !self.candidate(g, node) {
                 continue;
             }
             let Some(depth) = node
@@ -31,7 +31,10 @@ impl Profile {
                 continue;
             };
             let mut shapes = vec![vec![rows.get(), depth]];
-            for id in node.inputs()[1..4].iter().flatten() {
+            for id in node.inputs()[1..node.inputs().len().min(4)]
+                .iter()
+                .flatten()
+            {
                 if let Some(weight) = g.initializer(*id) {
                     shapes.push(weight.dims().to_vec())
                 }
@@ -44,7 +47,7 @@ impl Profile {
             let decode_saved_us = self.savings_us(&region);
             if prefill_saved_us > 0. || decode_saved_us > 0. {
                 let weight_bytes = NonZeroUsize::new(region.parameters() * 2)
-                    .ok_or_else(|| error("empty SwiGLU region in residency plan"))?;
+                    .ok_or_else(|| error("empty projection region in residency plan"))?;
                 regions.push(RegionEstimate {
                     node: id,
                     weight_bytes,
@@ -128,6 +131,69 @@ impl Admission {
 mod tests {
     use super::*;
     #[test]
+    fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let w = g.create_named_value("w", DataType::Uint8, nxrt_ir::static_shape([1024, 32, 18]));
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let mut op = Node::new(
+            NodeId(0),
+            "BlockQuantizedMatMul",
+            vec![Some(x), Some(w)],
+            vec![y],
+        )
+        .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        op.attributes.insert("K".into(), Attribute::Int(1024));
+        op.attributes.insert("N".into(), Attribute::Int(1024));
+        op.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
+        let id = g.insert_node(op);
+        let base = super::super::tests::profile();
+        let mut p = Profile {
+            linear_prefill: true,
+            ..base
+        };
+        let rows = NonZeroUsize::new(128).unwrap();
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        g.set_initializer(
+            w,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
+                name: None,
+                dtype: DataType::Uint8,
+                dims: vec![1024, 32, 18],
+                data: vec![0; 1024 * 32 * 18].into(),
+                strings: Default::default(),
+            })),
+        );
+        let mut peer = PackedTarget {
+            provider: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            host_gb_s: 40.,
+            device_gb_s: 200.,
+            dispatch_us: 200.,
+            staging_gb_s: 20.,
+        };
+        assert!(!peer.preserve_boundary(&g, g.node(id)));
+        peer.dispatch_us = 1.;
+        assert!(peer.preserve_boundary(&g, g.node(id)));
+        assert!(base.estimate_regions(&g, rows)?.is_empty());
+        assert!(p.estimate_regions(&g, NonZeroUsize::MIN)?.is_empty());
+        assert!(
+            p.estimate_regions(&g, NonZeroUsize::new(2).unwrap())?
+                .is_empty()
+        );
+        let offers = p.estimate_regions(&g, rows)?;
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].node, id);
+        assert_eq!(offers[0].weight_bytes.get(), 2 * 1024 * 1024);
+        assert!(offers[0].prefill_saved_us > 0.);
+        assert_eq!(offers[0].decode_saved_us, 0.);
+        p.max_program_bytes = offers[0].weight_bytes.get() - 1;
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn admission_is_one_shot_and_cannot_fund_another_mapping() {
         let handle = Admission::default();
         let offer = RegionEstimate {
@@ -137,9 +203,12 @@ mod tests {
             decode_saved_us: 1.,
         };
         let mut key = BankKey {
-            banks: [(1, 16); 3],
-            formats: [Format::Q4_0; 3],
-            dimensions: [2, 3, 4],
+            banks: Box::new([(1, 16); 3]),
+            op: Operation::SwiGlu {
+                hidden: 3,
+                formats: [Format::Q4_0; 3],
+            },
+            dimensions: [2, 4],
         };
         assert!(handle.permits(offer.node, 32, &key).is_err());
         assert!(handle.commit([&offer, &offer]).is_err());
