@@ -666,7 +666,7 @@ impl AttnBias for AttnMaskBias<'_> {
         self.mask.bias(b, head, i, j, self.total_seq)
     }
 
-    fn key_prefix(&self, capacity: usize) -> usize {
+    fn key_prefix(&self, capacity: usize, queries: std::ops::Range<usize>) -> usize {
         let Mask::Bool { data, shape } = self.mask else {
             return capacity;
         };
@@ -681,7 +681,16 @@ impl AttnBias for AttnMaskBias<'_> {
         // usually has the widest visible prefix in the final row.
         let limit = width.min(capacity);
         let mut end = 0;
-        for row in data.chunks_exact(width).rev() {
+        let height = shape.iter().rev().nth(1).copied().unwrap_or(1);
+        if height == 0 || (height != 1 && queries.end > height) {
+            return capacity;
+        }
+        let range = if height == 1 { 0..1 } else { queries };
+        for row in data.chunks_exact(height * width).flat_map(|plane| {
+            plane[range.start * width..range.end * width]
+                .chunks_exact(width)
+                .rev()
+        }) {
             // Compare 64 bytes at a time over long stretches of padding.
             let mut suffix = &row[end..limit];
             while let Some((rest, chunk)) = suffix.split_last_chunk::<64>()
@@ -1634,7 +1643,7 @@ mod tests {
                 pad_limits: &[None, None],
                 total_seq: capacity,
             }
-            .key_prefix(capacity)
+            .key_prefix(capacity, 0..shape.iter().rev().nth(1).copied().unwrap_or(1))
         };
         let rows = [0, 1, 0, 0, 0, 1, 0, 255, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         for shape in [&[2, 1, 2, 5][..], &[1, 2, 2, 5], &[4, 5]] {
@@ -1651,6 +1660,32 @@ mod tests {
             padded[index] = 1;
             assert_eq!(prefix(&[2, 193], &padded, 193), index + 1);
         }
+    }
+
+    #[test]
+    fn boolean_key_prefix_scans_the_requested_rows_in_every_plane() {
+        let data = [
+            1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let prefix = |shape: &[usize], queries| {
+            AttnMaskBias {
+                mask: &Mask::Bool {
+                    shape,
+                    data: Cow::Borrowed(&data),
+                },
+                is_causal: false,
+                offsets: &[0, 0],
+                pad_limits: &[None, None],
+                total_seq: 8,
+            }
+            .key_prefix(8, queries)
+        };
+        for shape in [[1, 2, 3, 4], [2, 1, 3, 4]] {
+            assert_eq!(prefix(&shape, 0..1), 2);
+            assert_eq!(prefix(&shape, 0..2), 3);
+            assert_eq!(prefix(&shape, 2..3), 4);
+        }
+        assert_eq!(prefix(&[2, 3, 1, 4], 64..96), 4);
     }
 
     #[test]
