@@ -186,8 +186,95 @@ fn marginal(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> Opt
     })
 }
 
+/// Bounded forward selection over independently calibrated alternatives.
+/// Each round adds one owner to the best measured combination of the
+/// previous width. A proposal must be measured before it can seed a round.
+pub struct JointSearch {
+    width: usize,
+    remaining: usize,
+}
+
+impl JointSearch {
+    /// With n independent owners, at most n-1 pairs, n-2 triples, etc.
+    /// can be measured. Variants of one owner compete for the same slot.
+    pub fn new(owners: usize, budget: usize) -> Self {
+        let n = owners as u128;
+        let possible = n * n.saturating_sub(1) / 2;
+        Self {
+            width: 1,
+            remaining: possible.min(budget as u128) as usize,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Supply successful trials as (distinct owners, joint cost in ms,
+    /// caller's handle). Equal costs retain input order. A handle identifies
+    /// the entire measured variant, including any configuration choices.
+    pub fn propose<'a, T: Copy>(
+        &mut self,
+        measured: impl IntoIterator<Item = (&'a [usize], f64, T)>,
+    ) -> Vec<(T, T)> {
+        if self.remaining == 0 {
+            return vec![];
+        }
+        let mut trials: Vec<_> = measured
+            .into_iter()
+            .filter(|(owners, ms, _)| {
+                valid(*ms) && (owners.len() == self.width || owners.len() == 1)
+            })
+            .collect();
+        trials.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let Some(&(owners, _, anchor)) = trials.iter().find(|t| t.0.len() == self.width) else {
+            return vec![];
+        };
+        let mut seen: std::collections::BTreeSet<_> = owners.iter().copied().collect();
+        let proposals: Vec<_> = trials
+            .into_iter()
+            .filter_map(|(ids, _, extra)| {
+                let &[id] = ids else { return None };
+                seen.insert(id).then_some((anchor, extra))
+            })
+            .take(self.remaining)
+            .collect();
+        self.remaining -= proposals.len();
+        self.width += 1;
+        proposals
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn joint_search_uses_measured_winners_and_bounds_each_round() {
+        let mut search = super::JointSearch::new(4, 4);
+        let trials = [
+            (&[0][..], 6., "slow"),
+            (&[1], 4., "b"),
+            (&[0], 3., "a"),
+            (&[2], 4., "c"),
+            (&[3], 5., "d"),
+            (&[3], f64::NAN, "invalid"),
+        ];
+        assert_eq!(search.propose(trials), [("a", "b"), ("a", "c"), ("a", "d")]);
+        // The second pair won in practice. Let that measurement, not the
+        // ordering of the single-owner trials, decide the next anchor.
+        let pairs = [(&[0, 1][..], 5., "ab"), (&[0, 2], 2., "ac")];
+        assert_eq!(
+            search.propose(trials.into_iter().chain(pairs)),
+            [("ac", "b")]
+        );
+        assert_eq!(search.remaining(), 0);
+        assert!(search.propose(trials).is_empty());
+        let mut all = super::JointSearch::new(3, usize::MAX);
+        assert_eq!(all.remaining(), 3);
+        assert_eq!(all.propose(trials[..4].iter().copied()).len(), 2);
+        assert!(all.propose(trials).is_empty());
+        assert_eq!(super::JointSearch::new(1, usize::MAX).remaining(), 0);
+    }
+
     use super::*;
     #[test]
     fn price_only_excess_latency_and_preserve_wall_only_by_default() {

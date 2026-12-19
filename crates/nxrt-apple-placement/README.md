@@ -97,8 +97,38 @@ prediction checks decide which plan to export.
 The planner reserves room for the largest possible set of selected
 models' tile, staging and weight variants before loading any checkpoint.
 Explicit layer cuts and guards keep their own candidate slots. Use the
-default exhaustive mode for weighted guard prompts or to test multiple
-full splits together. A shortlist can miss a faster combination.
+default exhaustive mode for weighted guard prompts or to cover every
+combination. A shortlist can miss a faster combination.
+
+### Bounded joint prefill search
+
+To test shared use after measuring independent handoffs, add a positive
+`joint_split_probes` budget. With three eligible fixed-attention models
+and no variants or retries, the following reserves one whole reference,
+three independent splits, two pairs and one triple.
+
+```python
+plan["drift_search"].update(
+    split_probes=3, joint_split_probes=3, max_candidates=7,
+)
+```
+
+Each round extends the lowest-cost successful placement of the previous
+size. The next model choices follow independent **fleet** scores including
+setup charges and latency costs. Only the best measured variant per model
+participates. Look for `joint_split_anchor` and `additional_split`. The
+probe carries the chosen tile and input options into the new trial, then
+replans residency under the shared byte and region limits. It measures
+the combined workload and checks the whole reference again. An independent
+score never authorizes a combined route.
+
+For a shortlist of n eligible models reserve up to the smaller of
+`joint_split_probes` and n(n−1)/2 extra candidates. The budget counts
+attempts, including rejected combinations. Failed trials, retries with a
+different fleet limit, guarded routes and pipeline cuts cannot seed a
+combination. Joint trials do not spawn variants or retries. Calibration
+pruning stays off for full splits in this mode so slower owners remain
+available for combinations. Omit the field for independent trials only.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
 split when its own predictions differ from whole Drift. Reserve that many
@@ -166,7 +196,11 @@ compares savings per byte, per region and relative to the larger share
 of the two budgets. Inspect `assigned_regions` and `region_limit` in the
 search log. Replay checks both limits and charges shared banks once across
 phases, workers and guard prefixes. One region may require multiple programs,
-so calibrate the cap on the target device and workload.
+so calibrate the cap on the target device and workload. If ANE reports
+a program load failure due to resource exhaustion, lower
+`ane_max_regions` and repeat calibration. A joint trial can exhaust
+program slots even when both single-owner trials fit. Execution errors
+stop the search and prevent export.
 
 ## Startup warmup
 
