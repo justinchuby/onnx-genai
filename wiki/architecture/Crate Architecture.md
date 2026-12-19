@@ -18,16 +18,17 @@ updated: 2026-12-18
 > [!summary] 本篇回答的问题
 > 工作区如何划分职责？模型、生成策略和设备执行分别由哪一层负责？
 
-理解 nxrt 的一个办法是把一次请求拆成三个问题：模型怎样进入系统、引擎怎样推进生成，
-以及图在哪些设备上执行。多个前端共用生成引擎；原生执行、ORT 适配和模型导入各自负责
-一段链路。下面是职责地图，不是 Cargo 依赖图。
+nxrt 从模型导入一直覆盖到部署。单图推理可以直接使用原生 Session；需要预处理、
+多组件编排或生成策略时，可以使用上层引擎。下面按职责介绍这两条路径如何共享图、张量
+和设备执行的基础设施。
 
 ## 分层地图
 
 ```mermaid
 flowchart TB
     SURFACE[Product surfaces<br/>CLI · server · Python · C]
-    FACADE[nxrt facade]
+    FACADE[Rust generation facade]
+    DIRECT[Direct graph APIs]
     ENGINE[Generation engine]
     POLICY[Metadata · scheduler · KV · preprocess]
     INGRESS[Model I/O · loader · importers]
@@ -40,6 +41,7 @@ flowchart TB
 
     SURFACE --> ENGINE
     FACADE --> ENGINE
+    DIRECT --> SESSION
     ENGINE --> POLICY
     ENGINE --> INGRESS
     ENGINE --> ADAPTER
@@ -56,7 +58,7 @@ flowchart TB
 
 | Crate | 角色 |
 |---|---|
-| `nxrt` | Rust 使用者的入口，集中导出生成、模型元数据等公共 API |
+| `nxrt` | Rust 生成接口的入口，集中导出引擎、模型元数据等公共 API |
 | `nxrt-cli` | 统一的 CLI 与交互式 REPL |
 | `nxrt-server` | 提供 OpenAI 风格的 HTTP/SSE 接口，管理服务端会话、访问权限和缓存发布 |
 | `nxrt-python` | Python 接口，生成入口为 `nxrt.genai` |

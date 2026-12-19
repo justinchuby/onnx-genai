@@ -18,28 +18,34 @@ updated: 2026-12-18
 > [!summary] 回答的问题
 > nxrt 的主要部分如何协作？改某项功能时，从哪里入手？
 
-## 从一次请求看仓库
+## nxrt 要解决什么问题
 
-CLI、HTTP 和语言绑定把请求交给生成引擎。引擎处理 prompt、调度和生成循环，
-并选择执行模型的后端：原生 nxrt 或 ONNX Runtime（ORT）。原生路径由 Session
-选择执行提供方（EP）并组织图的放置；Executor 在选定的 EP 上编译和运行图。
-两个层次都使用 `nxrt-*` 命名，按职责比按包名前缀更容易找到入口。
+nxrt 正在构建一套**端到端的推理栈**：从模型导入与准备，到图优化、设备放置和执行，
+再到工作流、应用集成和部署。生成式 AI 是其中一类工作负载，同一套基础也能用于
+向量提取、语音识别和其他 ONNX 推理任务。
+
+## 两种常见入口
+
+- **运行一张图。** 应用直接用 `InferenceSession` 加载 ONNX，传入张量并读取结果。
+  Session 选择执行提供方（EP）和图的放置，Executor 负责编译和运行。
+- **运行一个任务或工作流。** 通过 CLI、HTTP 或语言绑定请求一个结果。引擎按模型的
+  声明安排预处理、组件调用和状态；对于文生文任务，还会管理采样和生成循环。
 
 ```mermaid
 flowchart TD
-    USER[CLI / Rust / Python / C / HTTP]
-    FACADE[nxrt facade]
-    ENGINE[nxrt-engine]
-    GENAI[Scheduler / KV / metadata / pipelines]
+    USER[Application]
+    DIRECT[Direct ONNX graph API]
+    ENGINE[nxrt-engine · task and workflow orchestration]
+    POLICY[Metadata · preprocessing · scheduling]
     ORT[ONNX Runtime backend]
     SESSION[Native session · placement]
     EXEC[nxrt-executor]
     EP[CPU / CUDA / plugin EPs]
 
-    USER --> FACADE
+    USER --> DIRECT
     USER --> ENGINE
-    FACADE --> ENGINE
-    ENGINE --> GENAI
+    DIRECT --> SESSION
+    ENGINE --> POLICY
     ENGINE --> ORT
     ENGINE --> SESSION --> EXEC --> EP
 ```
@@ -92,7 +98,7 @@ flowchart TD
 
 | 问题 | 从这里入手 |
 |---|---|
-| 这个项目想成为什么? | [`docs/architecture/DESIGN.md`](../../docs/architecture/DESIGN.md) |
+| nxrt 的推理栈覆盖哪些环节？ | [推理架构概览](../../docs/architecture/DESIGN.md) |
 | 各层现在如何分工？ | [crate 职责边界](../../docs/architecture/CRATE_BOUNDARIES.md) |
 | 内存实际表现如何? | [`docs/memory/MEMORY_ARCHITECTURE.md`](../../docs/memory/MEMORY_ARCHITECTURE.md) |
 | 提议中的内存契约是什么? | [`docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../../docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md) |
@@ -106,6 +112,6 @@ flowchart TD
 
 1. 阅读根目录的 [`README.md`](../../README.md),了解产品能力与 CLI 形态。
 2. 阅读 [[architecture/Crate Architecture]]。
-3. 用 [[architecture/Inference Request Lifecycle]] 追踪一次请求。
+3. 要了解模型怎样从文件进入运行时，可以先读 [[architecture/PyTorch PT2 Pure-Rust Importer|PT2 导入]]；要了解生成请求，则读 [[architecture/Inference Request Lifecycle|生成请求生命周期]]。
 4. 在 [[execution/Execution Backends]] 中对比两条路径。
 5. 用 [[start/Documentation Guide|文档指南]] 查找需要的契约和实测资料。

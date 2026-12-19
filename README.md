@@ -5,12 +5,13 @@
 
 NXRT is the neXt RunTime
 
-**A Rust inference runtime for ONNX graphs and generative AI.**
+**An end-to-end inference stack in Rust, from model import to serving.**
 
-nxrt brings graph execution, model loading, generation, and serving into one
-stack. Its native runtime executes models through CPU, CUDA, and plugin
-execution providers; inference metadata describes how model components,
-tokenizers, state, and preprocessing fit together.
+nxrt brings model preparation, ONNX graph execution, workflow orchestration,
+and deployment into one stack. Run a single ONNX graph directly or compose
+multiple models with typed inputs, outputs, and state. The same runtime supports
+workloads such as embeddings, speech recognition, and generative AI through
+CPU, CUDA, and plugin execution providers.
 
 The `nxrt` package provides Python bindings; `nxrt-server` installs the `nxrt`
 CLI and HTTP server. The badges show versions published on PyPI, not the
@@ -23,8 +24,8 @@ tooling uses `onnx-*`.
 
 ## What you can do
 
-- **Run models locally.** Generate text from ONNX model packages or import
-  supported GGUF models directly into the native CPU runtime.
+- **Run models locally.** Execute an ONNX graph through a native session,
+  import supported PyTorch or GGUF models, or use a prepared model package.
 - **Serve applications.** Use OpenAI-compatible HTTP endpoints, streaming,
   tool calling, structured output, and persistent sessions. An embedded
   Llama Chat frontend provides browser chat.
