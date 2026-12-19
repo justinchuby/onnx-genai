@@ -56,7 +56,12 @@ pub(super) fn reserve(
         )?;
     let mut sizes = Vec::new();
     for index in eligible(config, search) {
-        sizes.push(variants(config, search, whole, index)?.len());
+        let count = variants(config, search, whole, index)?.len();
+        sizes.push(if config.models[index].ane_tile_search_max.is_some() {
+            count.saturating_mul(2)
+        } else {
+            count
+        });
     }
     ensure!(
         !sizes.is_empty(),
@@ -67,6 +72,46 @@ pub(super) fn reserve(
         .into_iter()
         .take(limit.get())
         .fold(0, usize::saturating_add))
+}
+
+pub(super) fn tile_candidate(
+    config: &Config,
+    placement: &Placement,
+    ready: &[Ready],
+    assigned: &Assigned,
+) -> anyhow::Result<Option<Placement>> {
+    let &[i] = placement.decode_only.as_slice() else {
+        return Ok(None);
+    };
+    if placement.decode_guard.is_some()
+        || !placement.tile_rows.is_empty()
+        || !placement.cuts.is_empty()
+    {
+        return Ok(None);
+    }
+    let model = &config.models[i];
+    let Some(max) = model.ane_tile_search_max else {
+        return Ok(None);
+    };
+    let rows =
+        NonZeroUsize::new(ready[i].tokens).context("tile search requires a nonempty prompt")?;
+    let Some(proposal) = model.profile(false).suggest_prefill_tile(
+        rows,
+        max,
+        assigned[i].iter().map(|&(_, bytes)| bytes),
+    )?
+    else {
+        return Ok(None);
+    };
+    println!(
+        "{}",
+        json!({"tile_probe_model":i, "tokens":rows, "funded_regions":assigned[i].len(),
+        "baseline_tile_rows":model.ane_tile_rows, "suggested_tile_rows":proposal.tile_rows,
+        "baseline_compute_us":proposal.baseline_compute_us,"suggested_compute_us":proposal.proposed_compute_us})
+    );
+    let mut candidate = placement.clone();
+    candidate.tile_rows.push((i, proposal.tile_rows));
+    Ok(Some(candidate))
 }
 
 pub(super) struct Samples<'a> {

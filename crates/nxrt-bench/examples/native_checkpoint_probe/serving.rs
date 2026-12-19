@@ -310,6 +310,19 @@ impl Config {
                     }
                 }
             }
+            if let Some(max) = m.ane_tile_search_max {
+                nxrt_ep_ane::prefill::TileProposal::validate_limit(max)
+                    .with_context(|| format!("model {i} ane_tile_search_max={max}"))?;
+                ensure!(
+                    m.supports_split()
+                        && self
+                            .drift_search
+                            .as_ref()
+                            .is_some_and(|s| s.split_probes.is_some())
+                        && m.ane_tile_candidates.is_empty(),
+                    "model {i} ane_tile_search_max={max} requires split_probes, fixed attention and positive decode_steps. Omit ane_tile_candidates"
+                );
+            }
             let mut widths = std::collections::HashSet::new();
             for &rows in std::iter::once(&m.ane_tile_rows).chain(&m.ane_tile_candidates) {
                 ensure!(
@@ -688,6 +701,7 @@ struct Model {
     ane_tile_rows: NonZeroUsize,
     #[serde(default)]
     ane_tile_candidates: Vec<NonZeroUsize>,
+    ane_tile_search_max: Option<NonZeroUsize>,
     ane_decode: bool,
     /// Preserve native decoder state when no fixed KV handoff is available.
     #[serde(default)]
@@ -2068,6 +2082,11 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             &drift,
             config.drift_search.is_none(),
             |workers, assigned, _, _ready| {
+                if let Some(candidate) =
+                    split_probes::tile_candidate(&config, &drift, _ready, assigned)?
+                {
+                    pending.push_back(candidate);
+                }
                 if let Some(i) = drift.decode_guard {
                     #[cfg(feature = "ane")]
                     if drift.cut(i).is_none()
@@ -2511,6 +2530,7 @@ mod tests {
             ane_direct_input: false,
             ane_tile_rows: default_tile_rows(),
             ane_tile_candidates: vec![],
+            ane_tile_search_max: None,
             ane_decode: true,
             pipeline_cuts: vec![],
             prefill_cuts: vec![],
@@ -2933,6 +2953,57 @@ mod tests {
         assert!(!selected.models[0].ane_decode && selected.models[1].ane_decode);
         assert!(config.models[0].ane_decode);
         config.models[0].pipeline_cuts[1] = cut(1);
+        assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_tile_probe_reserves_one_extra_slot_and_uses_only_funded_regions() -> anyhow::Result<()>
+    {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0], "max_sessions":1,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "max_candidates":2
+            }
+        }))?;
+        config.models[0].ane_tile_search_max = Some(nz(255));
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_tile_search_max=255")
+        );
+        config.models[0].ane_tile_search_max = Some(nz(256));
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("split_probes")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(3);
+        config.placements()?;
+        let mut split = Placement {
+            decode_only: vec![0],
+            ..Default::default()
+        };
+        let mut inputs = [ready()];
+        inputs[0].tokens = 379;
+        let probe =
+            |p: &Placement, a: Assigned| split_probes::tile_candidate(&config, p, &inputs, &a);
+        assert!(probe(&split, vec![vec![]])?.is_none());
+        let funded = vec![vec![(42, nz(100))]];
+        let alternative = probe(&split, funded.clone())?.unwrap();
+        assert_eq!(alternative.tile_rows, [(0, nz(192))]);
+        assert!(probe(&alternative, funded.clone())?.is_none());
+        split.decode_guard = Some(0);
+        assert!(probe(&split, funded)?.is_none());
+        config.models[0].ane_tile_candidates.push(nz(64));
         assert!(config.placements().is_err());
         Ok(())
     }
