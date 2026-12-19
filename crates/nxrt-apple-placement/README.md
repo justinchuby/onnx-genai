@@ -24,6 +24,39 @@ file, device options, program sharing checks and binding to engine policies.
    on the primary path, subject to the caller's admission policy. All routes
    use the caller's KV and append journal.
 
+## Joint calibration across decoder architectures
+
+Set `dynamic_attention: true` on a serving-probe model whose decoder
+uses native state growth. Whole Drift then exports as `dynamic_drift`
+and reopens without fixed attention. The default keeps the fixed
+attention contract for Drift. A Host-only candidate already uses the
+model's native state. An automatic split search skips models using
+dynamic attention. Explicit pipeline cuts, guarded or adaptive prefill
+on those models fail before loading because they need fixed KV sharing.
+Other models in the same search keep their own choices.
+
+For example, start with three entries in a serving plan, all with HTTP
+IDs and positive decode steps. Give the third decoder dynamic state.
+Use the same prompt per model across all candidates. Without additional
+tile or weight alternatives the first two models each have two routes,
+so the search needs four slots.
+
+```python
+for model in plan["models"][:2]:
+    model.update(ane_linear=True, ane_direct_input=True)
+plan["models"][2].update(dynamic_attention=True)
+plan["drift_search"] = dict(
+    library="target/release/libnxrt_ep_drift_plugin.dylib",
+    eligible=[0, 1, 2], max_sessions=3, max_candidates=4,
+    include_split=True, require_drift_decode=True, whole_reference=True,
+)
+```
+
+The whole reference checks every model's greedy predictions. Run the
+exported plan through the server with the same catalog and verify client
+outputs separately. A shared weight budget can change the precise set
+of regions in a split as soon as a second model also uses the ANE.
+
 ## Startup warmup
 
 For a split or adaptive deployment with funded regions, the adapter supplies

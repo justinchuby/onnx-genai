@@ -236,6 +236,17 @@ and three F32 output transfers per tile. In this run the 379-row
 prefill staged about 145 MiB more across the 28 layers. Extra compilation
 and residency also matter for cold or memory-limited deployments.
 
+### Linear output layout
+
+A dense F32 output with a row width that misses the 64-byte surface
+alignment can still fit a dense tile. The EP reshapes the MIL result
+into aligned physical rows without changing its contiguous element
+order. Publication uses the original logical dimensions, valid rows
+and optional per-output bias. No extra host copy or padded weight bank
+is needed. If the full tile cannot form aligned rows, the cost model
+keeps the projection on the host. This check applies to each output
+of a shared-input group independently.
+
 ### Direct normalization for shared inputs
 
 With direct normalization enabled, the EP can fold a private final-axis

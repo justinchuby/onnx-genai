@@ -58,6 +58,8 @@ pub struct Assignment {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Route {
     Drift,
+    /// Whole plugin decoder with native state growth and no fixed KV handoff.
+    DynamicDrift,
     Pipeline {
         #[serde(default)]
         prefill_only: bool,
@@ -87,6 +89,12 @@ pub enum Route {
         decode: bool,
         drift_projection: bool,
     },
+}
+
+impl Route {
+    fn whole_drift(&self) -> bool {
+        matches!(self, Self::Drift | Self::DynamicDrift)
+    }
 }
 
 /// Measured alternate depth using the leading banks of the primary prefix.
@@ -137,7 +145,7 @@ impl FleetPlan {
             ensure!(
                 self.models
                     .iter()
-                    .filter(|m| !matches!(m.route, Route::Drift))
+                    .filter(|m| !m.route.whole_drift())
                     .count()
                     == 1,
                 "a peer arrival window requires one guarded model and only whole Drift peers. Re-run --serve-plan"
@@ -157,13 +165,13 @@ impl FleetPlan {
                 m.id
             );
             ensure!(
-                !m.ane_linear || !matches!(m.route, Route::Drift),
+                !m.ane_linear || !m.route.whole_drift(),
                 "model '{}' sets ane_linear on a whole Drift route. Re-run --serve-plan or disable ane_linear",
                 m.id
             );
             if let Some(rows) = m.ane_tile_rows {
                 ensure!(
-                    !matches!(m.route, Route::Drift) && i32::try_from(rows.get()).is_ok(),
+                    !m.route.whole_drift() && i32::try_from(rows.get()).is_ok(),
                     "model '{}' has ane_tile_rows={rows} but needs an ANE route and a positive signed 32-bit width. Re-run --serve-plan",
                     m.id
                 );
@@ -187,12 +195,11 @@ impl FleetPlan {
             if let Some(workers) = m.workers {
                 ensure!(
                     workers.get() <= 2
-                        && matches!(
-                            m.route,
-                            Route::Drift
-                                | Route::Pipeline { .. }
-                                | Route::DecodeGuard { cut: Some(_), .. }
-                        ),
+                        && (m.route.whole_drift()
+                            || matches!(
+                                m.route,
+                                Route::Pipeline { .. } | Route::DecodeGuard { cut: Some(_), .. }
+                            )),
                     "model '{}' requires one or two calibrated Drift or pipeline workers. Re-run --pipeline-plan",
                     m.id
                 );
@@ -275,7 +282,7 @@ impl FleetPlan {
                         && self
                             .models
                             .iter()
-                            .any(|other| other.id != m.id && matches!(other.route, Route::Drift)),
+                            .any(|other| other.id != m.id && other.route.whole_drift()),
                     "decode_guard for '{}' needs a multi-row prompt, funded regions and a Drift peer. Re-run --serve-plan",
                     m.id
                 );
@@ -349,7 +356,8 @@ impl FleetPlan {
         );
         let library = library.clone();
         config.context_limit = Some(m.context);
-        config.gguf_import.fixed_attention = !matches!(m.route, Route::Host { .. });
+        config.gguf_import.fixed_attention =
+            !matches!(m.route, Route::Host { .. } | Route::DynamicDrift);
         let policy = |regions: &Regions, decode, projection: bool| {
             let mut p = ApplePlacement::new(decode);
             p.prompt_rows = m.prompt_rows;
@@ -398,6 +406,7 @@ impl FleetPlan {
         }
         let route = match &m.route {
             Route::Drift => "drift",
+            Route::DynamicDrift => "dynamic_drift",
             Route::DecodeGuard {
                 cut: Some(cut),
                 regions,
@@ -627,6 +636,16 @@ mod tests {
             plan.configure("local", path, &mut whole)?,
             NonZeroUsize::new(2)
         );
+        plan.models[0].route = Route::DynamicDrift;
+        let mut dynamic = base.clone();
+        dynamic.gguf_import.fixed_attention = true;
+        plan.configure("local", path, &mut dynamic)?;
+        assert!(!dynamic.gguf_import.fixed_attention);
+        assert!(dynamic.host_prefill.is_none() && dynamic.host_placement.is_none());
+        assert_eq!(dynamic.native_device, whole.native_device);
+        plan.models[0].ane_linear = true;
+        assert!(plan.validate().is_err());
+        plan.models[0].ane_linear = false;
         let cut = NonZeroUsize::new(3).unwrap();
         plan.models[0].route = Route::Pipeline {
             prefill_only: false,
