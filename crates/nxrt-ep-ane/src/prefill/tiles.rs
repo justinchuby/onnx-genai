@@ -111,6 +111,13 @@ pub(super) fn best_width(groups: usize, first: usize, last: usize) -> usize {
         return first;
     }
     let mut best = (usize::MAX, first);
+    covering_caps(groups, first, last, |total, cap| {
+        best = best.min((total, cap))
+    });
+    best.1
+}
+
+fn covering_caps(groups: usize, first: usize, last: usize, mut emit: impl FnMut(usize, usize)) {
     options(
         groups * TILE_GROUP,
         last * TILE_GROUP,
@@ -132,15 +139,55 @@ pub(super) fn best_width(groups: usize, first: usize, last: usize) -> usize {
                     hi = mid;
                 }
             }
-            best = best.min((covered(lo), lo));
+            emit(covered(lo), lo);
         },
     );
-    best.1
+}
+
+// Within one launch count, executed rows can only drop when another
+// procedure mix starts covering the request. Keep these breakpoints even
+// if a later cap is better for this request alone. A peer may prefer them.
+pub(super) fn workload_caps(
+    rows: usize,
+    limit: usize,
+    caps: &mut std::collections::BTreeSet<usize>,
+) {
+    if rows <= limit {
+        caps.insert(rows);
+    }
+    let groups = rows.div_ceil(TILE_GROUP);
+    let mut last = limit / TILE_GROUP;
+    while last > 0 {
+        let launches = groups.div_ceil(last);
+        let first = groups.div_ceil(launches);
+        covering_caps(groups, first, last, |_, cap| {
+            caps.insert(cap * TILE_GROUP);
+        });
+        last = first - 1;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_includes_every_aligned_drop_in_launch_count_or_work() {
+        use std::collections::BTreeSet;
+        let limit = 2048;
+        for rows in (2..8192).step_by(7) {
+            let mut caps = BTreeSet::new();
+            workload_caps(rows, limit, &mut caps);
+            let mut previous = (usize::MAX, usize::MAX);
+            for tile in (TILE_GROUP..=limit).step_by(TILE_GROUP) {
+                let cost = (rows.div_ceil(tile), executed_rows(rows, tile, false));
+                if cost.0 < previous.0 || cost.1 < previous.1 {
+                    assert!(caps.contains(&tile), "rows={rows} tile={tile}");
+                }
+                previous = cost;
+            }
+        }
+    }
 
     #[test]
     fn one_row_substitutions_do_not_require_a_plan_per_launch() {

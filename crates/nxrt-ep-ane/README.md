@@ -2463,6 +2463,29 @@ that order, including warmup. Each reports dispatch count followed by
 input preparation, synchronous evaluation and output publication in ns.
 `staged_bytes` includes both input and output copies.
 
+For an optional prefill width trial, set `"ane_tile_search_max": 480` in
+the paired pipeline configuration. Use a positive multiple of 32.
+The probe keeps the configured `ane_tile_rows` baseline and can add one
+alternative per prefill scope and cut. The EP considers observed prompt
+lengths and aligned widths where the number of calls or padded work can
+fall. It scores only banks eligible at the longest prompt. A proposal
+must improve aggregate estimated savings without reducing estimated
+savings for any prompt in that scope. The exact-length route therefore
+prices only the requests it will run. Single-token decode stays on Drift.
+
+These estimates shortlist trials. Each distinct width gets its own
+optimized prefix graph and region IDs. The probe measures the two-worker
+plans against whole Drift and checks greedy tokens before exporting the
+winner. Inspect each `candidate_plan` for its `ane_tile_rows` and scope.
+Each split must beat whole Drift by `min_gain_percent`. With tile search
+enabled, keep trials within that margin of the fastest pair wall time,
+then within the same margin of the lowest `mean_prefill_ms` among those
+trials. This is the median of the two requests' average time to the first
+greedy token per round, excluding warmup. Prefer the configured width
+when both metrics are close, breaking remaining ties by pair wall time.
+Without tile search the fastest qualifying pair still wins. A cost
+estimate cannot guarantee a latency bound for an individual request.
+
 The offline `selected` result compares separate stage threads. For HTTP,
 each worker owns both stages and its own KV. The probe replays matching
 cuts through two Native workers with a shared program pool. For multi-row
