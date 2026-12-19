@@ -336,6 +336,37 @@ pub fn sdpa_f32(
     y: &mut [f32],
     qk: Option<QkCapture>,
 ) {
+    sdpa_f32_into(t, cfg, bias, mask, DenseOutput::Initialized(y), qk);
+}
+
+/// Preserve the destination's initialization state until the backend is
+/// known. Only a complete overwrite may bypass initialization.
+pub(super) enum DenseOutput<'a> {
+    Initialized(&'a mut [f32]),
+    Fresh(&'a mut [std::mem::MaybeUninit<f32>]),
+}
+
+impl<'a> DenseOutput<'a> {
+    pub(super) fn initialized(self) -> &'a mut [f32] {
+        match self {
+            Self::Initialized(y) => y,
+            Self::Fresh(y) => {
+                y.fill(std::mem::MaybeUninit::new(0.));
+                // SAFETY: every element was initialized immediately above.
+                unsafe { y.assume_init_mut() }
+            }
+        }
+    }
+}
+
+pub(super) fn sdpa_f32_into(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    mask: &dyn KeyMask,
+    y: DenseOutput<'_>,
+    qk: Option<QkCapture>,
+) {
     // Accelerate (cblas_sgemm) fast path for macOS/iOS: replaces the NEON
     // scalar dot/axpy loops with AMX-backed GEMMs for QK^T and probs·V,
     // parallelized across (batch, head) tiles via Rayon.
@@ -360,7 +391,10 @@ pub fn sdpa_f32(
             && t.kv_seq > 0
             && t.head_size > 0
             && t.v_head_size > 0;
-        if qk.is_none() && non_empty {
+        let fits_blas = [t.q_seq, t.kv_seq, t.head_size, t.v_head_size]
+            .into_iter()
+            .all(|dim| i32::try_from(dim).is_ok());
+        if qk.is_none() && non_empty && fits_blas {
             // Decode with small per-head work: inline NEON beats Accelerate.
             // Threshold: kv_seq × max(head_size, v_head_size) ≤ 8192.
             // At head_size=64, this covers kv_seq ≤ 128; at head_size=128,
@@ -370,13 +404,14 @@ pub fn sdpa_f32(
             if t.q_seq == 1 && per_head_elements <= 8192 {
                 #[cfg(all(test, target_arch = "aarch64"))]
                 SDPA_NEON_DECODE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                sdpa_f32_simd(t, cfg, bias, mask, y);
+                sdpa_f32_simd(t, cfg, bias, mask, y.initialized());
                 return;
             }
             sdpa_f32_accelerate(t, cfg, bias, mask, y);
             return;
         }
     }
+    let y = y.initialized();
     // SIMD path: same semantics as the scalar reference, but `dot_f32` and
     // `axpy_f32` use 4×-unrolled NEON on aarch64 and AVX2+FMA on x86. A
     // `QkCapture` still goes to the scalar reference so captured logits stay
@@ -1600,7 +1635,7 @@ fn sdpa_f32_accelerate(
     cfg: &SdpaConfig,
     bias: &dyn AttnBias,
     mask: &dyn KeyMask,
-    y: &mut [f32],
+    y: DenseOutput<'_>,
 ) {
     use rayon::prelude::*;
 
@@ -1646,7 +1681,17 @@ fn sdpa_f32_accelerate(
     debug_assert_eq!(q.len(), batch * num_heads * q_seq * head_size);
     debug_assert_eq!(k.len(), batch * num_kv_heads * kv_seq * head_size);
     debug_assert_eq!(v.len(), batch * num_kv_heads * kv_seq * v_head_size);
-    debug_assert_eq!(y.len(), batch * num_heads * q_seq * v_head_size);
+    let y_len = match &y {
+        DenseOutput::Initialized(v) => v.len(),
+        DenseOutput::Fresh(v) => v.len(),
+    };
+    assert_eq!(
+        Some(y_len),
+        batch
+            .checked_mul(num_heads)
+            .and_then(|n| n.checked_mul(q_seq))
+            .and_then(|n| n.checked_mul(v_head_size))
+    );
     debug_assert!(num_kv_heads > 0 && num_heads.is_multiple_of(num_kv_heads));
 
     let heads_per_kv = num_heads / num_kv_heads;
@@ -1673,7 +1718,8 @@ fn sdpa_f32_accelerate(
 
     let tile_v = q_seq * v_head_size;
     let total_heads = batch * num_heads;
-    let head_body = |bh: usize, y_tile: &mut [f32]| {
+    let score_count = q_seq * kv_seq;
+    let head_body = |bh: usize, y_tile: *mut f32| {
         let b = bh / num_heads;
         let n = bh % num_heads;
         let kv_n = n / heads_per_kv;
@@ -1685,8 +1731,12 @@ fn sdpa_f32_accelerate(
         let k_tile = &k[k_off..k_off + kv_seq * head_size];
         let v_tile = &v[v_off..v_off + kv_seq * v_head_size];
 
-        let mut run_head = |logits: &mut [f32]| {
-            // logits[q_seq, kv_seq] = alpha · Q[q_seq, head_size] · K[kv_seq, head_size]ᵀ
+        let run_head = |logits: &mut Vec<f32>| {
+            logits.clear();
+            logits.reserve(score_count);
+            // SAFETY: Q and K span the dense input tiles above. With beta
+            // zero SGEMM initializes all q_seq × kv_seq reserved scores
+            // without reading their prior contents. Dimensions fit BLAS i32.
             unsafe {
                 cblas_sgemm(
                     CBLAS_ROW_MAJOR,
@@ -1704,6 +1754,7 @@ fn sdpa_f32_accelerate(
                     logits.as_mut_ptr(),
                     kv_seq as i32,
                 );
+                logits.set_len(score_count);
             }
 
             // Per-row epilogue: softcap → bias → mask → causal → softmax.
@@ -1730,7 +1781,9 @@ fn sdpa_f32_accelerate(
                 softmax_in_place(row, SoftmaxExp::F32);
             }
 
-            // context[q_seq, v_head_size] = probs[q_seq, kv_seq] · V[kv_seq, v_head_size]
+            // SAFETY: each worker owns a disjoint tile of q_seq × v_head_size
+            // outputs. beta=0 writes the entire tile from the initialized
+            // probabilities and V, including on a fresh destination.
             unsafe {
                 cblas_sgemm(
                     CBLAS_ROW_MAJOR,
@@ -1745,40 +1798,40 @@ fn sdpa_f32_accelerate(
                     v_tile.as_ptr(),
                     v_head_size as i32,
                     0.0,
-                    y_tile.as_mut_ptr(),
+                    y_tile,
                     v_head_size as i32,
                 );
             }
         };
 
         if q_seq == 1 {
-            with_row_scores(|scores| {
-                if scores.len() < kv_seq {
-                    scores.resize(kv_seq, 0.0);
-                }
-                run_head(&mut scores[..kv_seq]);
-            });
+            with_row_scores(run_head);
         } else {
-            let mut logits = vec![0.0f32; q_seq * kv_seq];
-            run_head(&mut logits);
+            run_head(&mut Vec::new());
         }
     };
 
-    // Under an active decode scope, dispatch across the hot persistent SPMD
-    // workers instead of waking Rayon and contending for the same cores.
+    // The persistent decode pool accepts initialized slices. Keep its
+    // existing scheduling and let Rayon write fresh prefill tiles directly.
     if crate::kernels::matmul_nbits::decode_pool_active() {
         crate::kernels::matmul_nbits::decode_parallel_output_row_blocks(
-            y,
+            y.initialized(),
             tile_v,
             total_heads,
-            head_body,
+            |bh, tile| head_body(bh, tile.as_mut_ptr()),
         );
         return;
     }
-
-    y.par_chunks_mut(tile_v)
-        .enumerate()
-        .for_each(|(bh, y_tile)| head_body(bh, y_tile));
+    match y {
+        DenseOutput::Initialized(out) => out
+            .par_chunks_mut(tile_v)
+            .enumerate()
+            .for_each(|(bh, tile)| head_body(bh, tile.as_mut_ptr())),
+        DenseOutput::Fresh(out) => out
+            .par_chunks_mut(tile_v)
+            .enumerate()
+            .for_each(|(bh, tile)| head_body(bh, tile.as_mut_ptr().cast())),
+    }
 }
 
 #[cfg(test)]
@@ -1859,21 +1912,101 @@ mod tests {
         let mut actual = [0.; 32];
         let mut expected = [0.; 32];
         sdpa_f32_scalar(&t, &cfg, &Prefix(7), &NoMask, &mut expected, None);
-        sdpa_f32_accelerate(&t, &cfg, &Prefix(3), &NoMask, &mut actual);
+        sdpa_f32_accelerate(
+            &t,
+            &cfg,
+            &Prefix(3),
+            &NoMask,
+            DenseOutput::Initialized(&mut actual),
+        );
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "{a} vs {e}");
         }
+        // Poison the fresh destination and guard both ends. The trimmed
+        // score matrix and output have different row widths.
+        let mut fresh = [std::mem::MaybeUninit::new(f32::NAN); 34];
+        sdpa_f32_into(
+            &t,
+            &cfg,
+            &Prefix(3),
+            &NoMask,
+            DenseOutput::Fresh(&mut fresh[1..33]),
+            None,
+        );
+        // SAFETY: all slots started initialized, including the guards.
+        let written = unsafe { fresh.assume_init_ref() };
+        assert!(written[0].is_nan() && written[33].is_nan());
+        assert_eq!(&written[1..33], &actual);
+
         // A single query must retain the original decode path.
         t.q_seq = 1;
         t.q = &q[..24];
-        sdpa_f32_accelerate(&t, &cfg, &Prefix(7), &NoMask, &mut actual[..16]);
+        sdpa_f32_accelerate(
+            &t,
+            &cfg,
+            &Prefix(7),
+            &NoMask,
+            DenseOutput::Initialized(&mut actual[..16]),
+        );
         t.q_seq = 2;
         t.q = &q;
         let mut nonfinite = v;
         nonfinite[12] = f32::NAN;
         t.v = &nonfinite;
-        sdpa_f32_accelerate(&t, &cfg, &Prefix(7), &NoMask, &mut actual);
+        sdpa_f32_accelerate(
+            &t,
+            &cfg,
+            &Prefix(7),
+            &NoMask,
+            DenseOutput::Initialized(&mut actual),
+        );
         assert!(actual[2].is_nan());
+    }
+
+    #[test]
+    fn dense_attention_overwrites_fresh_tiles_at_zero_scale_and_with_capture() {
+        let t = SdpaTensors {
+            q: &[1.; 12],
+            k: &[2.; 6],
+            v: &[2., 3., 4., 5., 6., 7.],
+            batch: 1,
+            num_heads: 2,
+            num_kv_heads: 1,
+            q_seq: 3,
+            kv_seq: 3,
+            head_size: 2,
+            v_head_size: 2,
+        };
+        let cfg = SdpaConfig {
+            scale: ScaleMode::PostDot(0.),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        };
+        for capture in [false, true] {
+            let mut scores = [f32::NAN; 18];
+            let qk = capture.then_some(QkCapture {
+                scores: &mut scores,
+                stage: QkCaptureStage::PostSoftmax,
+            });
+            let mut fresh = [std::mem::MaybeUninit::uninit(); 12];
+            sdpa_f32_into(
+                &t,
+                &cfg,
+                &NoBias,
+                &NoMask,
+                DenseOutput::Fresh(&mut fresh),
+                qk,
+            );
+            // SAFETY: every head writes all three two-channel output rows.
+            for row in unsafe { fresh.assume_init_ref() }.chunks_exact(2) {
+                assert!((row[0] - 4.).abs() < 1e-6 && (row[1] - 5.).abs() < 1e-6);
+            }
+            if capture {
+                assert!(scores.iter().all(|&p| (p - 1. / 3.).abs() < 1e-6));
+            }
+        }
     }
 
     #[test]
@@ -3004,7 +3137,13 @@ mod tests {
 
         // Get Accelerate path result (force it by calling directly)
         let mut accel_out = vec![f32::NAN; out_len];
-        sdpa_f32_accelerate(&tensors, &cfg, &NoBias, &NoMask, &mut accel_out);
+        sdpa_f32_accelerate(
+            &tensors,
+            &cfg,
+            &NoBias,
+            &NoMask,
+            DenseOutput::Initialized(&mut accel_out),
+        );
 
         // Get scalar reference
         let mut scalar_out = vec![f32::NAN; out_len];
