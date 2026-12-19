@@ -9106,11 +9106,33 @@ fn metal_v5_whole_graph_flat_tail_state_reuse_and_reset() -> anyhow::Result<()> 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    check_ngram_hash(Some(&device))?;
+    check_ngram_gate_and_residual(Some(&device))
+}
+
+#[test]
+fn ngram_hash_fuses_history_and_indices() -> anyhow::Result<()> {
+    check_ngram_hash(None)
+}
+
+#[test]
+fn ngram_gate_and_residual_each_fuse_with_grouped_rms() -> anyhow::Result<()> {
+    check_ngram_gate_and_residual(None)
+}
+
+fn prologue_ports(graph: &nxrt_ir::Graph) -> anyhow::Result<Vec<(usize, usize)>> {
+    super::record_shader_ports(|api| {
+        let device = Device::open_device(api, 0)?;
+        crate::drift::graph::compile(&device, graph)?;
+        Ok(())
+    })
+}
+
+fn check_ngram_hash(device: Option<&Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 
-    let device = metal_device()?;
-
-    // 1) FusedNgramHash: single-token NGramLookup INT64 history shift + EOS mask + XOR + floor Mod + Add.
+    // FusedNgramHash: single-token NGramLookup INT64 history shift + EOS mask + XOR + floor Mod + Add.
     let eos = 151645_i64;
     let mults = [1_000_003_i64, 2_000_003_i64, 3_000_017_i64];
     let vocab = [97_i64, 101, 103, 107, 109, 113, 127, 131];
@@ -9293,7 +9315,11 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
     g_ng.add_output(pres_out);
     g_ng.add_output(idx_out);
 
-    let exec_ng = crate::drift::graph::compile(&device, &g_ng)?;
+    let Some(device) = device else {
+        assert_eq!(prologue_ports(&g_ng)?, [(2, 2)]);
+        return Ok(());
+    };
+    let exec_ng = crate::drift::graph::compile(device, &g_ng)?;
     for (past_vals, tok_val) in [
         ([100_i64, 200], 300_i64),
         ([eos, 42], 999_i64),
@@ -9344,7 +9370,12 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
         );
     }
 
-    // 2) FusedConditionedNgramGate + FusedResidualAddRms end-to-end.
+    Ok(())
+}
+
+fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+
     let (streams, width, eps) = (4usize, 16usize, 1e-6_f32);
     let flat = streams * width;
     let mut gg = ir();
@@ -9370,10 +9401,10 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
         );
         id
     };
-    let sh_4d = add_i64(&mut gg, &[1, 1, streams as i64, width as i64], vec![4]);
-    let sh_3d = add_i64(&mut gg, &[1, 1, flat as i64], vec![3]);
-    let ax_neg1 = add_i64(&mut gg, &[-1], vec![1]);
-    let ax_neg2 = add_i64(&mut gg, &[-2], vec![1]);
+    let sh_4d = add_i64(&mut gg, &[1, 1, streams as i64, width as i64]);
+    let sh_3d = add_i64(&mut gg, &[1, 1, flat as i64]);
+    let ax_neg1 = add_i64(&mut gg, &[-1]);
+    let ax_neg2 = add_i64(&mut gg, &[-2]);
     let c_div = add_f32(&mut gg, (width as f32).sqrt());
     let c_flr = add_f32(&mut gg, 1e-6_f32);
     let mut id = 0_u32;
@@ -9525,7 +9556,13 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
     gg.add_output(hyper_out);
     gg.add_output(norm_0);
 
-    let exec_g = crate::drift::graph::compile(&device, &gg)?;
+    let Some(device) = device else {
+        // The gate writes raw and normalized values. The residual consumes
+        // the raw value and writes both the sum and its normalization.
+        assert_eq!(prologue_ports(&gg)?, [(5, 2), (4, 2)]);
+        return Ok(());
+    };
+    let exec_g = crate::drift::graph::compile(device, &gg)?;
     let v_k: Vec<f32> = (0..flat)
         .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
         .collect();
@@ -9545,14 +9582,14 @@ fn metal_v5_whole_graph_prologue_fusions() -> anyhow::Result<()> {
     let v_sc: Vec<f32> = (0..flat).map(|i| 0.6 + (i % 7) as f32 * 0.08).collect();
     let v_s0: Vec<f32> = (0..flat).map(|i| 0.7 + (i % 3) as f32 * 0.15).collect();
     let (bk, bq, bv, bh, bcv, bsk, bsc, bs0) = (
-        shared(&device, &v_k)?,
-        shared(&device, &v_q)?,
-        shared(&device, &v_v)?,
-        shared(&device, &v_h)?,
-        shared(&device, &v_cv)?,
-        shared(&device, &v_sk)?,
-        shared(&device, &v_sc)?,
-        shared(&device, &v_s0)?,
+        shared(device, &v_k)?,
+        shared(device, &v_q)?,
+        shared(device, &v_v)?,
+        shared(device, &v_h)?,
+        shared(device, &v_cv)?,
+        shared(device, &v_sk)?,
+        shared(device, &v_sc)?,
+        shared(device, &v_s0)?,
     );
     let mut o_nc = device.allocate(flat * 4, true)?;
     let mut o_ho = device.allocate(flat * 4, true)?;
