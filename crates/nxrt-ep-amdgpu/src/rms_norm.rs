@@ -5,7 +5,7 @@ use nxrt_ir::{Attribute, DataType, DeviceId, Node, Shape, TensorLayout};
 
 use crate::hip::{HipKernel, overlaps, ptr_arg};
 
-const THREADS: u32 = 128;
+pub(crate) const THREADS: u32 = 128;
 
 pub(crate) fn matches(node: &Node) -> bool {
     node.is_default_domain() && node.op_type == "RMSNormalization"
@@ -15,9 +15,10 @@ fn unavailable(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("AMD GPU opset-29 RMSNormalization: {reason}"))
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Spec {
     axis: i64,
-    epsilon: f32,
+    pub(crate) epsilon: f32,
 }
 
 impl Spec {
@@ -111,7 +112,7 @@ impl Spec {
         Ok(())
     }
 
-    fn geometry(&self, x: &[usize], scale: &[usize]) -> Result<(usize, u32)> {
+    pub(crate) fn geometry(&self, x: &[usize], scale: &[usize]) -> Result<(usize, u32)> {
         let [scale] = scale else {
             return Err(unavailable("scale must be a rank-1 vector"));
         };

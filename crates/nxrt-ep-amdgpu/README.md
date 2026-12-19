@@ -47,6 +47,9 @@ sequence extents with the plugin.
 For equal dense FP32 tensors, the strict Device plugin can fuse a default
 alpha `Swish` consumed only by an equal-shape `Mul`. The resulting SwiGLU
 gate keeps the rounded Swish result before the final multiplication.
+The strict Device plugin also fuses equal-shape FP32 Add into final-axis
+RMSNormalization when both results are observed. It writes the rounded
+residual and the normalized tensor to independent device outputs.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified packed projections without
