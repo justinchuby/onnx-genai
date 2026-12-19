@@ -2973,6 +2973,11 @@ impl NativeDecodeSession {
             .map(|state| state.debug_stats(&self.session))
     }
 
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn cuda_hard_kv_len(&self) -> Option<usize> {
+        self.cuda.as_ref().map(DecodeCudaState::hard_max_len)
+    }
+
     /// Number of captured device-graph segments installed by the most recent
     /// capture on the main decode graph slot (1 = whole-subgraph capture that
     /// reaches the zero-host-work replay fast path; >=2 = a segmented capture

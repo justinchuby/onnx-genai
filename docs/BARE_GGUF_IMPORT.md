@@ -170,7 +170,9 @@ on-demand Device allocation. Bind the original decoder template and image with
 projector and embedding/position producer run on Host; only the decoder runs
 on CUDA, through eager routed inputs without CPU decoder fallback. A request
 retires its logical KV owner on success or failure instead of publishing a
-reusable cache. The byte ceiling bounds the logical KV payload; the Device
+reusable cache. The worker also enforces the loaded decoder's hard physical
+context before projection and shortens the output budget to the remaining
+context. The byte ceiling bounds the logical KV payload; the Device
 governor separately accounts for actual allocations, including reusable
 physical capacity. This opt-in does not enable CUDA image HTTP, capture,
 speculation, audio, mixed media, or named continuation.

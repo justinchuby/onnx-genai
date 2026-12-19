@@ -551,7 +551,7 @@ impl Engine {
     pub fn generate_prepared_windowed_cuda(
         &mut self,
         image: crate::multimodal::windowed_image::PreparedWindowedChatImage,
-        options: GenerateOptions,
+        mut options: GenerateOptions,
         control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<GenerateResult> {
         self.workflow.require_execution_admitted()?;
@@ -562,7 +562,11 @@ impl Engine {
         );
         options.validate()?;
         self.validate_adapter_request(&options)?;
-        reject_native_request_speculation(&options)?;
+        anyhow::ensure!(
+            matches!(options.speculative_mode, None | Some(SpeculativeMode::None))
+                && options.num_speculative_tokens.is_none(),
+            "disposable windowed CUDA image generation does not support speculation; disable speculative_mode and omit num_speculative_tokens"
+        );
         let native = self
             .native_session
             .as_ref()
@@ -574,6 +578,22 @@ impl Engine {
                 && native.current_len() == 0,
             "disposable windowed CUDA image generation cannot replace an existing decoder owner; close named sessions or use a dedicated empty Engine"
         );
+        let hard_max = native.cuda_hard_kv_len().context(
+            "governed windowed CUDA decoder has no loaded physical KV limit; reload the model on Native CUDA",
+        )?;
+        let maximum = options
+            .max_context
+            .map_or(hard_max, |requested| requested.min(hard_max));
+        if image.prompt_rows() >= maximum {
+            return Err(crate::ContextLimitError::ExceededPrompt {
+                maximum,
+                prompt_tokens: image.prompt_rows(),
+            }
+            .into());
+        }
+        // The worker clamps output to the remaining context, then the
+        // existing scheduler admits it once before projection.
+        options.max_context = Some(maximum);
         let bound = worker.plan(image.tokens, options, Some(image.input), 0, control)?;
         let owner = self.create_native_session_state()?;
         let result = self.generate_bound_windowed_image(
