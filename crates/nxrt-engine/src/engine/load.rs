@@ -2240,6 +2240,10 @@ impl Engine {
         } else {
             governor.cpu_memory_resources(cache_retention.clone())
         };
+        let windowed_cuda = config
+            .gguf_import
+            .windowed_cuda_image_max_peak_kv_bytes
+            .is_some();
         let (native_session, prefill_session, pipeline) = {
             let _span = nxrt_ort::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
@@ -2298,13 +2302,27 @@ impl Engine {
                     )
                 })
                 .transpose()?;
-            let target = crate::native_decode::NativeDecodeSession::load_placed(
-                decoder_source,
-                native_device.clone(),
-                options,
-                config.host_placement.as_deref(),
-            )
+            let target = if windowed_cuda {
+                crate::native_decode::NativeDecodeSession::load_strict_eager_cuda(
+                    decoder_source,
+                    native_device.clone(),
+                    options,
+                )
+            } else {
+                crate::native_decode::NativeDecodeSession::load_placed(
+                    decoder_source,
+                    native_device.clone(),
+                    options,
+                    config.host_placement.as_deref(),
+                )
+            }
             .context("Failed to load native decoder session")?;
+            if windowed_cuda {
+                anyhow::ensure!(
+                    target.commits_on_demand(),
+                    "disposable windowed CUDA image generation requires the governed on-demand Device allocator; enable managed CUDA memory or select the Native CPU worker"
+                );
+            }
             (target, prefill, pipeline)
         };
         let native_adapters = native_adapter_plan
@@ -2767,7 +2785,13 @@ impl Engine {
         let workflow = match prepared.hosted_workflow() {
             Some(product) => Box::new(crate::pipeline::WorkflowRuntime::hosted_prepared(
                 product,
-                native_device.clone(),
+                if windowed_cuda {
+                    // The CPU projector and its embedding/position producer
+                    // feed the eager decoder's explicit Host input bridge.
+                    crate::NativeDecodeDevice::Cpu
+                } else {
+                    native_device.clone()
+                },
                 &memory_strategy_plan,
                 &governor,
                 &config,

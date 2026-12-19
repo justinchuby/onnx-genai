@@ -2304,6 +2304,202 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
     Ok(())
 }
 
+#[cfg(feature = "native-cuda")]
+#[test]
+#[ignore = "requires pinned original Omni assets and an isolated Native CUDA device"]
+fn original_windowed_cuda_uses_governed_eager_device_and_retires_each_turn() -> anyhow::Result<()> {
+    use crate::multimodal::windowed_image::WindowedImageKvLimitExceeded;
+    use anyhow::Context;
+    use nxrt_model_io::{ChatMessage, TemplateContent, TemplateContentPart};
+    use std::{num::NonZeroUsize, path::PathBuf};
+
+    let root = PathBuf::from(
+        std::env::var_os("OMNI_CONTROL_ROOT")
+            .context("provide hash-verified original Omni assets")?,
+    );
+    let decoder = root.join("model.gguf");
+    let image = std::fs::read(root.join("red.png"))?;
+    let mut policy = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(crate::NativeDecodeDevice::Cpu),
+        context_limit: NonZeroUsize::new(2048),
+        mmproj: Some(GgufSourceSelection::Discover(root.join("projector.gguf"))),
+        ..Default::default()
+    };
+    let options = GenerateOptions {
+        max_new_tokens: 2,
+        greedy: true,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+    let prepare = |policy: &EngineConfig| {
+        Engine::prepare_model_source(&decoder, policy, None, ModelLoadControl::uncancelled())
+    };
+    let frame = |prepared: &Arc<PreparedModel>, bytes: &[u8]| {
+        let render = |image| {
+            let mut message = ChatMessage::new("user", "");
+            message.content = TemplateContent::Parts(vec![
+                if image {
+                    TemplateContentPart::Image
+                } else {
+                    TemplateContentPart::Text {
+                        text: String::new(),
+                    }
+                },
+                TemplateContentPart::Text {
+                    text: "What is the main color of this image? Answer with the color name only."
+                        .into(),
+                },
+            ]);
+            prepared
+                .chat_template()
+                .context("missing original decoder template")?
+                .render(&[message], None, true)
+                .map_err(anyhow::Error::from)
+        };
+        let prompt =
+            prepared.prepare_windowed_chat_prompt(&render(true)?, &render(false)?, 2046)?;
+        assert_eq!(prompt.token_ids().len(), 37);
+        assert_eq!(&prompt.token_ids()[14..16], &[151652, 151653]);
+        let image = prompt.bind_image(bytes.to_vec())?;
+        assert_eq!(image.prompt_rows(), 118);
+        Ok::<_, anyhow::Error>(image)
+    };
+
+    policy.gguf_import.windowed_image_max_peak_kv_bytes = NonZeroUsize::new(96 << 20);
+    let reference = {
+        let prepared = prepare(&policy)?;
+        let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy.clone())?;
+        let output = engine.generate_prepared_windowed_cpu(
+            frame(&prepared, &image)?,
+            options.clone(),
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(output.token_ids, [6033, 151645]);
+        output.token_ids
+    };
+    policy.gguf_import.windowed_image_max_peak_kv_bytes = None;
+    policy.gguf_import.windowed_cuda_image_max_peak_kv_bytes = NonZeroUsize::new(96 << 20);
+    policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
+    policy.limits.vram_limit = ResourceLimit::Bytes(12 << 30);
+    let prepared = prepare(&policy)?;
+    assert!(
+        !prepared.has_windowed_image_worker(),
+        "the public CPU image route must stay closed"
+    );
+    let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy)?;
+    let native = engine
+        .native_session
+        .as_ref()
+        .context("missing governed CUDA decoder")?;
+    assert!(native.commits_on_demand());
+    assert!(!native.supports_past_snapshots());
+    assert_eq!(
+        native.inference_session().device_id(),
+        nxrt_ir::DeviceId::cuda(0)
+    );
+    assert!(
+        native
+            .inference_session()
+            .heterogeneous_placement_report()
+            .is_none()
+    );
+    let before = engine
+        .native_cuda_debug_stats()
+        .context("missing Device allocation witness")?;
+    assert!(!before.graph.enabled);
+    let assert_empty = |engine: &Engine| {
+        assert!(engine.native_sessions.is_empty());
+        assert!(engine.native_active_session.is_none());
+        assert!(engine.native_default_session.is_none());
+        assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+    };
+
+    let owner = engine.create_session()?;
+    let error = engine
+        .generate_prepared_windowed_cuda(frame(&prepared, &image)?, options.clone(), None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot replace an existing decoder owner"),
+        "{error:#}"
+    );
+    assert!(engine.native_sessions.contains_key(&owner));
+    engine.close_session(owner)?;
+    assert_empty(&engine);
+
+    let truncated = &image[..image.len() / 2];
+    let error = engine
+        .generate_prepared_windowed_cuda(
+            frame(&prepared, truncated)?,
+            GenerateOptions {
+                max_new_tokens: 2048,
+                ..options.clone()
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(error.is::<WindowedImageKvLimitExceeded>(), "{error:#}");
+    assert!(error.to_string().contains("Device KV limit"));
+    assert_empty(&engine);
+    let error = engine
+        .generate_prepared_windowed_cuda(frame(&prepared, truncated)?, options.clone(), None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("decode admitted image"),
+        "{error:#}"
+    );
+    assert_empty(&engine);
+    assert_eq!(
+        engine.native_cuda_debug_stats().unwrap().kv_growth_events,
+        before.kv_growth_events
+    );
+
+    let fault = crate::GenerationControl::new().with_checkpoint(|boundary| {
+        anyhow::ensure!(
+            boundary != crate::GenerationBoundary::AfterDecoderForward,
+            "abort after actual governed CUDA prefill"
+        );
+        Ok(())
+    });
+    let error = engine
+        .generate_prepared_windowed_cuda(frame(&prepared, &image)?, options.clone(), Some(fault))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("abort after actual governed CUDA prefill"),
+        "{error:#}"
+    );
+    assert_empty(&engine);
+
+    let output =
+        engine.generate_prepared_windowed_cuda(frame(&prepared, &image)?, options, None)?;
+    assert_eq!(output.timings.as_ref().unwrap().prompt_tokens, 118);
+    assert_eq!(output.token_ids, reference);
+    assert_eq!(output.retained_cache_tokens, 0);
+    assert_empty(&engine);
+    let after = engine.native_cuda_debug_stats().unwrap();
+    assert_eq!(after.graph.captures, 0);
+    assert_eq!(after.graph.replays, 0);
+    assert_eq!(after.graph.fallbacks, 0);
+    assert_eq!(after.kv_transfers.host_download_bytes, 0);
+    assert!(before.max_len < before.hard_max_len, "{before:?}");
+    assert!(
+        after.kv_growth_events > before.kv_growth_events,
+        "{before:?} -> {after:?}"
+    );
+    eprintln!(
+        "governed Omni: physical prefill=118, tokens={:?}, KV capacity {}->{}, growth {}->{}, retained logical rows={}",
+        output.token_ids,
+        before.max_len,
+        after.max_len,
+        before.kv_growth_events,
+        after.kv_growth_events,
+        after.logical_len
+    );
+    Ok(())
+}
+
 #[test]
 fn paired_native_context_uses_model_authority_and_real_media_positions_at_length_boundary()
 -> anyhow::Result<()> {
