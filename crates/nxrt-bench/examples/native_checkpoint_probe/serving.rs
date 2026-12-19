@@ -15,6 +15,7 @@ use super::apple;
 use anyhow::{Context, ensure};
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
 use nxrt_ep_ane::prefill::{Admission, Counters, RegionEstimate};
+use nxrt_scheduler::fleet::workload::{LatencySample, round_cost_ms};
 use nxrt_scheduler::residency::{ResidencyOffer, plan_residency};
 use serde::Deserialize;
 use serde_json::json;
@@ -295,9 +296,11 @@ impl Config {
                 );
             }
             ensure!(
-                (m.max_decode_gap_ms.is_none() && m.max_observed_decode_gap_ms.is_none())
+                (m.max_decode_gap_ms.is_none()
+                    && m.max_observed_decode_gap_ms.is_none()
+                    && m.decode_gap_cost.is_none())
                     || m.decode_steps > 0,
-                "model {i} needs positive decode_steps to measure decode gap limits"
+                "model {i} needs positive decode_steps to measure decode gap limits or costs"
             );
         }
         let mut plans = vec![Placement::default()];
@@ -587,6 +590,23 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LatencyCost {
+    target_ms: u32,
+    weight_percent: std::num::NonZeroU32,
+}
+
+impl LatencyCost {
+    fn sample(self, observed_ms: f64) -> LatencySample {
+        LatencySample {
+            observed_ms,
+            target_ms: self.target_ms,
+            weight_percent: self.weight_percent,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
@@ -598,6 +618,8 @@ struct Model {
     prompt: String,
     decode_steps: usize,
     expected_requests: NonZeroU64,
+    first_token_cost: Option<LatencyCost>,
+    decode_gap_cost: Option<LatencyCost>,
     max_first_token_ms: Option<NonZeroU64>,
     max_observed_first_token_ms: Option<NonZeroU64>,
     max_decode_gap_ms: Option<NonZeroU64>,
@@ -1397,6 +1419,10 @@ fn trial_case(
 }
 
 impl Measure {
+    fn first_token_ms(&self) -> f64 {
+        self.queue_ms + self.prefill_ms + self.handoff_ms
+    }
+
     fn service_ms(&self) -> f64 {
         self.prefill_ms + self.handoff_ms + self.decode_ms
     }
@@ -1423,6 +1449,64 @@ fn setup_charge(config: &Config, assigned: &Assigned, cold: &[Measure], warm: &[
     total
 }
 
+/// Shared by calibration and resident replay so a changed objective
+/// cannot select a cut under one price and admit it under another.
+#[derive(Default)]
+struct RoundSamples {
+    costs: Vec<f64>,
+    wall: Vec<f64>,
+    latency: Vec<LatencySamples>,
+}
+
+impl RoundSamples {
+    fn record(&mut self, config: &Config, wall: f64, requests: &[Measure]) -> anyhow::Result<()> {
+        ensure!(
+            config.models.len() == requests.len(),
+            "expected {} model timings, got {}. Check the worker assignments",
+            config.models.len(),
+            requests.len()
+        );
+        let metrics = config
+            .models
+            .iter()
+            .zip(requests)
+            .flat_map(|(model, request)| {
+                [
+                    model
+                        .first_token_cost
+                        .map(|c| c.sample(request.first_token_ms())),
+                    model
+                        .decode_gap_cost
+                        .map(|c| c.sample(request.worst_gap_ms)),
+                ]
+                .into_iter()
+                .flatten()
+            });
+        self.costs.push(
+            round_cost_ms(wall, metrics).context(
+                "invalid round cost. Check request timings and configured latency weights",
+            )?,
+        );
+        self.wall.push(wall);
+        self.latency
+            .resize_with(requests.len(), LatencySamples::default);
+        for (stats, request) in self.latency.iter_mut().zip(requests) {
+            stats.record(request);
+        }
+        Ok(())
+    }
+
+    fn summarize(&mut self, config: &Config, schedule: Schedule, phase: &str) -> (f64, bool) {
+        let cost = median(&mut self.costs);
+        let eligible = meets_limits(config, &mut self.latency, schedule, phase);
+        println!(
+            "{}",
+            json!({"round_cost":phase,"schedule":schedule,"median_wall_ms":median(&mut self.wall),"median_cost_ms":cost,"eligible":eligible})
+        );
+        (cost, eligible)
+    }
+}
+
 #[derive(Clone, Default)]
 struct LatencySamples {
     first: Vec<f64>,
@@ -1436,8 +1520,7 @@ fn median(samples: &mut [f64]) -> f64 {
 
 impl LatencySamples {
     fn record(&mut self, request: &Measure) {
-        self.first
-            .push(request.queue_ms + request.prefill_ms + request.handoff_ms);
+        self.first.push(request.first_token_ms());
         self.gaps.push(request.worst_gap_ms);
     }
 
@@ -1463,6 +1546,7 @@ impl LatencySamples {
             "{}",
             json!({
                 "latency_check":phase,"model":index,"schedule":schedule,
+                "first_token_cost":model.first_token_cost,"decode_gap_cost":model.decode_gap_cost,
                 "median_first_token_ms":first,"median_worst_gap_ms":gap,
                 "observed_first_token_ms":peak_first,"max_observed_first_token_ms":model.max_observed_first_token_ms,
                 "observed_decode_gap_ms":peak_gap,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
@@ -1628,26 +1712,21 @@ fn measure(
         0.
     };
     let schedules = config.schedules();
-    let mut samples = vec![Vec::new(); schedules.len()];
-    let mut latencies = vec![vec![LatencySamples::default(); workers.len()]; schedules.len()];
+    let mut samples: Vec<_> = schedules.iter().map(|_| RoundSamples::default()).collect();
     // Rotate the first candidate so one policy does not always follow warmup.
     for round in 0..config.runs.get() {
         for offset in 0..schedules.len() {
             let i = (round + offset) % schedules.len();
             let (wall, requests) =
                 trial_case(workers, schedules[i], "calibration", round, reference, case)?;
-            samples[i].push(wall);
-            for (stats, request) in latencies[i].iter_mut().zip(&requests) {
-                stats.record(request);
-            }
+            samples[i].record(config, wall, &requests)?;
         }
     }
-    let medians: Vec<_> = samples.iter_mut().map(|v| median(v)).collect();
-    let eligible: Vec<_> = schedules
+    let (medians, eligible): (Vec<_>, Vec<_>) = schedules
         .iter()
-        .zip(&mut latencies)
-        .map(|(&schedule, stats)| meets_limits(config, stats, schedule, "calibration"))
-        .collect();
+        .zip(&mut samples)
+        .map(|(&schedule, sample)| sample.summarize(config, schedule, "calibration"))
+        .unzip();
     let score = rank_schedules(
         config.arrival_mix(),
         schedules.clone(),
@@ -2239,6 +2318,8 @@ mod tests {
             prompt: "test".to_owned(),
             decode_steps: 4,
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
+            first_token_cost: None,
+            decode_gap_cost: None,
             max_first_token_ms: None,
             max_observed_first_token_ms: None,
             max_decode_gap_ms: None,
@@ -3137,7 +3218,7 @@ mod tests {
     #[cfg(feature = "ane")]
     #[test]
     fn guard_replay_alternates_the_primary_and_requires_timed_ane_work() -> anyhow::Result<()> {
-        let config = Config {
+        let mut config = Config {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
@@ -3149,6 +3230,10 @@ mod tests {
                 "arrival_mix":[{"schedule":"Isolated","weight":1}]
             }))?),
         };
+        config.models[0].first_token_cost = Some(LatencyCost {
+            target_ms: 0,
+            weight_percent: std::num::NonZeroU32::new(100).unwrap(),
+        });
         let (_, ready) = mpsc::channel();
         let (start, receive) = mpsc::channel();
         let (events, results) = mpsc::channel();
@@ -3191,7 +3276,7 @@ mod tests {
                 extra,
                 &mut vec![vec![42]],
             )?;
-            assert!(pair.whole.is_some());
+            assert!(pair.whole.is_some_and(|cost| cost >= 1.));
             assert!(pair.guard.is_none());
         }
         handle.join().unwrap();
@@ -3234,6 +3319,60 @@ mod tests {
         let (second, arrival, _) = rx.recv()?;
         assert_eq!((first, second), (0, 1));
         assert!(arrival >= finish);
+        Ok(())
+    }
+
+    #[test]
+    fn response_cost_prices_paired_observations_before_the_median() -> anyhow::Result<()> {
+        let mut config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
+            ane_weight_bytes: 100,
+            setup_us_per_region: 0,
+            runs: NonZeroUsize::new(3).unwrap(),
+            models: vec![model(1), model(2)],
+            drift_search: None,
+        };
+        let target = |target_ms, weight_percent| {
+            serde_json::from_value::<LatencyCost>(
+                json!({"target_ms": target_ms, "weight_percent": weight_percent}),
+            )
+        };
+        assert!(target(10, 0).is_err());
+        config.models[0].first_token_cost = Some(target(10, 50)?);
+        config.models[1].decode_gap_cost = Some(target(4, 200)?);
+        let request = |prefill_ms, worst_gap_ms| Measure {
+            guard_alternate: None,
+            queue_ms: 2.,
+            prefill_ms,
+            handoff_ms: 3.,
+            decode_ms: 15.,
+            worst_gap_ms,
+            predicted: vec![],
+        };
+        let mut samples = RoundSamples::default();
+        assert!(samples.record(&config, 80., &[]).is_err());
+        // Costs are 94, 90, 100. Summing independent medians gives 90.
+        for (wall, prefill, gap) in [(80., 25., 6.), (90., 5., 4.), (100., 4., 3.)] {
+            samples.record(&config, wall, &[request(prefill, 10.), request(30., gap)])?;
+        }
+        assert_eq!(
+            samples.summarize(&config, Schedule::Concurrent, "calibration"),
+            (94., true)
+        );
+        config.models[0].max_observed_first_token_ms = NonZeroU64::new(29);
+        assert_eq!(
+            samples.summarize(&config, Schedule::Concurrent, "guard_trial"),
+            (94., false)
+        );
+        config.models[1].decode_steps = 0;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("positive decode_steps")
+        );
         Ok(())
     }
 

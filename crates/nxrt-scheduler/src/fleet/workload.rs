@@ -3,6 +3,36 @@
 //! class, provided every route uses the same case order and time horizon.
 use std::num::NonZeroU32;
 
+/// One metric measured in the same round as the completion time.
+/// A weight of 100 charges one millisecond per millisecond beyond target.
+#[derive(Clone, Copy, Debug)]
+pub struct LatencySample {
+    pub observed_ms: f64,
+    pub target_ms: u32,
+    pub weight_percent: NonZeroU32,
+}
+
+/// Price a single joint observation before aggregating rounds. Keeping
+/// the observations paired preserves correlation between queues and work.
+/// Admission limits remain independent of this ranking objective.
+pub fn round_cost_ms(
+    wall_ms: f64,
+    latencies: impl IntoIterator<Item = LatencySample>,
+) -> Option<f64> {
+    if !valid(wall_ms) {
+        return None;
+    }
+    let mut cost = wall_ms;
+    for sample in latencies {
+        if !valid(sample.observed_ms) {
+            return None;
+        }
+        let over = (sample.observed_ms - f64::from(sample.target_ms)).max(0.);
+        cost += over * (f64::from(sample.weight_percent.get()) / 100.);
+    }
+    cost.is_finite().then_some(cost)
+}
+
 /// A missing measurement means that the route cannot serve this case.
 pub struct RouteCost {
     pub cases_ms: Vec<Option<f64>>,
@@ -97,6 +127,23 @@ pub fn assign(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn price_only_excess_latency_and_preserve_wall_only_by_default() {
+        let sample = |observed_ms| LatencySample {
+            observed_ms,
+            target_ms: 50,
+            weight_percent: NonZeroU32::new(25).unwrap(),
+        };
+        assert_eq!(round_cost_ms(100., []), Some(100.));
+        assert_eq!(round_cost_ms(100., [sample(40.), sample(50.)]), Some(100.));
+        assert_eq!(round_cost_ms(100., [sample(54.), sample(70.)]), Some(106.));
+        for bad in [-1., f64::NAN, f64::INFINITY] {
+            assert!(round_cost_ms(bad, []).is_none());
+            assert!(round_cost_ms(10., [sample(bad)]).is_none());
+        }
+        assert!(round_cost_ms(f64::MAX, [sample(f64::MAX)]).is_none());
+    }
+
     fn route<const N: usize>(setup_ms: f64, cases: [Option<f64>; N]) -> RouteCost {
         RouteCost {
             setup_ms,

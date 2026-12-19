@@ -781,7 +781,28 @@ accompany a tighter median limit. Both gap limits require positive
 peaks. Leave room for HTTP overhead when choosing an engine budget.
 The maximum over a few warm rounds cannot guarantee future client latency.
 
-The probe checks these limits before ranking by round time and optional
+To account for interactive latency below the hard limit, add a soft target
+to any model in the probe input. For example, give the short request a
+120 ms first-token target and charge one extra millisecond per millisecond
+over it. A separate target on the long request can charge half a millisecond
+per millisecond beyond its target for the worst decode gap.
+
+```python
+small["first_token_cost"] = {"target_ms": 120, "weight_percent": 100}
+large["decode_gap_cost"] = {"target_ms": 8, "weight_percent": 50}
+```
+
+Each target uses nonnegative integer milliseconds and a positive integer
+weight in percent. A zero target charges the entire observed latency.
+Each round costs its elapsed time plus the sum of the weighted excesses.
+The probe takes the median of these paired observations per schedule
+before applying arrival and prompt weights. Omitted targets add no charge.
+The `round_cost` trace separates `median_wall_ms` from `median_cost_ms`.
+Calibration and paired guard replay use the same formula. A soft target
+never overrides a failed latency gate. The exported plan contains the
+chosen routes, so changing objectives requires a fresh calibration.
+
+The probe checks hard limits before ranking by round cost and optional
 setup cost, then again over `runs` rounds with fresh sessions. By default
 it reopens only the winner. Set `plan["drift_search"]["max_validation_candidates"] = 3`
 to try up to three distinct placements in cost order if validation misses
@@ -1548,7 +1569,7 @@ six placements have a Host path for model zero, adding four trials.
 The probe recomputes region savings using the candidate's launch count
 and padded tail. It then ranks complete requests under the same latency,
 prediction and residency checks as the baseline. With a traffic mix,
-the score measures weighted pair completion, so use `max_first_token_ms`
+the default score measures weighted pair completion. Use `max_first_token_ms`
 to constrain a smaller request that finishes before its peer. The
 `tile_rows` list in candidate logs contains model index and override
 pairs. The exported plan records the resolved `ane_tile_rows` on every
