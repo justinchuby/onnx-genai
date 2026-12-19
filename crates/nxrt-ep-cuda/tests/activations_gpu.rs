@@ -387,10 +387,12 @@ fn private_cuda_skip_rmsnorm_matches_contrib_dispatch() {
     let b = graph.create_named_value("b", dtype, nxrt_ir::static_shape(shape));
     let scale = graph.create_named_value("scale", dtype, nxrt_ir::static_shape([8]));
     let residual = graph.create_value(dtype, nxrt_ir::static_shape(shape));
-    let normalized = graph.create_named_value("normalized", dtype, nxrt_ir::static_shape(shape));
+    let normalized = graph.create_value(dtype, nxrt_ir::static_shape(shape));
+    let normalized_out =
+        graph.create_named_value("normalized", dtype, nxrt_ir::static_shape(shape));
     let consumed = graph.create_named_value("consumed", dtype, nxrt_ir::static_shape(shape));
     graph.set_inputs(vec![a, b, scale]);
-    graph.set_outputs(vec![normalized, consumed]);
+    graph.set_outputs(vec![normalized_out, consumed]);
     graph.insert_node(Node::new(
         NodeId(0),
         "Add",
@@ -406,12 +408,14 @@ fn private_cuda_skip_rmsnorm_matches_contrib_dispatch() {
     let epsilon = Attribute::Float(1e-3);
     norm.attributes.insert("epsilon".into(), epsilon.clone());
     graph.insert_node(norm);
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Identity",
-        vec![Some(residual)],
-        vec![consumed],
-    ));
+    for (input, output) in [(normalized, normalized_out), (residual, consumed)] {
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(input)],
+            vec![output],
+        ));
+    }
     ep.custom_passes()
         .into_iter()
         .find(|pass| pass.name() == "CudaSkipRmsNormFusion")
@@ -421,6 +425,9 @@ fn private_cuda_skip_rmsnorm_matches_contrib_dispatch() {
     graph.validate().unwrap();
     let node = graph.node(graph.value(normalized).producer().unwrap());
     assert_eq!(node.domain(), "pkg.nxrt._private.cuda");
+    assert_eq!(node.op_type, "SkipSimplifiedLayerNormalization");
+    assert!(node.requires_runtime_artifact());
+    assert_eq!(node.outputs()[0], Some(normalized));
     assert_eq!(node.outputs()[3], Some(residual));
     assert!(
         build_cuda_registry_descriptors(ep.registry())
