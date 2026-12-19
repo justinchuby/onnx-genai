@@ -11,8 +11,9 @@ use nxrt_ir::{
     DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
 };
 
-use crate::add::{self, Add};
+use crate::add;
 use crate::attention::{self, Attention};
+use crate::fp32_pair::{self, Fp32Pair};
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
@@ -20,6 +21,7 @@ use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
 use crate::rotary_embedding::{self, RotaryEmbedding};
 use crate::rotary_phase::{self, RotaryPhase};
+use crate::swiglu;
 use crate::{
     PackedGeometry,
     packed_get_rows::GetRows,
@@ -33,6 +35,7 @@ pub struct AmdGpuExecutionProvider {
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     add_module: OnceLock<Result<Arc<HipKernel>>>,
+    swish_mul_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -62,6 +65,7 @@ impl AmdGpuExecutionProvider {
             migraphx,
             hiprtc,
             add_module: OnceLock::new(),
+            swish_mul_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
@@ -191,7 +195,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         if self.hiprtc.is_ok() {
-            vec![Box::new(rotary_phase::Fuse)]
+            vec![Box::new(rotary_phase::Fuse), Box::new(swiglu::Fuse)]
         } else {
             Vec::new()
         }
@@ -199,13 +203,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
         let mut claims = Vec::new();
-        for node in graph
-            .nodes()
-            .values()
-            .filter(|node| rotary_phase::matches(node))
-        {
-            rotary_phase::check_node(graph, node, graph.effective_opset(node).unwrap_or(0))?;
-            claims.push(node.id());
+        for node in graph.nodes().values() {
+            let opset = graph.effective_opset(node).unwrap_or(0);
+            if rotary_phase::matches(node) {
+                rotary_phase::check_node(graph, node, opset)?;
+                claims.push(node.id());
+            } else if swiglu::matches(node) {
+                swiglu::check_node(graph, node, opset)
+                    .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
+                claims.push(node.id());
+            }
         }
         Ok(claims)
     }
@@ -218,15 +225,28 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     ) -> Result<Box<dyn Kernel>> {
         if request.scope != GraphKernelScope::Unscoped {
             return Err(EpError::KernelFailed(
-                "AMD GPU rotary phase is available only through the strict dynamic Device plugin; load the plugin and compile the original closed ONNX region".into(),
+                "AMD GPU closed rewrites are available only through the strict dynamic Device plugin; load the plugin and compile the original closed ONNX region".into(),
             ));
         }
-        rotary_phase::check_node(request.graph, request.node, opset)?;
         if request.inputs != request.node.inputs() {
             return Err(EpError::KernelFailed(
-                "AMD GPU rotary phase requires the two ordered operands certified by its graph rewrite; recompile the original ONNX region".into(),
+                "AMD GPU closed rewrite requires the ordered operands certified by its proof; recompile the original ONNX region".into(),
             ));
         }
+        if swiglu::matches(request.node) {
+            swiglu::check_node(request.graph, request.node, opset)
+                .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
+            return Ok(Box::new(Fp32Pair {
+                op: swiglu::OP,
+                kernel: self.hip_kernel(
+                    &self.swish_mul_module,
+                    concat!(include_str!("swiglu.hip"), "\0"),
+                    c"swish_mul",
+                )?,
+                device: self.device,
+            }));
+        }
+        rotary_phase::check_node(request.graph, request.node, opset)?;
         Ok(Box::new(RotaryPhase {
             kernel: self.hip_kernel(
                 &self.rotary_phase_module,
@@ -311,7 +331,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 ));
             }
             return match add::check_operator(node, opset)
-                .and_then(|()| add::check_inputs(shapes, input_dtypes, layouts))
+                .and_then(|()| fp32_pair::check_inputs(add::NAME, shapes, input_dtypes, layouts))
             {
                 Ok(()) => dense_output_match(1),
                 Err(error) => KernelMatch::unsupported(error.to_string()),
@@ -512,7 +532,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if add::matches(node) {
             add::check_operator(node, opset)?;
-            return Ok(Box::new(Add {
+            return Ok(Box::new(Fp32Pair {
+                op: add::NAME,
                 kernel: self.hip_kernel(
                     &self.add_module,
                     concat!(include_str!("add.hip"), "\0"),
