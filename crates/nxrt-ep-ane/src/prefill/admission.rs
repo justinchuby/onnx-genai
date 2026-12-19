@@ -34,6 +34,44 @@ impl TileProposal {
     }
 }
 
+/// Within an interval of equal launch counts, minimize executed rows,
+/// breaking ties toward smaller surfaces. Widths are in aligned groups.
+fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> usize {
+    if first == last || full_tiles == 0 {
+        return first;
+    }
+    // The last dispatch can use any narrower procedure. Within each
+    // descending slot, aligned procedure widths are nondecreasing with
+    // the tile width (including the optional midpoint). For a given slot
+    // only the first tile that covers the tail can minimize total work.
+    let mut best = ((full_tiles + 1) * first, first);
+    for slot in 1..procedure_widths(last * TILE_GROUP, false).count() {
+        let covered = |width: usize| {
+            let tail = procedure_widths(width * TILE_GROUP, false)
+                .nth(slot)
+                .unwrap_or(0);
+            full_tiles * width + tail / TILE_GROUP
+        };
+        let (mut lo, mut hi) = (first, last);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if covered(mid) < groups {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let total = covered(lo);
+        if total >= groups {
+            best = best.min((total, lo));
+            if total == groups {
+                break;
+            }
+        }
+    }
+    best.1
+}
+
 impl Profile {
     /// Propose one aligned alternative for a prefill-only session. Re-run
     /// admission and measure the result before changing the deployment.
@@ -68,12 +106,14 @@ impl Profile {
         let baseline_compute_us = compute(self.tile_rows.get());
         let mut best = baseline_compute_us;
         let mut proposal = None;
-        // Sample the narrowest aligned tile for each distinct launch count.
-        // Skip the rest of each quotient interval even for very large caps.
+        // Group widths by launch count to keep large caps sublinear.
         let groups = rows.div_ceil(TILE_GROUP);
+        let cap = (max_rows.get() / TILE_GROUP).min(groups);
         let mut width = 1;
-        while width <= max_rows.get() / TILE_GROUP {
-            let tile = width * TILE_GROUP;
+        while width <= cap {
+            let full_tiles = (groups - 1) / width;
+            let last = (groups - 1).checked_div(full_tiles).unwrap_or(cap).min(cap);
+            let tile = best_width(groups, width, last, full_tiles) * TILE_GROUP;
             let cost = compute(tile);
             if cost < best {
                 best = cost;
@@ -83,11 +123,7 @@ impl Profile {
                     proposed_compute_us: cost,
                 });
             }
-            let launches = groups.div_ceil(width);
-            if launches == 1 {
-                break;
-            }
-            width = (groups - 1) / (launches - 1) + 1;
+            width = last + 1;
         }
         Ok(proposal)
     }
@@ -265,6 +301,45 @@ mod tests {
         );
         assert!(p.suggest_prefill_tile(nz(84), nz(255), [nz(100)]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn wider_tile_can_save_a_padded_tail_at_the_same_launch_count() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        p.tile_rows = nz(256);
+        for rows in [449, 480] {
+            let proposal = p.suggest_prefill_tile(nz(rows), nz(288), [nz(100_000_000)])?;
+            let proposal = proposal.unwrap();
+            assert_eq!(proposal.tile_rows, nz(288));
+            assert!(proposal.proposed_compute_us < proposal.baseline_compute_us);
+            assert_eq!(executed_rows(rows, 256, false), 512);
+            assert_eq!(executed_rows(rows, 288, false), 480);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quotient_search_matches_exhaustive_procedure_selection() {
+        for groups in 1..=256 {
+            let rows = (groups - 1) * TILE_GROUP + 1;
+            let mut first = 1;
+            let mut expected = (usize::MAX, first);
+            for last in 1..=groups {
+                let full_tiles = (groups - 1) / last;
+                if (groups - 1) / first != full_tiles {
+                    first = last;
+                    expected = (usize::MAX, first);
+                }
+                expected = expected.min((executed_rows(rows, last * TILE_GROUP, false), last));
+                assert_eq!(
+                    best_width(groups, first, last, full_tiles),
+                    expected.1,
+                    "groups={groups}, interval={first}..={last}"
+                );
+            }
+        }
     }
 
     #[test]
