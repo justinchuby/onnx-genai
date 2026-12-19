@@ -1107,10 +1107,14 @@ cut that can include it. Node numbers need not follow layer order.
 The `guard_cut_model` trace lists `offer_depths` in the order of the
 full graph's offers. A null value means that state provenance was
 incomplete. In that case the sampler estimates funded depth from the
-fraction of offered FP16 bytes admitted and the residual count.
+fraction of profitable FP16 bytes funded and the residual count. A
+region limit also bounds this fraction by slots per profitable region.
 
-The sampler spends the funded byte allowance in depth order and
-accumulates predicted prefill savings. A boundary is useful when it adds
+The sampler spends the funded bytes and available slots in depth order.
+It uses the same expected traffic and setup cost as admission. Guard
+probes can skip an unfunded projection and keep accumulating net savings
+from independent regions. Ordinary split probes instead stop before a
+partly funded layer. A boundary is useful when it adds
 positive savings within that estimate. It includes the deepest useful
 interior boundary, then spreads trials across the remaining cost gaps.
 For example, if twenty equal-cost layers fit, four probes give cuts

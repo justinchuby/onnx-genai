@@ -108,7 +108,13 @@ Drift. Retries and prefix trials do not trigger one another.
 
 The probe estimates region depths from fixed state dependencies in the
 optimized graph and samples interior residual boundaries by cumulative
-estimated savings under the funded byte allowance. Inspect
+net savings. It uses the admission estimates for traffic and per-region
+setup. Regions with no net benefit consume neither bytes nor slots in
+this estimate. Sampling stops before the first boundary whose profitable
+regions would exceed the full split's funded bytes or the configured
+region limit. This avoids proposing a deep prefix on the strength of
+small projections beyond an unfunded large projection. Use explicit
+cuts to measure such partial placements. Inspect
 `split_cut_model`, `offer_depths` and `suggested_cuts`. Explicit
 `prefill_cuts` are excluded. A single token, no funded regions or
 incomplete depth information yields no inferred cuts. Full prefill

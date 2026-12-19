@@ -755,6 +755,19 @@ impl Model {
         }
     }
 
+    fn offer(&self, config: &Config, r: &RegionEstimate) -> anyhow::Result<ResidencyOffer> {
+        let calls = self.expected_requests.get() as f64;
+        Ok(ResidencyOffer {
+            bytes: NonZeroU64::new(r.weight_bytes.get() as u64).context("empty projection")?,
+            prefill_savings_ns: (r.prefill_saved_us * calls * 1000.) as u64,
+            decode_savings_ns: (r.decode_saved_us * calls * self.decode_steps as f64 * 1000.)
+                as u64,
+            setup_ns: self.setup_us(config).checked_mul(1000).context(
+                "setup_us_per_region overflows nanoseconds. Reduce the per-region setup estimate",
+            )?,
+        })
+    }
+
     fn setup_us(&self, config: &Config) -> u64 {
         self.setup_us_per_region
             .unwrap_or(config.setup_us_per_region)
@@ -1286,17 +1299,7 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<(Assigned, Option<
     let mut regions = vec![];
     for (i, (entry, model)) in ready.iter().zip(&config.models).enumerate() {
         for r in &entry.offers {
-            let calls = model.expected_requests.get() as f64;
-            offers.push(ResidencyOffer {
-                bytes: NonZeroU64::new(r.weight_bytes.get() as u64).context("empty projection")?,
-                prefill_savings_ns: (r.prefill_saved_us * calls * 1000.) as u64,
-                decode_savings_ns: (r.decode_saved_us * calls * model.decode_steps as f64 * 1000.)
-                    as u64,
-                setup_ns: model
-                    .setup_us(config)
-                    .checked_mul(1000)
-                    .context("setup time overflow")?,
-            });
+            offers.push(model.offer(config, r)?);
             regions.push((i, r));
         }
     }
@@ -2126,7 +2129,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     pending.push_back(candidate);
                 }
                 #[cfg(feature = "ane")]
-                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned));
+                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned)?);
                 if let Some(i) = drift.decode_guard {
                     if assigned[i].is_empty() {
                         rejection = "no_funded_guard_regions";
@@ -2626,8 +2629,30 @@ mod tests {
                 ..full.offers[0].clone()
             })
             .collect();
-        let suggest_cuts = |ready: &Ready, banks: &[(u32, NonZeroUsize)], count| {
-            prefix_cuts::suggest_cuts(ready, banks, count, &[])
+        let suggest_cuts = |ready: &Ready, banks: &[(u32, NonZeroUsize)], count: NonZeroUsize| {
+            let config: Config = serde_json::from_value(json!({
+                "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+                "models": [model(1)],
+                "drift_search": {
+                    "library":"test.dylib", "eligible":[0], "max_sessions":1,
+                    "decode_guard":0, "guard_cut_probes":count, "max_candidates":10
+                }
+            }))
+            .unwrap();
+            let guard = Placement {
+                decode_guard: Some(0),
+                ..Default::default()
+            };
+            prefix_cuts::proposals(
+                &config,
+                &guard,
+                std::slice::from_ref(ready),
+                &vec![banks.to_vec()],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|p| p.cut(0).unwrap())
+            .collect::<Vec<_>>()
         };
         assert_eq!(
             suggest_cuts(&full, &banks[..1], nz(3)),
@@ -3119,11 +3144,17 @@ mod tests {
         let mut inputs = [ready(), ready()];
         inputs[1].residuals = 8;
         let assigned = vec![vec![], vec![(42, nz(100))]];
-        let propose =
-            |c: &Config, p: &Placement, r: &[Ready]| prefix_cuts::proposals(c, p, r, &assigned);
+        let propose = |c: &Config, p: &Placement, r: &[Ready]| {
+            prefix_cuts::proposals(c, p, r, &assigned).unwrap()
+        };
         assert!(propose(&config, &whole, &inputs).is_empty());
         assert!(propose(&config, &split, &inputs).is_empty());
         inputs[1].offer_depths = Some(vec![nz(3)]);
+        // Reuse admission's traffic horizon and per-model setup override.
+        inputs[1].offers[0].decode_saved_us = 0.;
+        config.models[1].setup_us_per_region = Some(5);
+        assert!(propose(&config, &split, &inputs).is_empty());
+        config.models[1].expected_requests = NonZeroU64::new(2).unwrap();
         let cuts = propose(&config, &split, &inputs);
         assert_eq!(cuts.len(), 1);
         let cut = &cuts[0];
