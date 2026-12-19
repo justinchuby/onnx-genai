@@ -7665,13 +7665,21 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
+    check_router_packed_grouped(Some(metal_device()?))
+}
+
+#[test]
+fn topk_router_fuses_into_q4k_experts_only_for_private_routes() -> anyhow::Result<()> {
+    check_router_packed_grouped(None)
+}
+
+fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         dequantize_packed::Format, static_shape,
     };
     use std::sync::Arc;
 
-    let device = metal_device()?;
     let experts = 128usize;
     let top_k = 4usize;
     let hidden = 256usize;
@@ -7680,7 +7688,7 @@ fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
     let gate_bytes = experts * inter * (hidden / q4k_w) * q4k_b;
     let down_bytes = experts * hidden * (inter / q4k_w) * q4k_b;
 
-    let build_graph = |export_weights: bool| -> nxrt_ir::Graph {
+    let build_graph = || {
         let mut g = ir();
         g.set_opset_import(String::new(), 29);
         g.set_opset_import(RUNTIME_DOMAIN, 1);
@@ -7787,14 +7795,30 @@ fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
             .insert("mixture_selections".into(), Attribute::Int(top_k as i64));
         g.insert_node(pg);
         g.add_output(out);
-        if export_weights {
-            g.add_output(weights);
-        }
-        g
+        (g, weights, indices)
     };
 
-    let g_fused = build_graph(false);
-    let g_ref = build_graph(true);
+    let (g_fused, weights, indices) = build_graph();
+    let mut g_ref = g_fused.clone();
+    g_ref.add_output(weights);
+    let Some(device) = device else {
+        let ports = |graph: &nxrt_ir::Graph| {
+            super::record_shader_ports(|api| {
+                let device = Device::open_device(api, 0)?;
+                crate::drift::graph::compile(&device, graph)?;
+                Ok(())
+            })
+        };
+        // The gate/up shader also emits weights and indices for the down mixture.
+        assert_eq!(ports(&g_fused)?, [(4, 3), (4, 1)]);
+        // Either public route output must keep the standalone router.
+        let separate = [(1, 2), (4, 1), (4, 1)];
+        assert_eq!(ports(&g_ref)?, separate);
+        let mut export_indices = g_fused;
+        export_indices.add_output(indices);
+        assert_eq!(ports(&export_indices)?, separate);
+        return Ok(());
+    };
     let exe_fused = crate::drift::graph::compile(&device, &g_fused)?;
     let exe_ref = crate::drift::graph::compile(&device, &g_ref)?;
 
