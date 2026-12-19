@@ -12,8 +12,8 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
         return None;
     }
     let count = match n.op_type.as_str() {
-        OP | norm::OP => 4,
-        LINEAR => 2,
+        OP | norm::OP | norm::SWIGLU => 4,
+        LINEAR | norm::LINEAR => 2,
         norm::MULTI => {
             let count = n.inputs().len().checked_sub(1)?;
             if !multi::supports_arity(count, n.outputs().len()) {
@@ -61,44 +61,6 @@ impl OptimizationPass for Fuse {
             .collect();
         for id in ids {
             let n = g.node(id);
-            if n.op_type == multi::OP {
-                if let Some((normalized, producer)) = norm::fold(g, n) {
-                    let old = n.inputs()[0];
-                    g.replace_node(id, normalized);
-                    g.remove_node(producer);
-                    if let Some(y) = old {
-                        g.gc_value_if_orphan(y);
-                    }
-                }
-                continue;
-            }
-            let Some(y) = n.outputs()[0] else { continue };
-            let [consumer] = g.consumers(y)[..] else {
-                continue;
-            };
-            let add = g.node(consumer);
-            let ([Some(skip), Some(rhs)], [Some(sum)]) = (add.inputs(), add.outputs()) else {
-                continue;
-            };
-            if *rhs != y
-                || *skip == y
-                || g.outputs().contains(&y)
-                || !add.is_default_domain()
-                || add.op_type != "Add"
-                || !add.attributes.is_empty()
-                || !add.overload.is_empty()
-                || g.effective_opset(add).is_none_or(|v| v < 7)
-                || g.value(*skip).dtype() != DataType::Float32
-                || g.value(*sum).dtype() != DataType::Float32
-                || g.value(y).shape().is_empty()
-                || g.value(*skip).shape() != g.value(y).shape()
-                || n.inputs().len() > 7
-                || n.attr("has_down").is_some_and(|a| a.as_int() != Some(1))
-                || !n.overload.is_empty()
-            {
-                continue;
-            }
-            let mut fused = n.clone();
             let linear = n.op_type == "BlockQuantizedMatMul";
             if linear
                 && self
@@ -108,28 +70,71 @@ impl OptimizationPass for Fuse {
             {
                 continue;
             }
-            fused.op_type = if linear { LINEAR } else { OP }.into();
-            let mut inputs = n.inputs()[..if linear { 2 } else { 4 }].to_vec();
-            inputs.push(Some(*skip));
-            fused.set_inputs(inputs);
-            fused.set_outputs(vec![Some(*sum)]);
-            // Disconnect the old producer while keeping even dead outputs live.
-            g.set_node_outputs(consumer, vec![]);
-            g.remove_node(consumer);
-            if !linear
-                && self.direct_normalization
-                && let Some((normalized, producer)) = norm::fold(g, &fused)
+            if n.op_type != multi::OP
+                && let Some((fused, consumer, y)) = with_residual(g, n, linear)
             {
+                g.set_node_outputs(consumer, vec![]);
+                g.remove_node(consumer);
+                g.replace_node(id, fused);
+                g.gc_value_if_orphan(y);
+            }
+            let n = g.node(id);
+            if self.direct_normalization
+                && (matches!(n.op_type.as_str(), OP | multi::OP)
+                    || self.profile.can_accelerate_group(g, n))
+                && let Some((normalized, producer)) = norm::fold(g, n)
+            {
+                let old = n.inputs()[0];
                 g.replace_node(id, normalized);
                 g.remove_node(producer);
-            } else {
-                g.replace_node(id, fused);
+                if let Some(y) = old {
+                    g.gc_value_if_orphan(y);
+                }
             }
-            g.gc_value_if_orphan(y);
         }
         g.validate()?;
         Ok(())
     }
+}
+
+fn with_residual(
+    g: &Graph,
+    n: &Node,
+    linear: bool,
+) -> Option<(Node, nxrt_ir::NodeId, nxrt_ir::ValueId)> {
+    let y = n.outputs()[0]?;
+    let [consumer] = g.consumers(y)[..] else {
+        return None;
+    };
+    let add = g.node(consumer);
+    let ([Some(skip), Some(rhs)], [Some(sum)]) = (add.inputs(), add.outputs()) else {
+        return None;
+    };
+    if *rhs != y
+        || *skip == y
+        || g.outputs().contains(&y)
+        || !add.is_default_domain()
+        || add.op_type != "Add"
+        || !add.attributes.is_empty()
+        || !add.overload.is_empty()
+        || g.effective_opset(add).is_none_or(|v| v < 7)
+        || g.value(*skip).dtype() != DataType::Float32
+        || g.value(*sum).dtype() != DataType::Float32
+        || g.value(y).shape().is_empty()
+        || g.value(*skip).shape() != g.value(y).shape()
+        || n.inputs().len() > 7
+        || n.attr("has_down").is_some_and(|a| a.as_int() != Some(1))
+        || !n.overload.is_empty()
+    {
+        return None;
+    }
+    let mut fused = n.clone();
+    fused.op_type = if linear { LINEAR } else { OP }.into();
+    let mut inputs = n.inputs()[..if linear { 2 } else { 4 }].to_vec();
+    inputs.push(Some(*skip));
+    fused.set_inputs(inputs);
+    fused.set_outputs(vec![Some(*sum)]);
+    Some((fused, consumer, y))
 }
 
 // The residual addition has no persistent state or constant operands.
@@ -144,11 +149,14 @@ pub(super) fn host_node(n: &Node) -> std::borrow::Cow<'_, Node> {
 
 pub(super) fn plain(n: &Node) -> Node {
     let mut node = n.clone();
-    if matches!(node.op_type.as_str(), norm::OP | norm::MULTI) {
+    if matches!(
+        node.op_type.as_str(),
+        norm::OP | norm::MULTI | norm::LINEAR | norm::SWIGLU
+    ) {
         node.attributes.remove(norm::EPS);
     }
     node.op_type = match n.op_type.as_str() {
-        LINEAR => "BlockQuantizedMatMul",
+        LINEAR | norm::LINEAR => "BlockQuantizedMatMul",
         norm::MULTI => multi::OP,
         _ => "BlockQuantizedSwiGLU",
     }
@@ -220,7 +228,7 @@ pub(super) struct Host {
     pub projection: Box<dyn Kernel>,
     pub norm: Option<norm::Norm>,
 }
-fn without_residual<T>(inputs: &[T]) -> &[T] {
+fn projection_args<T>(inputs: &[T]) -> &[T] {
     &inputs[..inputs.len().saturating_sub(1)]
 }
 impl Kernel for Host {
@@ -234,7 +242,7 @@ impl Kernel for Host {
         self.projection.adopt_shareable_constant_state(state)
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
-        self.projection.set_constant_inputs(without_residual(flags))
+        self.projection.set_constant_inputs(projection_args(flags))
     }
     fn workspace_requirement(
         &self,
@@ -245,10 +253,10 @@ impl Kernel for Host {
             return norm.host_workspace(self.projection.as_ref(), inputs, outputs);
         }
         self.projection
-            .workspace_requirement(without_residual(inputs), outputs)
+            .workspace_requirement(projection_args(inputs), outputs)
     }
-    // The residual is not a bias. The projection sees the same live inputs
-    // throughout planning, host cache admission and execution.
+    // The trailing residual or scale is not a projection bias. Only
+    // projection inputs participate in workspace and weight admission.
     fn workspace_requirement_for_execution(
         &self,
         inputs: &[TensorView],
@@ -257,7 +265,38 @@ impl Kernel for Host {
         output_metadata: &[ep::OutputMetadata<'_>],
         cached: Option<ep::WorkspacePreparation>,
     ) -> Result<ep::WorkspaceExecutionPreparation> {
-        if self.norm.is_some() {
+        if let Some(norm) = &self.norm {
+            if norm.kind == norm::Kind::Linear {
+                use ep::WorkspaceExecutionPreparation as Plan;
+                // Only the dense activation's values change. The supplied
+                // host plans from its geometry and the original packed bank.
+                let x = inputs
+                    .first()
+                    .ok_or_else(|| error("missing normalized activation"))?;
+                host::contiguous_f32_slice(x)?;
+                let plan = self.projection.workspace_requirement_for_execution(
+                    projection_args(inputs),
+                    outputs,
+                    projection_args(metadata),
+                    output_metadata,
+                    None,
+                )?;
+                return match plan {
+                    Plan::Ready(req) => Ok(Plan::Ready(norm.combined(req)?)),
+                    Plan::HostAdmission(req) => {
+                        let combined = norm
+                            .combined(req.requirement())
+                            .and_then(ep::HostAdmissionRequirement::new);
+                        if combined.is_err() {
+                            self.projection.discard_host_workspace_admission();
+                        }
+                        combined.map(Plan::HostAdmission)
+                    }
+                    Plan::Bind(_) => Err(error(
+                        "normalized projection requires address-independent host scratch. Disable direct normalization",
+                    )),
+                };
+            }
             return match cached {
                 Some(plan) => plan,
                 None => self.workspace_requirement(metadata, output_metadata)?,
@@ -266,9 +305,9 @@ impl Kernel for Host {
             .map(ep::WorkspaceExecutionPreparation::Ready);
         }
         self.projection.workspace_requirement_for_execution(
-            without_residual(inputs),
+            projection_args(inputs),
             outputs,
-            without_residual(metadata),
+            projection_args(metadata),
             output_metadata,
             cached,
         )
@@ -279,8 +318,19 @@ impl Kernel for Host {
         offer: ep::HostWorkspaceOffer,
         attempt: ep::HostAdmissionAttempt,
     ) -> Result<ep::HostAdmissionDecision> {
-        self.projection
-            .prepare_host_workspace_admission(without_residual(inputs), offer, attempt)
+        let decision = self.projection.prepare_host_workspace_admission(
+            projection_args(inputs),
+            offer,
+            attempt,
+        )?;
+        if let (Some(norm), ep::HostAdmissionDecision::ReadyWithPreference(req)) =
+            (&self.norm, decision)
+        {
+            return Ok(ep::HostAdmissionDecision::ReadyWithPreference(
+                ep::HostAdmissionRequirement::new(norm.combined(req.requirement())?)?,
+            ));
+        }
+        Ok(decision)
     }
     fn discard_host_workspace_admission(&self) {
         self.projection.discard_host_workspace_admission();
@@ -407,7 +457,7 @@ mod tests {
         }
     }
     #[test]
-    fn single_row_host_projection_refines_deferred_workspace_without_residual_bias() -> Result<()> {
+    fn single_row_host_projection_refines_deferred_workspace_projection_args_bias() -> Result<()> {
         use nxrt_ir::ValueId;
         let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
         let mut n = Node::new(
@@ -427,8 +477,11 @@ mod tests {
             norm: None,
         };
         host.set_constant_inputs(&[false, true, false]);
-        let x = [0f32; 64];
-        let w = [0u8; 32 * 2 * 18];
+        let x = [2f32; 64];
+        let mut w = [0x99u8; 32 * 2 * 18];
+        for block in w.chunks_exact_mut(18) {
+            block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+        }
         let skip = [1f32; 32];
         let mut y = [0f32; 32];
         let inputs = [
@@ -467,6 +520,63 @@ mod tests {
         assert!(matches!(cached, ep::WorkspacePreparation::Deferred));
         host.workspace_requirement_for_execution(&inputs, &outputs, &metadata, &out, Some(cached))?;
         host.discard_host_workspace_admission();
+
+        // Reuse the same packed projection with a scale instead of a skip.
+        n.op_type = norm::LINEAR.into();
+        n.attributes.insert(norm::EPS.into(), Attribute::Float(0.));
+        host.norm = norm::Norm::compile(&cpu, &n, &[vec![1, 64], vec![32, 2, 18], vec![64]], None)?;
+        let scale = [3f32; 64];
+        let inputs = [
+            inputs[0],
+            inputs[1],
+            TensorView::new(
+                ep::DevicePtr(scale.as_ptr().cast()),
+                DataType::Float32,
+                &[64],
+                &[1],
+                DeviceId::cpu(),
+            ),
+        ];
+        let metadata = inputs.map(|v| ep::TensorMetadata::new(v.dtype, v.shape, true));
+        let mut outputs = outputs;
+        let cached = host.workspace_requirement(&metadata, &out)?;
+        assert!(matches!(cached, ep::WorkspacePreparation::Deferred));
+        let prep = host.workspace_requirement_for_execution(
+            &inputs,
+            &outputs,
+            &metadata,
+            &out,
+            Some(cached),
+        )?;
+        let mut storage = Vec::<u8>::new();
+        let resolved = prep.resolve_execution(
+            &host,
+            &inputs,
+            cpu.synchronous_host_workspace()
+                .map(|s| s.execution_proof()),
+            ep::WorkspaceTightFloor::Unresolved,
+            |request| -> Result<_> {
+                let req = match request {
+                    ep::WorkspaceAdmissionRequest::Fit(req) => req,
+                    ep::WorkspaceAdmissionRequest::Upgrade { minimum, .. } => minimum.requirement(),
+                    ep::WorkspaceAdmissionRequest::Tight(_) => unreachable!(),
+                };
+                let bytes = req.capacity.minimum() as usize;
+                assert!(bytes >= 64 * 4);
+                storage.resize(bytes + req.alignment, 0);
+                let ptr = storage.as_mut_ptr();
+                Ok(Some(ep::WorkspaceView::new(
+                    ep::DevicePtrMut(ptr.wrapping_add(ptr.align_offset(req.alignment)).cast()),
+                    bytes,
+                )))
+            },
+        )?;
+        host.execute_in_context(
+            &inputs,
+            &mut outputs,
+            ep::resources::KernelExecutionContext::new(resolved.view(), None),
+        )?;
+        assert_eq!(y, [192.; 32]);
         Ok(())
     }
 
