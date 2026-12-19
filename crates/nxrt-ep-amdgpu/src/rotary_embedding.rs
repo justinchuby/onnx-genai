@@ -28,7 +28,10 @@ impl Spec {
             || opset != crate::ONNX_OPSET
             || !node.overload.is_empty()
             || node.has_runtime_artifact()
-            || !matches!(node.inputs(), [Some(_), Some(_), Some(_)])
+            || !matches!(
+                node.inputs(),
+                [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), None]
+            )
             || !matches!(node.outputs(), [Some(_)])
         {
             return Err(unavailable(
@@ -88,25 +91,30 @@ impl Spec {
         dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> Result<()> {
-        let [x, cos, sin] = shapes else {
+        let arity = shapes.len();
+        let [x, cos, sin, ..] = shapes else {
             return Err(unavailable("bind three input shapes"));
         };
+        if arity > 4 || dtypes.len() != arity || layouts.len() != arity {
+            return Err(unavailable(
+                "bind shape, dtype and layout metadata for X, cosine and sine",
+            ));
+        };
+        // `parse` has already proved that any fourth slot is absent.
         let [b, s, Dim::Static(hidden)] = x.as_slice() else {
             return Err(unavailable("bind rank-3 X with known hidden width"));
         };
         let (_, rotary) = self.widths(*hidden)?;
         let expected = [*b, *s, Dim::Static(rotary / 2)];
-        if dtypes != [FLOAT; 3] || cos.as_slice() != expected || sin.as_slice() != expected {
+        if dtypes[..3] != [FLOAT; 3] || cos.as_slice() != expected || sin.as_slice() != expected {
             return Err(unavailable(format!(
                 "bind FP32 X and matching cosine/sine {expected:?}; got {dtypes:?} with cosine {cos:?} and sine {sin:?}"
             )));
         }
-        if layouts.len() != 3
-            || layouts.iter().zip(shapes).any(|(layout, shape)| {
-                layout.strides.is_some()
-                    && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
-            })
-        {
+        if layouts[..3].iter().zip(shapes).any(|(layout, shape)| {
+            layout.strides.is_some()
+                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+        }) {
             return Err(unavailable("materialize noncontiguous X, cosine or sine"));
         }
         Ok(())
@@ -121,8 +129,17 @@ pub(crate) struct RotaryEmbedding {
 
 impl Kernel for RotaryEmbedding {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
-        let ([x, cos, sin], [y]) = (inputs, outputs) else {
-            return Err(unavailable("bind X, cosine, sine and Y"));
+        let [y] = outputs else {
+            return Err(unavailable("bind one result Y"));
+        };
+        let (x, cos, sin) = match inputs {
+            [x, cos, sin] => (x, cos, sin),
+            [x, cos, sin, positions] if positions.is_absent() => (x, cos, sin),
+            _ => {
+                return Err(unavailable(
+                    "bind X and preindexed cosine/sine without position_ids",
+                ));
+            }
         };
         let &[b, s, hidden] = x.shape else {
             return Err(unavailable(format!("bind rank-3 X, got {:?}", x.shape)));
@@ -136,7 +153,7 @@ impl Kernel for RotaryEmbedding {
             )));
         }
 
-        for input in inputs {
+        for input in [x, cos, sin] {
             input.validate()?;
             if input.dtype != FLOAT || input.device != self.device || !input.is_contiguous() {
                 return Err(unavailable(format!(
@@ -249,12 +266,11 @@ mod tests {
                 .to_string()
                 .contains("matching cosine/sine")
         );
-        node.set_inputs(vec![
-            Some(ValueId(0)),
-            Some(ValueId(1)),
-            Some(ValueId(2)),
-            Some(ValueId(4)),
-        ]);
+        let mut slots = vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2)), None];
+        node.set_inputs(slots.clone());
+        assert!(Spec::parse(&node, 29).is_ok());
+        slots[3] = Some(ValueId(4));
+        node.set_inputs(slots);
         assert!(
             Spec::parse(&node, 29)
                 .err()

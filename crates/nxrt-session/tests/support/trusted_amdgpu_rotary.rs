@@ -16,7 +16,7 @@ const FREQUENCY: [f32; 3] = [1., 0.125, -0.5];
 fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
 -> Result<(), Box<dyn std::error::Error>> {
     let provider = symbolic_rocm()?;
-    for (interleaved, rotary_width) in [(0, 0), (1, 4)] {
+    for (interleaved, rotary_width, empty_slot) in [(0, 0, false), (1, 4, true)] {
         let half = if rotary_width == 0 { 3 } else { 2 };
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
@@ -31,12 +31,11 @@ fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
         let y = graph.create_named_value("y", DataType::Float32, activation);
         graph.set_inputs(vec![x, cos, sin]);
         graph.set_outputs(vec![y]);
-        let mut node = Node::new(
-            NodeId(0),
-            "RotaryEmbedding",
-            vec![Some(x), Some(cos), Some(sin)],
-            vec![y],
-        );
+        let mut operands = vec![Some(x), Some(cos), Some(sin)];
+        if empty_slot {
+            operands.push(None);
+        }
+        let mut node = Node::new(NodeId(0), "RotaryEmbedding", operands, vec![y]);
         node.attributes
             .insert("num_heads".into(), Attribute::Int(2));
         node.attributes
@@ -54,6 +53,22 @@ fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
             amd.graph().nodes().values().next().unwrap().op_type,
             PLUGIN_FUSED_OP
         );
+        let artifact = amd
+            .graph()
+            .nodes()
+            .values()
+            .next()
+            .unwrap()
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .unwrap();
+        let compiled_source = artifact.shape_graph().nodes().values().next().unwrap();
+        assert_eq!(
+            compiled_source.inputs().len(),
+            if empty_slot { 4 } else { 3 }
+        );
+        if empty_slot {
+            assert_eq!(compiled_source.inputs()[3], None);
+        }
         let readback =
             provider.prepare_resident_invocation(&amd, &[PluginOutputDisposition::Host])?;
         let resident =
