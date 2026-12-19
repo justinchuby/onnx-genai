@@ -552,7 +552,9 @@ mod tests {
                 }
             }
             assert_eq!(counters.snapshot(), (1, 8, 448));
-            assert_eq!(counters.staged_bytes(), 224 * (64 + 96 + 96) * 4);
+            // Only the plain input and both unbiased outputs are copies.
+            // RMS and the narrow bias operate directly on the surfaces.
+            assert_eq!(counters.staged_bytes(), 224 * (64 + 64 + 64) * 4);
             let guard = shared.programs.lock(false)?;
             let programs = guard.value.as_ref().unwrap();
             for p in programs {
