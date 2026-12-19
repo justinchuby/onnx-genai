@@ -1229,9 +1229,30 @@ impl AttentionKernel {
         outputs[0].validate()?;
         let direct_layout_ok =
             q_rank == 4 || (q_rank == 3 && (q_seq == 1 || q_heads == 1 || storage_native_bshd));
-        let direct_out = direct_layout_ok
+        let contiguous = outputs[0].is_contiguous();
+        let token_major = cfg!(all(any(target_os = "macos", target_os = "ios"), not(miri)))
+            && q_seq > 1
+            && q_heads > 1
+            && !want_qk
+            && !self.window.is_active()
+            && matches!(operands, AttentionKv::Dense { .. })
+            && match q_rank {
+                3 => contiguous,
+                4 => {
+                    let hidden = q_heads * v_head_size;
+                    outputs[0].shape == [batch, q_heads, q_seq, v_head_size]
+                        && outputs[0].strides
+                            == [
+                                (q_seq * hidden) as i64,
+                                v_head_size as i64,
+                                hidden as i64,
+                                1,
+                            ]
+                }
+                _ => false,
+            };
+        let writable = ((direct_layout_ok && contiguous) || token_major)
             && outputs[0].dtype == DataType::Float32
-            && outputs[0].is_contiguous()
             && outputs[0].device.is_host_accessible()
             && outputs[0].numel() == y_len
             && (y_len == 0
@@ -1281,6 +1302,38 @@ impl AttentionKernel {
                     q_data.len().saturating_mul(size_of::<f32>()),
                 ) && inputs.iter().skip(1).all(input_disjoint)
             };
+        let dense_tensors = |k, v| SdpaTensors {
+            q: &q_data,
+            k,
+            v,
+            batch,
+            num_heads: q_heads,
+            num_kv_heads: kv_heads,
+            q_seq,
+            kv_seq: total_seq,
+            head_size,
+            v_head_size,
+        };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+        if writable
+            && token_major
+            && y_len > 0
+            && let AttentionKv::Dense { key, value } = &operands
+        {
+            let tensors = dense_tensors(key.data.as_ref(), value.data.as_ref());
+            // SAFETY: writable proves aligned, disjoint host storage. Both
+            // accepted layouts cover exactly y_len densely packed BSHD slots.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    outputs[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                    y_len,
+                )
+            };
+            if super::sdpa::try_sdpa_bshd(&tensors, &cfg, &bias, dst) {
+                return operands.write_present(outputs);
+            }
+        }
+        let direct_out = writable && contiguous && direct_layout_ok;
         let y_is_bshd = direct_out && q_rank == 3 && q_seq > 1 && q_heads > 1;
         let mut y_owned = if direct_out {
             Vec::new()
@@ -1340,18 +1393,7 @@ impl AttentionKernel {
                     } else {
                         DenseOutput::Initialized(&mut y_owned)
                     };
-                    let tensors = SdpaTensors {
-                        q: &q_data,
-                        k: &key.data,
-                        v: &value.data,
-                        batch,
-                        num_heads: q_heads,
-                        num_kv_heads: kv_heads,
-                        q_seq,
-                        kv_seq: total_seq,
-                        head_size,
-                        v_head_size,
-                    };
+                    let tensors = dense_tensors(key.data.as_ref(), value.data.as_ref());
                     if self.window.is_active() {
                         sdpa_f32_windowed(
                             &tensors,
@@ -2090,6 +2132,36 @@ mod tests {
             .execute(&[qv.view(), kv.view(), vv.view()], &mut [out.view_mut()])
             .unwrap();
         approx(&out.to_f32(), &want, 1e-5);
+    }
+
+    #[test]
+    fn attention_writes_interleaved_heads_with_offset_and_guard_slots() {
+        use nxrt_ep_api::{DeviceId, DevicePtrMut};
+        let (b, h, seq, dim) = (2, 4, 3, 3);
+        let q = Owned::zeros_f32(&[b, h, seq, 2]);
+        let k = Owned::zeros_f32(&[b, 2, 1, 2]);
+        let v = Owned::f32(
+            &[b, 2, 1, dim],
+            &(0..12).map(|i| i as f32).collect::<Vec<_>>(),
+        );
+        let mut dst = vec![-1.0f32; b * h * seq * dim + 2];
+        let out = TensorMut::new(
+            DevicePtrMut(dst.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 4, 3, 3],
+            &[36, 3, 12, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(size_of::<f32>());
+        kernel(None, false, None, None, 0, 0.)
+            .execute(&[q.view(), k.view(), v.view()], &mut [out])
+            .unwrap();
+        assert_eq!(dst[0], -1.);
+        assert_eq!(dst[dst.len() - 1], -1.);
+        for (i, row) in dst[1..dst.len() - 1].chunks_exact(dim).enumerate() {
+            let first = ((i / (seq * h)) * 2 + (i % h) / 2) * dim;
+            assert_eq!(row, &[first as f32, (first + 1) as f32, (first + 2) as f32]);
+        }
     }
 
     #[test]
@@ -3685,8 +3757,8 @@ mod tests {
         use nxrt_ir::{DeviceId, compute_contiguous_strides};
         use std::mem::MaybeUninit;
 
-        // 3D Q/K/V with q_seq = 2 and q_heads = 2 forces `direct_layout_ok == false`
-        // so execution exercises the `q_rank == 3` transpose writeback directly into `outputs[0]`.
+        // Multiple heads and tokens require a token-major result. Accelerate
+        // writes those columns directly and other backends transpose on output.
         let (b, h, sq, sk, d, dv) = (1usize, 2usize, 2usize, 2usize, 2usize, 2usize);
         let q: Vec<f32> = (0..b * sq * h * d)
             .map(|i| (i as f32 - 3.0) * 0.25)

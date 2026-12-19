@@ -385,16 +385,7 @@ pub(super) fn sdpa_f32_into(
     // is independent of core count, frequency, or AMX generation.
     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
     {
-        let non_empty = t.batch > 0
-            && t.num_heads > 0
-            && t.q_seq > 0
-            && t.kv_seq > 0
-            && t.head_size > 0
-            && t.v_head_size > 0;
-        let fits_blas = [t.q_seq, t.kv_seq, t.head_size, t.v_head_size]
-            .into_iter()
-            .all(|dim| i32::try_from(dim).is_ok());
-        if qk.is_none() && non_empty && fits_blas {
+        if qk.is_none() && fits_accelerate(t) {
             // Decode with small per-head work: inline NEON beats Accelerate.
             // Threshold: kv_seq × max(head_size, v_head_size) ≤ 8192.
             // At head_size=64, this covers kv_seq ≤ 128; at head_size=128,
@@ -1629,6 +1620,46 @@ fn finite_attention_products(t: &SdpaTensors, scale: f32) -> bool {
         && peak(t.v).is_finite()
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+fn fits_accelerate(t: &SdpaTensors) -> bool {
+    t.batch > 0
+        && t.num_heads > 0
+        && [t.q_seq, t.kv_seq, t.head_size, t.v_head_size]
+            .into_iter()
+            .all(|dim| dim > 0 && i32::try_from(dim).is_ok())
+}
+
+/// A packed BSHD destination interleaves heads at each token. Each worker
+/// writes one column group of the full hidden width through SGEMM's ldc.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+pub(super) fn try_sdpa_bshd(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    out: &mut [std::mem::MaybeUninit<f32>],
+) -> bool {
+    if !fits_accelerate(t) || i32::try_from(t.num_heads.saturating_mul(t.v_head_size)).is_err() {
+        return false;
+    }
+    accelerate_products(
+        t,
+        cfg,
+        bias,
+        &NoMask,
+        DenseOutput::Fresh(out),
+        ProductLayout::Bshd,
+    );
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Clone, Copy)]
+enum ProductLayout {
+    Bhsd,
+    #[cfg(not(miri))]
+    Bshd,
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn sdpa_f32_accelerate(
     t: &SdpaTensors,
@@ -1636,6 +1667,18 @@ fn sdpa_f32_accelerate(
     bias: &dyn AttnBias,
     mask: &dyn KeyMask,
     y: DenseOutput<'_>,
+) {
+    accelerate_products(t, cfg, bias, mask, y, ProductLayout::Bhsd);
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn accelerate_products(
+    t: &SdpaTensors,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    mask: &dyn KeyMask,
+    y: DenseOutput<'_>,
+    layout: ProductLayout,
 ) {
     use rayon::prelude::*;
 
@@ -1741,6 +1784,11 @@ fn sdpa_f32_accelerate(
 
     let tile_v = q_seq * v_head_size;
     let total_heads = batch * num_heads;
+    let output_stride = match layout {
+        ProductLayout::Bhsd => v_head_size,
+        #[cfg(not(miri))]
+        ProductLayout::Bshd => num_heads * v_head_size,
+    };
     let score_count = rows
         .checked_mul(kv_seq)
         .expect("attention score size overflow");
@@ -1815,9 +1863,9 @@ fn sdpa_f32_accelerate(
                     softmax_in_place(row, SoftmaxExp::F32);
                 }
 
-                // SAFETY: each worker owns a disjoint tile of q_seq × v_head_size
-                // outputs. beta=0 writes the entire tile from the initialized
-                // probabilities and V, including on a fresh destination.
+                // SAFETY: each worker exclusively owns v_head_size adjacent
+                // columns per row. These count rows lie within its q_seq rows.
+                // beta=0 fully initializes those columns without reading Y.
                 unsafe {
                     cblas_sgemm(
                         CBLAS_ROW_MAJOR,
@@ -1832,8 +1880,8 @@ fn sdpa_f32_accelerate(
                         v_tile.as_ptr(),
                         v_head_size as i32,
                         0.0,
-                        y_tile.add(start * v_head_size),
-                        v_head_size as i32,
+                        y_tile.add(start * output_stride),
+                        output_stride as i32,
                     );
                 }
             }
@@ -1845,6 +1893,24 @@ fn sdpa_f32_accelerate(
             run_head(&mut Vec::new());
         }
     };
+
+    #[cfg(not(miri))]
+    if let ProductLayout::Bshd = layout {
+        let base = match y {
+            DenseOutput::Fresh(out) => out.as_mut_ptr().cast::<f32>(),
+            DenseOutput::Initialized(out) => out.as_mut_ptr(),
+        };
+        let dst = crate::strided::SyncMutPtr(base);
+        crate::kernels::matmul_nbits::decode_parallel_index_tasks(total_heads, |bh| {
+            let batch_start = (bh / num_heads) * q_seq * output_stride;
+            let column = (bh % num_heads) * v_head_size;
+            // SAFETY: exact output length was checked above. Different batches
+            // have separate slabs and each head owns distinct columns in every
+            // row. The synchronous scope joins before the output is released.
+            head_body(bh, unsafe { dst.as_ptr().add(batch_start + column) });
+        });
+        return;
+    }
 
     // The persistent decode pool accepts initialized slices. Keep its
     // existing scheduling and let Rayon write fresh prefill tiles directly.
@@ -2056,6 +2122,21 @@ mod tests {
         // SAFETY: the entire destination starts initialized with NaNs.
         for (&a, e) in unsafe { out.assume_init_ref() }.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "{a} vs {e}");
+        }
+
+        // Interleaved head columns must advance by the entire hidden width,
+        // including across the final partial query block.
+        out.fill(std::mem::MaybeUninit::new(f32::NAN));
+        assert!(try_sdpa_bshd(&t, &cfg, &Staircase(None), &mut out));
+        // SAFETY: the entire destination starts initialized with NaNs.
+        let packed = unsafe { out.assume_init_ref() };
+        for (i, token) in packed.chunks_exact(4 * 3).enumerate() {
+            for (head, slot) in token.chunks_exact(3).enumerate() {
+                let start = (head * 387 + i) * 3;
+                for (&a, &e) in slot.iter().zip(&expected[start..start + 3]) {
+                    assert!((a - e).abs() < 1e-5, "{a} vs {e}");
+                }
+            }
         }
 
         // Masked NaNs in the cache must still reach the context.
