@@ -101,6 +101,14 @@ mod tests {
         assert!(fused_matmul::claims_private(&graph, fused));
         assert!(!fused_matmul::matches(fused, 1));
 
+        let mut invalid = fused.clone();
+        invalid
+            .attributes
+            .insert("transA".into(), Attribute::Int(1));
+        assert!(!fused_matmul::claims_private(&graph, &invalid));
+        invalid.attributes.clear();
+        assert!(!fused_matmul::claims_private(&graph, &invalid));
+
         let mut contrib = fused.clone();
         contrib.set_domain("com.microsoft");
         assert!(fused_matmul::matches(&contrib, 1));

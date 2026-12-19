@@ -31,7 +31,10 @@ pub(super) fn matches(node: &Node, opset: u64) -> bool {
 }
 
 pub(super) fn is_private(node: &Node, opset: u64) -> bool {
-    opset == 1 && crate::drift::rewrite::is_drift_op(node, OP)
+    opset == 1
+        && crate::drift::rewrite::is_drift_op(node, OP)
+        && node.attributes.len() == 1
+        && node.attr("transB").and_then(Attribute::as_int) == Some(1)
 }
 
 pub(super) fn claims_private(graph: &Graph, node: &Node) -> bool {
@@ -46,8 +49,11 @@ pub(super) fn claims_private(graph: &Graph, node: &Node) -> bool {
         return false;
     };
     let dtype = y.dtype();
-    a.dtype() == dtype
+    dtype == DataType::Float32
+        && a.dtype() == dtype
         && b.dtype() == dtype
+        && left.len() >= 2
+        && right.len() >= 2
         && Spec::parse(node)
             .and_then(|spec| admit_spec(&spec, [left, right], [dtype; 2]))
             .is_ok()

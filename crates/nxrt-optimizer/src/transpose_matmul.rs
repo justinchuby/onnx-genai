@@ -28,6 +28,11 @@ pub(crate) fn recognize(graph: &Graph, matmul: &Node) -> Option<TransposedRhsMat
     let [Some(output)] = matmul.outputs() else {
         return None;
     };
+    // Folding the RHS removes its producer. If the LHS is the same
+    // value, even a closed group would lose its activation input.
+    if left == right {
+        return None;
+    }
     let transpose = graph.node(graph.value(*right).producer()?);
     if !transpose.is_default_domain()
         || transpose.op_type != "Transpose"
@@ -80,9 +85,7 @@ pub fn closed_matches(graph: &Graph) -> Result<Vec<TransposedRhsMatMul>> {
         .values()
         .filter_map(|node| {
             let matched = recognize(graph, node)?;
-            if graph.value(matched.left).producer() == Some(matched.transpose)
-                || crate::packed_matmul::projection(graph, node, &captured).is_some()
-            {
+            if crate::packed_matmul::projection(graph, node, &captured).is_some() {
                 return None;
             }
             matcher

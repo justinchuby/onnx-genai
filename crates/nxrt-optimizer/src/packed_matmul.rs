@@ -1016,6 +1016,41 @@ mod tests {
     }
 
     #[test]
+    fn parallel_projection_keeps_the_transpose_that_supplies_its_activation() {
+        use nxrt_ir::static_shape;
+        let mut graph = projection(None, false);
+        let [activation, packed] = graph.inputs().try_into().unwrap();
+        let packed_output = graph.outputs()[0];
+        let square = static_shape([32, 32]);
+        let dense = graph.create_named_value("dense", DataType::Float32, square.clone());
+        graph.set_inputs(vec![dense, packed]);
+        graph.value_mut(activation).set_shape(square.clone());
+        graph
+            .value_mut(packed_output)
+            .set_shape(static_shape([32, 2]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(dense)],
+            vec![activation],
+        ));
+        let output = graph.create_named_value("dense_y", DataType::Float32, square);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(activation), Some(activation)],
+            vec![output],
+        ));
+        graph.validate().unwrap();
+
+        // Both siblings read the transpose. Removing it would leave the
+        // parallel projection with an input whose producer no longer exists.
+        let pass = ParallelPackedMatMulFusion::selecting(|_| true);
+        assert!(pass.closed_replacements(&graph).unwrap().is_empty());
+    }
+
+    #[test]
     fn parallel_projection_pairs_packed_and_dense_transposed_weights() {
         use nxrt_ir::static_shape;
         let mut graph = projection(None, false);
