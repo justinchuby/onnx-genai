@@ -794,7 +794,15 @@ impl ResolvedDecoder {
                 module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
             }
             ResolvedKind::Lfm3(module) => {
-                module.build_with_fixed_kv(task, limits, logits_indices_input, prefer_fixed_qsa)
+                use crate::models::lfm3::CacheProfile;
+                let profile = if prefer_fixed_qsa {
+                    CacheProfile::PreferFixed
+                } else {
+                    CacheProfile::Standard
+                };
+                module
+                    .build_profile(task, limits, logits_indices_input, profile)
+                    .map(|(model, _)| model)
             }
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
@@ -854,16 +862,21 @@ impl ResolvedDecoder {
                 "fixed attention does not support decision decoders. Use the standard cache profile".into(),
             ));
         }
-        let ResolvedKind::Dense(module) = &self.model else {
-            return Err(MobiusError::InvalidArgument("fixed attention requires a dense causal decoder. Use the standard cache profile for this topology".into()));
-        };
         let task = model::CausalLMTask {
             options: crate::models::decoder::TaskOptions {
                 sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
                 context_limit: self.context_limit,
             },
         };
-        let (model, edges) = task.build_profile(module, limits, indices, None, true)?;
+        let (model, edges) = match &self.model {
+            ResolvedKind::Dense(module) => task.build_profile(module, limits, indices, None, true)?,
+            ResolvedKind::Lfm3(module) => module.build_profile(
+                task.options, limits, indices, crate::models::lfm3::CacheProfile::FixedWithResiduals,
+            )?,
+            _ => return Err(MobiusError::InvalidArgument(
+                "this decoder cannot build fixed attention. Use the standard cache profile for this topology".into(),
+            )),
+        };
         Ok((self.finish_decoder(model)?, edges))
     }
 

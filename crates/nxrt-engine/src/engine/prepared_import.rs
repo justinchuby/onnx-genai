@@ -1211,7 +1211,7 @@ impl PreparedImport {
         if policy.fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
-                    && module.supports_attention_mask()
+                    && !module.is_non_causal_encoder()
                     && module.decision_config().is_none()
                     && config.mmproj.is_none()
                     && config.context_limit.is_some()
