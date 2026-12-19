@@ -11,10 +11,13 @@ enum NativePipelineCache {
 }
 
 #[cfg(feature = "native-backend")]
-struct NativePipelineInvocation {
+struct NativePipelineInvocation<'a> {
     request: PipelineGenerateRequest,
     cache: NativePipelineCache,
-    bound_prompt_rows: Option<usize>,
+    windowed: Option<(
+        usize,
+        crate::multimodal::windowed_image::WindowedTurnFeatures<'a>,
+    )>,
 }
 
 #[cfg(feature = "native-backend")]
@@ -517,6 +520,11 @@ impl Engine {
             tokens.iter().all(|&id| inventory.contains(id)),
             "windowed CPU prompt contains an ID absent from the actual tokenizer; use the admitted tokenizer without virtual media sentinels"
         );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "windowed CPU worker cannot replace an active named session; use a separate stateless worker"
+        );
         let native = self
             .native_session
             .as_mut()
@@ -526,30 +534,16 @@ impl Engine {
             "windowed CPU worker requires restorable Host-owned Native state"
         );
         let retained = native.past_snapshot_bytes()?;
-        let bound = worker.bind(
-            tokens,
-            request.options,
-            image,
-            retained,
-            || {
-                let resources = self
-                    .governor
-                    .managed_cpu_memory_resources(Default::default())?;
-                Ok(Arc::new(
-                    nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
-                ))
-            },
-            control,
-        )?;
+        let bound = worker.plan(tokens, request.options, image, retained, control)?;
         self.generate_bound_windowed_cpu(bound)
     }
 
     #[cfg(feature = "native-backend")]
     fn generate_bound_windowed_cpu(
         &mut self,
-        bound: crate::multimodal::windowed_image::BoundWindowedTurn,
+        bound: crate::multimodal::windowed_image::BoundWindowedTurn<'_>,
     ) -> anyhow::Result<GenerateResult> {
-        let (mut request, prompt_rows, media) = bound.into_parts();
+        let (mut request, prompt_rows, features) = bound.into_parts();
         let control = request.generation_control.take();
         let generation = GenerateRequest {
             prompt: request.request.prompt.clone(),
@@ -563,12 +557,12 @@ impl Engine {
             None,
             Some(NativePipelineInvocation {
                 request,
-                cache: if media {
+                cache: if features.has_image() {
                     NativePipelineCache::MediaHost
                 } else {
                     NativePipelineCache::Ordinary
                 },
-                bound_prompt_rows: Some(prompt_rows),
+                windowed: Some((prompt_rows, features)),
             }),
         )
     }
@@ -626,7 +620,7 @@ impl Engine {
                 Some(NativePipelineInvocation {
                     request,
                     cache,
-                    bound_prompt_rows: None,
+                    windowed: None,
                 }),
             );
             if let Some(id) = cache.invocation_owner() {
@@ -647,18 +641,16 @@ impl Engine {
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-        pipeline: Option<NativePipelineInvocation>,
+        pipeline: Option<NativePipelineInvocation<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        let (mut pipeline_request, cache, bound_prompt_rows) =
-            pipeline.map_or((None, NativePipelineCache::Ordinary, None), |pipeline| {
-                (
-                    Some(pipeline.request),
-                    pipeline.cache,
-                    pipeline.bound_prompt_rows,
-                )
+        let (mut pipeline_request, cache, windowed) = pipeline
+            .map_or((None, NativePipelineCache::Ordinary, None), |pipeline| {
+                (Some(pipeline.request), pipeline.cache, pipeline.windowed)
             });
         let invocation_owner = cache.invocation_owner();
-        self.workflow.discard_committed_output_publications();
+        if windowed.is_none() {
+            self.workflow.discard_committed_output_publications();
+        }
         self.resolve_native_speculation_options(&mut request.options);
         reject_native_request_speculation(&request.options)?;
         request.options.validate()?;
@@ -678,7 +670,7 @@ impl Engine {
         if prompt_tokens.is_empty() && pipeline_request.is_none() {
             anyhow::bail!("prompt must contain at least one token");
         }
-        let prompt_positions = match bound_prompt_rows {
+        let prompt_positions = match windowed.as_ref().map(|(rows, _)| *rows) {
             Some(rows) => rows,
             None => {
                 let image_positions =
@@ -692,7 +684,7 @@ impl Engine {
                     .context("expanded Native prompt positions overflow")?
             }
         };
-        if bound_prompt_rows.is_none() {
+        if windowed.is_none() {
             options.max_context = self.max_context_for_request(&options);
             self.apply_generation_context_limit(prompt_positions, &mut options)?;
         }
@@ -822,6 +814,42 @@ impl Engine {
                 return Err(error);
             }
         };
+
+        if let Some((_, planned)) = windowed {
+            // Both the scheduler slot and the original owner's undo are held.
+            // The projector uses its own session and cannot mutate the decoder.
+            let project = (|| {
+                let request = pipeline_request
+                    .as_mut()
+                    .context("windowed worker lost its bound workflow request")?;
+                let worker = self
+                    ._prepared_model
+                    .as_ref()
+                    .and_then(|prepared| prepared.import())
+                    .and_then(|imported| imported.windowed_image.as_ref())
+                    .context("windowed CPU worker lost its prepared projector")?;
+                let features = worker.project(planned, || {
+                    let resources = self
+                        .governor
+                        .managed_cpu_memory_resources(Default::default())?;
+                    Ok(Arc::new(
+                        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
+                    ))
+                })?;
+                request.inputs.insert("image.features".into(), features);
+                Ok::<_, anyhow::Error>(())
+            })();
+            if let Err(error) = project {
+                self.scheduler.complete(scheduler_session_id);
+                return match turn.abort_before_execution() {
+                    Ok(()) => Err(error),
+                    Err(abort) => Err(error.context(format!(
+                        "discard the unstarted windowed CPU turn: {abort:#}"
+                    ))),
+                };
+            }
+            self.workflow.discard_committed_output_publications();
+        }
 
         let begin_generation = (|| {
             self.prepare_native_semantic_owner(

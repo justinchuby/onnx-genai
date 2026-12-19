@@ -137,8 +137,10 @@ windowed `mmproj` with `GgufImportPolicy::windowed_image_max_peak_kv_bytes`.
 Call `Engine::generate_windowed_cpu` with an optional `WindowedImageInput`
 for a stateless image or text request. The Engine binds the prefill tape and
 rotary continuation together after checking the exact splice, context, and
-peak Host KV including retained rollback state. It uses the existing Native
-worker transaction. The supplied byte slice is bounded before preprocessing;
+peak Host KV including retained rollback state. It acquires a scheduler slot
+and the existing Native rollback reservation before decoding pixels or running
+the projector. If projection fails, the prior decoder is not reset.
+The supplied byte slice is bounded before preprocessing;
 this cap is not process RSS accounting. Raw workflow inputs cannot enter this
 route, and HTTP, audio, mixed media, and CUDA are not enabled.
 

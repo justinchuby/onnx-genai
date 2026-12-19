@@ -667,6 +667,15 @@ impl NativeDecoderTurnParticipant {
         })
     }
 
+    /// Cancel a Host turn before any owner switch, reset, conditioning, or
+    /// decoder execution. Undo is only an admission hold; drop it unchanged.
+    pub(in crate::engine) fn abort_before_execution(mut self) -> anyhow::Result<()> {
+        self.output_authority.turn.set(NativeOutputPhase::Aborted);
+        self.turn
+            .abort(crate::pipeline::TurnAbortReason::ExecutionFailure)?;
+        Ok(())
+    }
+
     pub(crate) fn abort(
         mut self,
         engine: &mut Engine,

@@ -224,10 +224,10 @@ impl ImagePromptTokens {
 
 /// A checked request borrows the exact prompt and bytes used to size its cache,
 /// positions, and projector. Nothing in this plan mutates a decoder.
-struct PreparedWindowedImage<'a> {
-    ids: &'a [i64],
+struct PreparedWindowedImage<'tokens, 'image> {
+    ids: &'tokens [i64],
     insert_at: usize,
-    image: PlannedEncodedImage<'a>,
+    image: PlannedEncodedImage<'image>,
     positions: MropePositions,
 }
 
@@ -257,15 +257,30 @@ pub(crate) struct WindowedImageWorker {
 
 /// Only worker admission can construct the complete derived invocation. No
 /// public workflow request can override the feature, tape or seed bindings.
-pub(crate) struct BoundWindowedTurn {
+pub(crate) struct BoundWindowedTurn<'a> {
     request: crate::PipelineGenerateRequest,
     prompt_rows: usize,
-    media: bool,
+    features: WindowedTurnFeatures<'a>,
 }
 
-impl BoundWindowedTurn {
-    pub(crate) fn into_parts(self) -> (crate::PipelineGenerateRequest, usize, bool) {
-        (self.request, self.prompt_rows, self.media)
+/// Retains the exact header-planned bytes until the Native turn is admitted.
+pub(crate) struct WindowedTurnFeatures<'a>(Option<PlannedEncodedImage<'a>>);
+
+impl WindowedTurnFeatures<'_> {
+    pub(crate) fn has_image(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl<'a> BoundWindowedTurn<'a> {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        crate::PipelineGenerateRequest,
+        usize,
+        WindowedTurnFeatures<'a>,
+    ) {
+        (self.request, self.prompt_rows, self.features)
     }
 }
 
@@ -524,15 +539,14 @@ impl WindowedImageWorker {
         })
     }
 
-    pub(crate) fn bind(
+    pub(crate) fn plan<'a>(
         &self,
         tokens: Vec<crate::TokenId>,
         mut options: crate::GenerateOptions,
-        image: Option<WindowedImageInput<'_>>,
+        image: Option<WindowedImageInput<'a>>,
         retained_host_bytes: u64,
-        cpu: impl FnOnce() -> anyhow::Result<Arc<CpuExecutionProvider>>,
         control: Option<crate::GenerationControl>,
-    ) -> anyhow::Result<BoundWindowedTurn> {
+    ) -> anyhow::Result<BoundWindowedTurn<'a>> {
         use nxrt_model_io::Value;
         let context = match options.max_context {
             Some(requested) => NonZeroUsize::new(requested)
@@ -578,21 +592,11 @@ impl WindowedImageWorker {
             );
             Ok(())
         };
-        let media = image.is_some();
-        let (positions, features, insertion) = if let Some(input) = image {
+        let (positions, image, insertion) = if let Some(input) = image {
             let plan =
                 self.preparation
                     .plan(&ids, input.insert_at, input.encoded, context, admit)?;
-            let cpu = cpu()?;
-            let features = WindowedImagePreparation::project_windowed_image(
-                &self.preparation.vision,
-                &self.weights,
-                self.load_limits,
-                &cpu,
-                plan.image,
-                self.width,
-            )?;
-            (plan.positions, features, plan.insert_at)
+            (plan.positions, Some(plan.image), plan.insert_at)
         } else {
             self.preparation.validate_ids(&ids, 0)?;
             ensure!(
@@ -607,28 +611,23 @@ impl WindowedImageWorker {
                 context,
                 admit,
             )?;
-            (
-                positions,
-                Tensor::zeros(DataType::Float32, vec![0, self.width])?,
-                0,
-            )
+            (positions, None, 0)
         };
         let prompt_rows = positions.shape()[2];
         options.max_new_tokens = output_cap(prompt_rows)?;
         options.max_context = Some(context.get());
         positions.admit_prefill(
             ids.len(),
-            features.shape[0],
+            image
+                .as_ref()
+                .map_or(0, |image| image.grid().merged_feature_count()),
             options.max_new_tokens,
             context,
         )?;
-        let features =
-            crate::pipeline::native_tensor_to_value("windowed_vision", "image_features", features)?;
         let mut request = crate::PipelineGenerateRequest::new(crate::GenerateRequest {
             prompt: crate::GeneratePrompt::TokenIds(tokens),
             options,
         })
-        .with_input("image.features", features)
         .with_input(
             "image.insert_at",
             Value::from_slice_i64(&[i64::try_from(insertion)?], &[1])?,
@@ -645,8 +644,29 @@ impl WindowedImageWorker {
         Ok(BoundWindowedTurn {
             request,
             prompt_rows,
-            media,
+            features: WindowedTurnFeatures(image),
         })
+    }
+
+    pub(crate) fn project(
+        &self,
+        planned: WindowedTurnFeatures<'_>,
+        cpu: impl FnOnce() -> anyhow::Result<Arc<CpuExecutionProvider>>,
+    ) -> anyhow::Result<nxrt_model_io::Value> {
+        let features = if let Some(image) = planned.0 {
+            let cpu = cpu()?;
+            WindowedImagePreparation::project_windowed_image(
+                &self.preparation.vision,
+                &self.weights,
+                self.load_limits,
+                &cpu,
+                image,
+                self.width,
+            )?
+        } else {
+            Tensor::zeros(DataType::Float32, vec![0, self.width])?
+        };
+        crate::pipeline::native_tensor_to_value("windowed_vision", "image_features", features)
     }
 }
 
@@ -812,14 +832,14 @@ impl WindowedImageSession {
 }
 
 impl WindowedImagePreparation {
-    fn plan<'a>(
+    fn plan<'tokens, 'image>(
         &self,
-        ids: &'a [i64],
+        ids: &'tokens [i64],
         insert_at: usize,
-        encoded: &'a [u8],
+        encoded: &'image [u8],
         budget: NonZeroUsize,
         admit: impl FnOnce(usize) -> anyhow::Result<()>,
-    ) -> anyhow::Result<PreparedWindowedImage<'a>> {
+    ) -> anyhow::Result<PreparedWindowedImage<'tokens, 'image>> {
         ensure!(
             (1..ids.len()).contains(&insert_at),
             "image insertion boundary {insert_at} must leave text before and after the image within {} lexical rows; include the model's actual media delimiters",
