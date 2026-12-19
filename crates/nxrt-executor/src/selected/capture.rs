@@ -619,7 +619,10 @@ impl Executor {
     /// symbols were explicitly pinned (`node_capture_seq_independent`), the
     /// kernel always observes the physical capacity `bound.shape` (matching
     /// `bound_kernel_output_shape`), so seeding it before `plan_capture_segments`
-    /// prevents spurious `UnresolvedOutputShape` seams.
+    /// prevents spurious `UnresolvedOutputShape` seams. The past binding may be
+    /// exact (the native decoder binds physical-capacity KV inputs exactly) or a
+    /// subshape: the kernel takes the valid prefix from the mask frontier, not
+    /// from the past extent.
     pub(super) fn seed_capacity_kv_output_shapes(
         &self,
         resolved: &mut FastMap<ValueId, Vec<usize>>,
@@ -650,9 +653,6 @@ impl Executor {
                 let Some(past_bound) = external.inputs.get(&ivid) else {
                     continue;
                 };
-                if !past_bound.accepts_subshape {
-                    continue;
-                }
                 let Some(Some(ovid)) = node.outputs().get(oi).copied() else {
                     continue;
                 };
