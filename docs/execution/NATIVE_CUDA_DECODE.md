@@ -7,13 +7,14 @@ engine manages steps, attention state, and token selection.
 
 ## Select the native path
 
-Build the CLI with `native-cuda`, then choose the native backend and CUDA
-device. See the [build feature guide](../build-features.md) for the difference
-between this path and the optional ONNX Runtime CUDA reference backend.
+Build the CLI with `native-cuda` and select a CUDA device. The CLI uses the
+native backend by default, so `--backend native` is not needed unless
+overriding another backend selection. See the [build feature guide](../build-features.md)
+for the optional ONNX Runtime CUDA reference backend.
 
 ```sh
 cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
-target/release/nxrt generate ./model --prompt "Hello" --backend native --device cuda
+target/release/nxrt generate ./model --prompt "Hello" --device cuda
 ```
 
 Use `--device cuda:1` to choose device 1, or set `ONNX_GENAI_DEVICE` for the

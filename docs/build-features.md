@@ -1,14 +1,14 @@
 # Build features
 
-The default CLI and server build runs inference with native CPU execution.
-For GPU execution, choose a backend first, then build or install the provider
-that backend will use.
+The CLI and server use the native backend by default. The default build
+includes native CPU execution. For GPU execution, build or install the
+provider the selected backend will use.
 
 ## Choose a CUDA path
 
 | Path | How to enable it | Who executes the graph? |
 | --- | --- | --- |
-| Native CUDA built into the CLI or server | Build with `native-cuda` and select the native backend and a CUDA device. | nxrt's `nxrt-ep-cuda`. |
+| Native CUDA built into the CLI or server | Build with `native-cuda` and select a CUDA device with `--device cuda`. | nxrt's `nxrt-ep-cuda`. |
 | Native CUDA plugin | Load the `nxrt-ep-cuda-plugin` library through a supported native host interface. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | The same nxrt CUDA provider, delivered as a separate library. |
 | ONNX Runtime CUDA reference | Use a build with `ort-cuda`, install the GPU ONNX Runtime, and select the ORT backend and a CUDA device. | ONNX Runtime's CUDA execution provider. |
 
