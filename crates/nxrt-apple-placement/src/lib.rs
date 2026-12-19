@@ -250,6 +250,7 @@ impl HostPlacementRun for PlacementRun {
 impl Drop for PlacementRun {
     fn drop(&mut self) {
         let (compiled, calls, rows) = self.counters.snapshot();
+        let (surface_bytes, reused_surface_bytes) = self.counters.surface_bytes();
         for decision in self.counters.projection_decisions() {
             tracing::info!(
                 node = decision.node.0,
@@ -263,6 +264,8 @@ impl Drop for PlacementRun {
             compiled,
             calls,
             rows,
+            surface_bytes,
+            reused_surface_bytes,
             paired_dispatches = self.counters.paired_dispatches(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),

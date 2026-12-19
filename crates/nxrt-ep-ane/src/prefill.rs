@@ -315,8 +315,8 @@ impl MixedPrecisionProvider {
         self.direct_normalization = enabled;
         self
     }
-    /// Share compiled weights and serialized IOSurface bindings across
-    /// independently owned executors of the same immutable graph.
+    /// Share compiled weights across executors of one immutable graph.
+    /// Only paired decode needs common writable bindings.
     pub fn with_program_pool(mut self, pool: Arc<ProgramPool>) -> Self {
         self.pool = Some(pool);
         self
@@ -534,7 +534,7 @@ impl Region {
             },
         })
     }
-    fn compile(&self, shared: &SharedProgram, counters: &Counters) -> Result<Vec<Program>> {
+    fn compile(&self, shared: &SharedProgram, counters: &Counters) -> Result<Vec<Arc<Procedure>>> {
         let weights = &shared.banks;
         let tile = shared.tile;
         let decode = shared.decode;
@@ -692,12 +692,56 @@ impl Region {
                 programs.len()
             )));
         }
-        let mut slots = shared.lock_surfaces()?;
-        let mut compiled: Vec<Program> = Vec::with_capacity(programs.len());
-        for (((executable, x), ys), width) in
-            programs.into_iter().zip(feeds).zip(outputs).zip(widths)
-        {
-            let input_spec = executable.input(x).map_err(error)?;
+        programs
+            .into_iter()
+            .zip(feeds)
+            .zip(outputs)
+            .zip(widths)
+            .map(|(((executable, x), ys), width)| {
+                let input = executable.input(x).map_err(error)?.clone();
+                let outputs = ys
+                    .into_iter()
+                    .map(|y| executable.output(y).cloned().map_err(error))
+                    .collect::<Result<_>>()?;
+                Ok(Arc::new(Procedure {
+                    width,
+                    executable,
+                    input,
+                    outputs,
+                }))
+            })
+            .collect()
+    }
+}
+
+// The shared cache owns the compiled weights and port specifications.
+// Bind mutable views once per worker, outside the steady-state dispatch loop.
+struct Procedure {
+    width: usize,
+    executable: ane::Executable,
+    input: ane::TensorSpec,
+    outputs: Box<[ane::TensorSpec]>,
+}
+
+type CompiledBank = Mutex<Option<Vec<Arc<Procedure>>>>;
+
+impl SharedProgram {
+    fn bind_procedures(&self, region: &Region, counters: &Counters) -> Result<Vec<Program>> {
+        let mut bank = self
+            .compiled
+            .lock()
+            .map_err(|_| error("ANE compilation lock poisoned; reload the model"))?;
+        let procedures = match bank.as_ref() {
+            Some(procedures) => procedures,
+            None => {
+                let procedures = region.compile(self, counters)?;
+                counters.compiled.fetch_add(1, Ordering::Relaxed);
+                bank.insert(procedures)
+            }
+        };
+        let mut slots = self.lock_surfaces()?;
+        let mut compiled: Vec<Program> = Vec::with_capacity(procedures.len());
+        for procedure in procedures {
             let mut surface = |port, spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
                 let size = spec.allocation_size();
                 let key = (port, size);
@@ -721,21 +765,15 @@ impl Region {
                     Ok(storage)
                 }
             };
-            let input = surface(0, input_spec, compiled.first().map(|p| &p.input))?;
-            let outputs: Box<[_]> = ys
+            let input = surface(0, &procedure.input, compiled.first().map(|p| &p.input))?;
+            let outputs: Box<[_]> = procedure
+                .outputs
                 .iter()
                 .enumerate()
-                .map(|(i, &y)| {
-                    surface(
-                        i + 1,
-                        executable.output(y).map_err(error)?,
-                        compiled.first().map(|p| &p.outputs[i]),
-                    )
-                })
+                .map(|(i, spec)| surface(i + 1, spec, compiled.first().map(|p| &p.outputs[i])))
                 .collect::<Result<_>>()?;
             compiled.push(Program {
-                width,
-                executable,
+                procedure: procedure.clone(),
                 input,
                 outputs,
             });
@@ -956,8 +994,7 @@ fn executed_rows(rows: usize, tile: usize, decode: bool) -> usize {
 }
 
 struct Program {
-    width: usize,
-    executable: ane::Executable,
+    procedure: Arc<Procedure>,
     input: ane::TensorData,
     outputs: Box<[ane::TensorData]>,
 }
@@ -970,7 +1007,8 @@ impl Program {
         for (port, output) in ports.iter_mut().zip(&self.outputs) {
             *port = output;
         }
-        self.executable
+        self.procedure
+            .executable
             .run(&[&self.input], Some(&ports[..self.outputs.len()]), None)?;
         Ok(())
     }
@@ -1074,7 +1112,7 @@ impl ProgramPool {
         &self,
         node: nxrt_ir::NodeId,
         key: &BankKey,
-        candidate: SharedProgram,
+        mut candidate: SharedProgram,
     ) -> Result<Arc<SharedProgram>> {
         let node = match &self.aliases {
             Some(map) => *map.get(&node).ok_or_else(|| {
@@ -1095,11 +1133,18 @@ impl ProgramPool {
                 || program.tile != candidate.tile
                 || program.blockwise != candidate.blockwise
                 || program.decode != candidate.decode
+                || program.pairing.is_some() != candidate.pairing.is_some()
                 || (prior.banks != key.banks && program.banks != candidate.banks)
             {
                 return Err(error(format!(
                     "ANE sibling node {node:?} changed weights, geometry or phase policy; use a separate program pool"
                 )));
+            }
+            // Unpaired workers can run different layers concurrently. Keep
+            // their writable views local even when the executable is shared.
+            if candidate.pairing.is_none() {
+                candidate.compiled = program.compiled.clone();
+                return Ok(Arc::new(candidate));
             }
             return Ok(program.clone());
         }
@@ -1121,6 +1166,7 @@ struct LocalCache {
 type Surfaces = HashMap<(usize, usize), ane::TensorData>;
 
 struct SharedProgram {
+    compiled: Arc<CompiledBank>,
     surfaces: Option<SharedSurfaces>,
     banks: Arc<[nxrt_ir::TensorBytes]>,
     // ANE requests mutate the same input and output surfaces. Serialize each
@@ -1147,7 +1193,7 @@ impl SharedProgram {
 
 fn decode_program(bank: &Option<Vec<Program>>, width: usize) -> Result<&Program> {
     bank.as_ref()
-        .and_then(|programs| programs.iter().rev().find(|p| p.width == width))
+        .and_then(|programs| programs.iter().rev().find(|p| p.procedure.width == width))
         .ok_or_else(|| {
             error(format!(
                 "missing {width}-row ANE procedure. Reload without pairing"
@@ -1287,8 +1333,7 @@ impl Kernel for Projection {
             .map(|p| p.wait);
         let mut guard = shared.programs.lock(pairing.is_some())?;
         if guard.value.is_none() {
-            guard.value = Some(r.compile(shared, &self.counters)?);
-            self.counters.compiled.fetch_add(1, Ordering::Relaxed);
+            guard.value = Some(shared.bind_procedures(r, &self.counters)?);
         }
         if let (Some(wait), Some((norm, scale)), Some(skip)) = (pairing, normalization, skip) {
             let y = &mut outputs[0];
@@ -1378,7 +1423,7 @@ impl Kernel for Projection {
             let p = programs
                 .iter()
                 .rev()
-                .find(|p| p.width >= count)
+                .find(|p| p.procedure.width >= count)
                 .ok_or_else(|| error("missing ANE tile"))?;
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
@@ -1470,10 +1515,10 @@ impl Kernel for Projection {
                     .staged_bytes
                     .fetch_add((staged_input + staged_output) * 4, Ordering::Relaxed);
             }
-            if p.width > count {
+            if p.procedure.width > count {
                 self.counters
                     .padding_rows
-                    .fetch_add(p.width - count, Ordering::Relaxed);
+                    .fetch_add(p.procedure.width - count, Ordering::Relaxed);
             }
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
@@ -1678,25 +1723,26 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 let shared = if let Some(local) = cache.banks.get(&key) {
                     local.program.clone()
                 } else {
+                    let pairing = self
+                        .pool
+                        .as_ref()
+                        .and_then(|pool| pool.pairing.clone())
+                        .filter(|_| {
+                            self.profile.decode(&region) && self.profile.tile_rows.get() > 2
+                        });
                     let candidate = SharedProgram {
                         banks: banks.clone(),
-                        // Worker pools pipeline different banks and may rendezvous
-                        // for paired decode. Preserve their independent bindings.
-                        surfaces: self.pool.is_none().then(|| {
+                        // Paired decode writes rows from two workers into the same bank.
+                        surfaces: pairing.is_none().then(|| {
                             cache
                                 .surfaces
                                 .entry((region.k, region.output_widths().into()))
                                 .or_default()
                                 .clone()
                         }),
+                        compiled: Arc::default(),
                         programs: Default::default(),
-                        pairing: self
-                            .pool
-                            .as_ref()
-                            .and_then(|pool| pool.pairing.clone())
-                            .filter(|_| {
-                                self.profile.decode(&region) && self.profile.tile_rows.get() > 2
-                            }),
+                        pairing,
                         tile: self.profile.tile_rows.get(),
                         decode: self.profile.decode(&region),
                         blockwise: self.blockwise,
@@ -1994,9 +2040,10 @@ mod tests {
                 &key,
                 SharedProgram {
                     banks: banks.into(),
-                    surfaces: None,
+                    surfaces: pool.pairing.is_none().then(Arc::default),
+                    compiled: Arc::default(),
                     programs: Default::default(),
-                    pairing: None,
+                    pairing: pool.pairing.clone(),
                     tile,
                     blockwise,
                     decode: true,
@@ -2007,13 +2054,20 @@ mod tests {
         let first = bind(1, 128, false).unwrap();
         let bytes = std::num::NonZeroUsize::new(48).unwrap();
         let shorter = pool.prefix_view(&[(3, bytes)], &[(7, bytes)]).unwrap();
-        assert!(Arc::ptr_eq(
-            &first,
-            &bind_at(&shorter, 7, 1, 128, false).unwrap()
-        ));
+        let prefix = bind_at(&shorter, 7, 1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&first.compiled, &prefix.compiled));
         assert!(bind_at(&shorter, 7, 2, 128, false).is_err());
         assert!(bind_at(&shorter, 3, 1, 128, false).is_err());
-        assert!(Arc::ptr_eq(&first, &bind(1, 128, false).unwrap()));
+        let sibling = bind(1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&first.compiled, &sibling.compiled));
+        assert!(!Arc::ptr_eq(
+            first.surfaces.as_ref().unwrap(),
+            sibling.surfaces.as_ref().unwrap()
+        ));
+        let paired = ProgramPool::with_decode_pairing(std::num::NonZeroU16::MIN);
+        let a = bind_at(&paired, 3, 1, 128, false).unwrap();
+        let b = bind_at(&paired, 3, 1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
         assert!(bind(2, 128, false).is_err());
         assert!(bind(1, 64, false).is_err());
         assert!(bind(1, 128, true).is_err());
@@ -2045,6 +2099,77 @@ mod tests {
 
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn workers_share_compilation_and_reuse_only_their_own_ports() -> Result<()> {
+        const K: usize = 64;
+        const TILE: usize = 128;
+        let region = Region {
+            rows: TILE,
+            k: K,
+            n: K,
+            op: Operation::Linear(Format::Q8_0),
+        };
+        let pool = ProgramPool::default();
+        let worker = |value: f32| -> Result<_> {
+            let counters = Counters::default();
+            let surfaces = Arc::default();
+            let mut addresses = vec![];
+            for layer in 1..=5 {
+                // Each row projects column zero with a different layer gain.
+                let mut row = [0u8; 68];
+                row[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+                row[2] = layer as u8;
+                let banks = [nxrt_ir::TensorBytes::from(row.repeat(K))];
+                let key = BankKey::new(&region, &banks);
+                let program = pool.bind(
+                    nxrt_ir::NodeId(layer),
+                    &key,
+                    SharedProgram {
+                        banks: banks.into(),
+                        surfaces: Some(Arc::clone(&surfaces)),
+                        compiled: Arc::default(),
+                        programs: Default::default(),
+                        pairing: None,
+                        tile: TILE,
+                        blockwise: false,
+                        decode: false,
+                    },
+                )?;
+                let bound = program.bind_procedures(&region, &counters)?;
+                let _ports = program.lock_surfaces()?;
+                let full = &bound[0];
+                full.input.as_f32_slice_mut().map_err(error)?.fill(value);
+                full.run().map_err(error)?;
+                let output = &full.outputs[0];
+                assert!(
+                    output
+                        .as_f32_slice()
+                        .map_err(error)?
+                        .iter()
+                        .all(|&v| v == value * layer as f32)
+                );
+                addresses.push((
+                    full.input.base_address().as_ptr() as usize,
+                    output.base_address().as_ptr() as usize,
+                ));
+            }
+            assert!(addresses.iter().all(|a| a == &addresses[0]));
+            let bytes = 2 * TILE * K * 4;
+            assert_eq!(counters.surface_bytes(), (bytes, 4 * bytes));
+            Ok((counters.snapshot().0, addresses[0], surfaces))
+        };
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(|| worker(-2.));
+            let (a, left, _owner) = worker(1.)?;
+            let (b, right, _peer) = peer.join().unwrap()?;
+            assert_eq!(a + b, 5);
+            assert_ne!(left.0, right.0);
+            assert_ne!(left.1, right.1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_swiglu_handles_partial_tiles_and_decode() -> Result<()> {
         for blockwise in [false, true] {
             run_shared_swiglu(blockwise, false)?;
@@ -2068,6 +2193,7 @@ mod tests {
         let shared = Arc::new(SharedProgram {
             banks: vec![bank.clone(); 3].into(),
             surfaces: None,
+            compiled: Arc::default(),
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -2163,7 +2289,8 @@ mod tests {
             let both = decode_program(&guard.value, 2)?;
             solo.input.as_f32_slice_mut().map_err(error)?.fill(1.);
             both.input.as_f32_slice_mut().map_err(error)?[K..].fill(-2.);
-            both.executable
+            both.procedure
+                .executable
                 .run(&[&both.input], Some(&[&both.outputs[0]]), None)
                 .map_err(error)?;
             for (view, offset, x) in [(solo, 0, 1f32), (both, K, -2f32)] {
@@ -2263,6 +2390,7 @@ mod tests {
                 Arc::new(SharedProgram {
                     banks: Arc::new([bank.clone()]),
                     surfaces: Some(Arc::clone(&surfaces)),
+                    compiled: Arc::default(),
                     programs: Default::default(),
                     pairing: None,
                     tile,
