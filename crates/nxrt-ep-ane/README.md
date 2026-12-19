@@ -1276,9 +1276,21 @@ small["guard_prompt_weights"] = [1, 7, 1, 1]
 
 This assigns 70% of requests to the first extra prompt. Every candidate
 replays each input under the same arrival mix, so calibration time grows
-with the number of prompts. Discovery estimates region costs at the
-longest length. Each length has its own whole Drift token reference and
-latency measurements. A guard must dispatch ANE and clear the same gain
+with the number of prompts. The longest prompt determines which banks
+can be bound. For each bank, the probe estimates prefill savings at
+every length on the same optimized graph and takes the weighted mean.
+A projection left on the host at a given length contributes zero there.
+The shared residency budget counts the bank and its setup cost once.
+Decode savings retain their original per-step estimate. This pricing
+applies both to full prefill and to individual prefix cuts.
+
+On reopening a guard, the longest approved prompt determines the
+available banks. Lengths assigned to whole Drift still count toward
+request volume and contribute zero ANE savings. If a cut loses funding,
+the probe can try the next ranked plan within the validation limit.
+
+Each length has its own whole Drift token reference and latency
+measurements. A guard must dispatch ANE and clear the same gain
 and latency checks for that length. Otherwise its score uses the whole
 Drift cost there. If neither route meets the limits, the candidate fails.
 The probe ranks placements by the weighted mean of those costs plus any
