@@ -1,7 +1,15 @@
 /* Build as both ISO C and C++ against the installed-style public header. */
 #include "onnx_genai.h"
 #include <assert.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#else
 #include <pthread.h>
+#endif
+#ifdef NDEBUG
+#error "Lifecycle checks require assertions"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,18 +43,36 @@ static OgeSampler *make_sampler(Counts *counts) {
     return result;
 }
 
+#ifdef _WIN32
+static unsigned __stdcall drop_unused(void *sampler) {
+    oge_sampler_free((OgeSampler *)sampler);
+    return 0;
+}
+
+static void drop_on_thread(OgeSampler *sampler) {
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, drop_unused, sampler, 0, NULL);
+    assert(thread != NULL);
+    assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    assert(CloseHandle(thread));
+}
+#else
 static void *drop_unused(void *sampler) {
     oge_sampler_free((OgeSampler *)sampler);
     return NULL;
 }
 
+static void drop_on_thread(OgeSampler *sampler) {
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, drop_unused, sampler));
+    assert(!pthread_join(thread, NULL));
+}
+#endif
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     for (int i = 0; i < 4; i++) {
         Counts unused = {0, 0}, rejected = {0, 0}, accepted = {0, 0};
-        pthread_t thread;
-        assert(!pthread_create(&thread, NULL, drop_unused, make_sampler(&unused)));
-        assert(!pthread_join(thread, NULL));
+        drop_on_thread(make_sampler(&unused));
         assert(!unused.calls && unused.drops == 1);
         assert(!oge_engine_load(NULL) && oge_last_error());
         OgeEngine *engine = oge_engine_load(argv[1]);

@@ -9,7 +9,7 @@ import weakref
 
 
 def main(library: str) -> None:
-    api = ffi.CDLL(library)
+    api = ffi.CDLL(str(Path(library).resolve()))
     pointer = ffi.c_void_p
     api.oge_engine_load.argtypes = [ffi.c_char_p]
     api.oge_engine_load.restype = pointer
@@ -55,4 +55,13 @@ def main(library: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if os.name == "nt":
+        # CPython's default Windows stack can be too small for debug builds.
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        threading.stack_size(16 * 1024 * 1024)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(main, sys.argv[1]).result()
+    else:
+        main(sys.argv[1])

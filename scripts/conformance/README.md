@@ -1,7 +1,10 @@
 # Runtime conformance
 
-Run from the workspace root on Linux or macOS with Cargo, a C11 compiler,
-a C++17 compiler, pthreads and Python 3. The CPU suites use the checked-in
+Run from the workspace root with Cargo, Bash, Clang and Python 3. CI uses
+Linux x86-64 and ARM64, Apple Silicon macOS and Windows x64. On Windows
+use Git Bash, the MSVC Rust toolchain, Visual Studio C++ tools and LLVM
+on PATH. The drivers
+use the Windows CRT and Win32 handles on Windows and pthreads elsewhere. The CPU suites use the checked-in
 tiny model and explicitly disable the ORT reference backend.
 
 ```sh
@@ -48,7 +51,7 @@ CPU acceptance. Coordinate with other users of shared devices before running.
 ## Sanitizers
 
 The [workflow](../../.github/workflows/runtime-conformance.yml) runs both CPU
-contracts and Clang UBSan on C and C++ for relevant PRs. The scheduled and
+contracts on all four runners and Clang UBSan on Linux and macOS for relevant PRs. The scheduled and
 manual jobs separate address plus leak checking from thread checking. Rust
 nightly instruments the target and standard library. For the foreign drivers,
 Clang supplies one sanitizer runtime to the process. See the
