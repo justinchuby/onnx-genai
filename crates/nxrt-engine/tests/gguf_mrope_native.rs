@@ -364,9 +364,7 @@ fn qwen2vl_mrope_requires_declared_sections_without_changing_linear_build() {
 
 #[test]
 fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
-    use nxrt_engine::multimodal::windowed_image::{
-        WindowedImageDelimiters, WindowedImageOptions, WindowedImageSession,
-    };
+    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
     use nxrt_ep_cpu::CpuExecutionProvider;
 
     let fixture = fixture();
@@ -374,10 +372,22 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
     let projector_bytes = oracle::windowed_projector(fixture.hidden);
     let image = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
     let prefix = [1, 2, 3, 4, 5];
-    let delimiters = WindowedImageDelimiters {
-        start: "c",
-        end: "d",
+    let configs = tempfile::tempdir().unwrap();
+    let admit_config = |name, bytes: &[u8]| {
+        std::fs::write(configs.path().join(name), bytes).unwrap();
+        OpenedWeightSource::open_confined(configs.path(), name, name)
+            .unwrap()
+            .admit_and_map(Arc::new(MapFixture), || Ok(()))
+            .unwrap()
     };
+    let config = admit_config(
+        "config.json",
+        br#"{"thinker_config":{"vision_start_token_id":3,"vision_end_token_id":4}}"#,
+    );
+    let eos_config = admit_config(
+        "mispaired-config.json",
+        br#"{"thinker_config":{"vision_start_token_id":6,"vision_end_token_id":4}}"#,
+    );
     let options = WindowedImageOptions {
         build: BuildOptions {
             context_limit: Some(count(14)),
@@ -393,19 +403,17 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             let cpu = Arc::new(
                 CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
             );
-            let Err(error) = WindowedImageSession::new(
-                decoder,
-                projector,
-                options,
-                WindowedImageDelimiters {
-                    start: "a",
-                    ..delimiters
-                },
-                cpu.clone(),
-            ) else {
-                panic!("an ordinary tokenizer piece must not attest an image boundary");
+            let Err(error) =
+                WindowedImageSession::new(decoder, projector, options, &eos_config, cpu.clone())
+            else {
+                panic!("the original EOS special token cannot be an image opener");
             };
-            assert!(format!("{error:#}").contains("one original special token"));
+            let error = format!("{error:#}");
+            assert!(error.contains("image start delimiter ID 6"), "{error}");
+            assert!(
+                error.contains("collides with a different token role"),
+                "{error}"
+            );
             let mut tight = WindowedImageSession::new(
                 decoder,
                 projector,
@@ -413,7 +421,7 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
                     max_peak_kv_bytes: count(10 * 192),
                     ..options
                 },
-                delimiters,
+                &config,
                 cpu.clone(),
             )
             .unwrap();
@@ -428,13 +436,14 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             assert_eq!(tight.cursor(), MropeCursor::default());
 
             let mut session =
-                WindowedImageSession::new(decoder, projector, options, delimiters, cpu.clone())
+                WindowedImageSession::new(decoder, projector, options, &config, cpu.clone())
                     .unwrap();
             assert!(session.append_text(&[1]).is_err());
             for (ids, insertion) in [
                 (&prefix[..], 2),
                 (&[1, 2, 4, 3, 5], 3),
                 (&[3, 2, 3, 4, 5], 3),
+                (&[1, 2, 6, 4, 5], 3),
             ] {
                 let Err(error) = session.prefill_image(ids, insertion, image) else {
                     panic!("wrong, swapped, or repeated image delimiters must not be admitted");
@@ -476,6 +485,18 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             assert!(error.contains("requests 4800 bytes"), "{error}");
             assert!(error.contains("11 committed and 14 replacement"), "{error}");
             assert!(error.contains("4608-byte Host KV limit"), "{error}");
+            for id in [3, 4] {
+                let Err(error) = session.append_text(&[6, id]) else {
+                    panic!("text-only continuation must reject the image delimiter {id}");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("reserved image delimiter ID {id}")),
+                    "{error}"
+                );
+                assert_eq!(session.cursor(), first.cursor);
+            }
             assert!(session.prefill_image(&prefix, 3, image).is_err());
             assert_eq!(session.cursor(), first.cursor);
             let next = session.append_text(&[6, 1]).unwrap();
@@ -486,7 +507,7 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             );
 
             let mut one_shot =
-                WindowedImageSession::new(decoder, projector, options, delimiters, cpu).unwrap();
+                WindowedImageSession::new(decoder, projector, options, &config, cpu).unwrap();
             let all = one_shot
                 .prefill_image(&[1, 2, 3, 4, 5, 6, 1], 3, image)
                 .unwrap();

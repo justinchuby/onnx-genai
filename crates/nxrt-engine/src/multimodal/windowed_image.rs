@@ -10,30 +10,22 @@ use anyhow::{Context, ensure};
 use nxrt_ep_api::{ExecutionProvider, resources::ExecutionResources};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
-use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OnnxLoadLimits};
+use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile, OnnxLoadLimits};
 use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     gguf::{
-        self, BuildOptions,
+        self, BuildOptions, CompanionModelConfig,
         clip::{self, ImageInterpolation, ResolvedWindowedVision},
     },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
-use nxrt_model_io::{TokenizationOptions, Tokenizer, TokenizerAsset};
+use nxrt_model_io::{TokenizationOptions, TokenizerAsset, tokenizer_asset::PreparedGgufTokenizer};
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
 const LOGITS_INDEX: &str = "logits_indices";
-
-/// Model-authored special-token spellings flanking the image features.
-/// These come from the image prompt contract, not the request text.
-#[derive(Clone, Copy, Debug)]
-pub struct WindowedImageDelimiters<'a> {
-    pub start: &'a str,
-    pub end: &'a str,
-}
 
 #[derive(Clone, Copy)]
 struct ImageDelimiterIds {
@@ -42,33 +34,59 @@ struct ImageDelimiterIds {
 }
 
 impl ImageDelimiterIds {
-    fn resolve(model: &Tokenizer, delimiters: WindowedImageDelimiters<'_>) -> anyhow::Result<Self> {
-        let token = |role: &str, spelling: &str| -> anyhow::Result<i64> {
-            let id = model.token_id(spelling).with_context(|| {
+    fn resolve(
+        config: &CompanionModelConfig,
+        model: &PreparedGgufTokenizer,
+    ) -> anyhow::Result<Self> {
+        let (start, end) = config.vision_delimiter_ids()?;
+        let token = |role: &str, id: u32| -> anyhow::Result<i64> {
+            let facts = &model.facts;
+            ensure!(
+                !facts.eos_token_id.contains(&id)
+                    && [
+                        facts.bos_token_id,
+                        facts.eot_token_id,
+                        facts.sep_token_id,
+                        facts.pad_token_id,
+                        facts.decoder_start_token_id,
+                        facts.image_token_id,
+                        facts.audio_token_id,
+                        facts.video_token_id,
+                    ]
+                    .into_iter()
+                    .all(|reserved| reserved != Some(id)),
+                "configured image {role} delimiter ID {id} from {:?} collides with a different token role in the decoder tokenizer; select the matching original configuration",
+                config.origin()
+            );
+            let tokenizer = &model.tokenizer;
+            let spelling = tokenizer.inner().id_to_token(id).with_context(|| {
                 format!(
-                    "image {role} delimiter {spelling:?} is absent from the decoder tokenizer; use the spellings from the original image prompt contract"
+                    "configured image {role} delimiter ID {id} from {:?} is absent from the decoder tokenizer; select the matching original configuration",
+                    config.origin()
                 )
             })?;
             ensure!(
-                model.inner().is_special_token(spelling)
-                    && model.encode_with_options(
-                        spelling,
+                tokenizer.inner().is_special_token(&spelling)
+                    && tokenizer.encode_with_options(
+                        &spelling,
                         TokenizationOptions {
                             add_special: false,
                             parse_special: true,
                         },
                     )? == [id],
-                "image {role} delimiter {spelling:?} (ID {id}) must be emitted as one original special token; use the matching image prompt contract"
+                "configured image {role} delimiter {spelling:?} (ID {id}) from {:?} must be emitted as one original special token; select the matching original configuration",
+                config.origin()
             );
             Ok(i64::from(id))
         };
-        let start = token("start", delimiters.start)?;
-        let end = token("end", delimiters.end)?;
-        ensure!(
-            start != end,
-            "image start and end delimiters both select token ID {start}; declare distinct image delimiter tokens"
-        );
-        Ok(Self { start, end })
+        Ok(Self {
+            start: token("start", start)?,
+            end: token("end", end)?,
+        })
+    }
+
+    fn contains(self, id: i64) -> bool {
+        id == self.start || id == self.end
     }
 
     fn check_span(self, before: &[i64], after: &[i64]) -> anyhow::Result<()> {
@@ -78,7 +96,7 @@ impl ImageDelimiterIds {
                 && before[..before.len() - 1]
                     .iter()
                     .chain(&after[1..])
-                    .all(|id| *id != self.start && *id != self.end),
+                    .all(|&id| !self.contains(id)),
             "image boundary at lexical row {} requires exactly one start/end pair (IDs {} and {}) immediately around the feature insertion; render one image without literal media delimiters elsewhere",
             before.len(),
             self.start,
@@ -150,11 +168,13 @@ struct CacheSlot {
 }
 
 impl WindowedImageSession {
+    /// `prompt_config` is the admitted original model configuration selected
+    /// with the decoder. Requests cannot supply or override its image roles.
     pub fn new(
         decoder: &AdmittedGgufGroup<'_>,
         projector: &AdmittedGgufGroup<'_>,
         options: WindowedImageOptions,
-        delimiters: WindowedImageDelimiters<'_>,
+        prompt_config: &AdmittedWeightSource,
         cpu: Arc<CpuExecutionProvider>,
     ) -> anyhow::Result<Self> {
         ensure!(
@@ -187,11 +207,17 @@ impl WindowedImageSession {
                 TokenizerArtifactFormat::GgufVocabulary
             },
         };
-        let delimiters =
-            ImageDelimiterIds::resolve(&asset.load_from_gguf_source(source)?.tokenizer, delimiters)
-                .context(
-                    "attest the windowed image boundary against the admitted decoder tokenizer",
-                )?;
+        prompt_config.verify_unchanged()?;
+        let config = CompanionModelConfig::parse(
+            prompt_config.bytes(),
+            prompt_config.source().logical_label(),
+            crate::GgufImportPolicy::default().metadata_bytes.get(),
+        )?;
+        let delimiters = ImageDelimiterIds::resolve(&config, &asset.load_from_gguf_source(source)?)
+            .context(
+                "bind model-declared vision delimiter roles to the admitted decoder tokenizer",
+            )?;
+        prompt_config.verify_unchanged()?;
         let built = gguf::build_mrope_with_logits_indices(decoder, options.build, LOGITS_INDEX)
             .context("build the opt-in MRoPE image decoder")?;
         ensure!(
@@ -316,7 +342,7 @@ impl WindowedImageSession {
     /// Prefill one still image between pretokenized text chunks. Include the
     /// actual model start/end image delimiters in `ids` immediately before
     /// and after `insert_at`. This API validates that boundary, never searches
-    /// for an insertion point or replaces a sentinel.
+    /// for an insertion point or attests how the caller rendered the prompt.
     pub fn prefill_image(
         &mut self,
         ids: &[i64],
@@ -390,13 +416,22 @@ impl WindowedImageSession {
         );
         let past_rows = self.cursor.kv_rows();
         self.preparation.validate_ids(ids, past_rows)?;
+        if let Some((index, id)) = ids
+            .iter()
+            .enumerate()
+            .find(|&(_, &id)| self.preparation.delimiters.contains(id))
+        {
+            anyhow::bail!(
+                "text continuation token {index} contains reserved image delimiter ID {id}; append text without image delimiters or start a new image request"
+            );
+        }
         let count = NonZeroUsize::new(ids.len())
             .context("text continuation needs at least one lexical token")?;
-        let positions = self
-            .cursor
-            .append(&[MropeSpan::Text(count)], self.preparation.budget)?;
-        self.preparation
-            .admit_kv_peak(past_rows, positions.continuation().kv_rows())?;
+        let positions = self.cursor.append_with_admission(
+            &[MropeSpan::Text(count)],
+            self.preparation.budget,
+            |rows| self.preparation.admit_kv_peak(past_rows, rows),
+        )?;
         let empty = Tensor::zeros(DataType::Float32, vec![0, self.width])?;
         self.run_append(ids, 0, &empty, 0, positions)
     }
@@ -519,15 +554,15 @@ impl WindowedImagePreparation {
             max,
         )
         .context("plan the encoded still image before decoding")?;
-        let positions = MropeCursor::default().append(
+        let positions = MropeCursor::default().append_with_admission(
             &[
                 MropeSpan::Text(NonZeroUsize::new(before.len()).expect("checked nonempty prefix")),
                 MropeSpan::StillImage(image.grid()),
                 MropeSpan::Text(NonZeroUsize::new(after.len()).expect("checked nonempty suffix")),
             ],
             self.budget,
+            |rows| self.admit_kv_peak(retained_rows, rows),
         )?;
-        self.admit_kv_peak(retained_rows, positions.continuation().kv_rows())?;
         Ok(PreparedWindowedImage {
             ids,
             insert_at,

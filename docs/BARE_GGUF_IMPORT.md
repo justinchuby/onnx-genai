@@ -109,17 +109,21 @@ this opt-in graph does not enable multimodal serving.
 For an explicit Native CPU image request, `WindowedImageSession` pairs
 admitted decoder and projector sources. It accepts one encoded still-image
 prefill with caller-tokenized text and its image delimiters, then text-only
-appends. Supply the original prompt's two delimiter spellings when constructing
-the session. Both must resolve to distinct single special tokens in the
-admitted decoder tokenizer, and the tokenized prefill must contain one pair
-immediately around the declared insertion. The same byte-bound image plan
+appends. Supply the admitted original decoder configuration at construction.
+It must declare `vision_start_token_id` and `vision_end_token_id` together in
+the decoder root or in `thinker_config`. Both must identify distinct single
+special tokens in the admitted decoder tokenizer. The tokenized prefill must
+contain one pair immediately around the declared insertion; text-only appends
+must not contain either delimiter. This validates token placement, not how the
+caller rendered the prompt. The same byte-bound image plan
 supplies the projected row count and rotary coordinates. The session returns
 last-row logits and keeps physical KV rows separate from rotary continuation.
 Set `WindowedImageOptions::max_peak_kv_bytes`
 to cap the combined Host payload of committed and replacement K/V tensors.
-Requests exceeding that cap are rejected before pixel decoding or append
-execution, independently of the physical context limit. The cap is not a
-memory reservation and does not include weights, activations, or workspace.
+Requests exceeding that cap are rejected before allocating the position tape,
+decoding pixels, or executing an append, independently of the physical context
+limit. The cap is not a memory reservation and does not include weights,
+activations, or workspace.
 This API is not a CLI or HTTP serving route and does not admit audio or mixed
 media.
 

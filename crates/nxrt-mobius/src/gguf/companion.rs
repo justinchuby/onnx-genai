@@ -126,6 +126,50 @@ impl CompanionModelConfig {
     pub fn origin(&self) -> &str {
         &self.origin
     }
+
+    /// Resolve the image boundary roles declared by the original decoder
+    /// configuration. An enclosing model may place the decoder in
+    /// `thinker_config`; another component's delimiter fields are not evidence.
+    pub fn vision_delimiter_ids(&self) -> Result<(u32, u32)> {
+        let invalid = |why: &str| {
+            MobiusError::InvalidArgument(format!(
+                "companion model configuration {:?}: {why}; select the original decoder configuration with one complete vision delimiter declaration",
+                self.origin
+            ))
+        };
+        let start = "vision_start_token_id";
+        let end = "vision_end_token_id";
+        let (decoder, location) = match self.object.get("thinker_config") {
+            Some(thinker) => {
+                if self.object.contains_key(start) || self.object.contains_key(end) {
+                    return Err(invalid(
+                        "vision delimiter roles are ambiguous between root and thinker_config",
+                    ));
+                }
+                (
+                    thinker
+                        .as_object()
+                        .ok_or_else(|| invalid("thinker_config must be an object"))?,
+                    "thinker_config",
+                )
+            }
+            None => (&self.object, "root decoder"),
+        };
+        let read = |key| {
+            decoder
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| invalid(&format!("{location}.{key} must declare a UINT32 token ID")))
+        };
+        let (start, end) = (read(start)?, read(end)?);
+        if start == end {
+            return Err(invalid(&format!(
+                "both vision delimiter roles refer to token ID {start}"
+            )));
+        }
+        Ok((start, end))
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -163,5 +207,38 @@ mod tests {
         }
         assert!(CompanionModelConfig::parse(b"{}", "source", 1).is_err());
         assert!(CompanionModelConfig::parse(b"{}", "", 100).is_err());
+    }
+
+    #[test]
+    fn vision_delimiters_require_one_complete_decoder_declaration() {
+        let ids = |source| {
+            CompanionModelConfig::parse(source, "original/config.json", 4096)?
+                .vision_delimiter_ids()
+        };
+        assert_eq!(
+            ids(br#"{"thinker_config":{"vision_start_token_id":3,"vision_end_token_id":4},"talker_config":{"vision_start_token_id":5,"vision_end_token_id":6}}"#).unwrap(),
+            (3, 4)
+        );
+        assert_eq!(
+            ids(br#"{"vision_start_token_id":3,"vision_end_token_id":4}"#).unwrap(),
+            (3, 4)
+        );
+        for (source, error) in [
+            (
+                br#"{"thinker_config":{},"talker_config":{"vision_start_token_id":3,"vision_end_token_id":4}}"#.as_slice(),
+                "thinker_config.vision_start_token_id",
+            ),
+            (
+                br#"{"vision_start_token_id":8,"thinker_config":{"vision_start_token_id":3,"vision_end_token_id":4}}"#,
+                "ambiguous",
+            ),
+            (br#"{"vision_start_token_id":3}"#, "vision_end_token_id"),
+            (
+                br#"{"vision_start_token_id":3,"vision_end_token_id":3}"#,
+                "both vision delimiter roles refer to token ID 3",
+            ),
+        ] {
+            assert!(ids(source).unwrap_err().to_string().contains(error));
+        }
     }
 }
