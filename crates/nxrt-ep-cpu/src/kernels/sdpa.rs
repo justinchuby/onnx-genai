@@ -860,17 +860,27 @@ pub fn combine_decode_partials(
 
 #[inline]
 fn softmax_in_place(scores: &mut [f32], exp: SoftmaxExp) {
-    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Fixed-capacity and causal masks often leave a long -inf suffix.
+    // Locate it after all bias and mask operations so holes, finite fills
+    // and NaNs still take part in the original reduction, in order.
+    let end = scores
+        .iter()
+        .rposition(|&x| x != f32::NEG_INFINITY)
+        .map_or(0, |i| i + 1);
+    let (active, masked) = scores.split_at_mut(end);
+    masked.fill(0.0);
+    let max = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if max == f32::NEG_INFINITY {
-        scores.fill(0.0);
+        active.fill(0.0);
         return;
     }
     let mut sum = 0.0f32;
-    for score in scores.iter_mut() {
+    for score in active {
         let e = exp.exp(*score - max);
         *score = e;
         sum += e;
     }
+    // Normalize the entire row: a NaN denominator must reach the suffix too.
     let inv = 1.0 / sum;
     for score in scores.iter_mut() {
         *score *= inv;
@@ -1722,6 +1732,38 @@ fn sdpa_f32_accelerate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_softmax_matches_full_row_reduction() {
+        const OFF: f32 = f32::NEG_INFINITY;
+        for exp in [SoftmaxExp::F32, SoftmaxExp::F64Intermediate] {
+            for prefix in [
+                &[][..],
+                &[OFF, OFF],
+                &[0.0, -0.0, -13.5, OFF, 2.0, -1.0, f32::MIN],
+                &[OFF, f32::NAN],
+                &[0.5, f32::NAN, -1.0],
+                &[f32::INFINITY, OFF, 1.0],
+            ] {
+                for tail in [0, 1, 3, 16, 513] {
+                    let mut row = prefix.to_vec();
+                    row.resize(row.len() + tail, OFF);
+                    let max = row.iter().copied().fold(OFF, f32::max);
+                    let weights: Vec<_> = row.iter().map(|&x| exp.exp(x - max)).collect();
+                    let inv = 1.0 / weights.iter().sum::<f32>();
+                    softmax_in_place(&mut row, exp);
+                    for (actual, weight) in row.into_iter().zip(weights) {
+                        let expected = if max == OFF { 0.0 } else { weight * inv };
+                        assert!(
+                            (expected.is_nan() && actual.is_nan())
+                                || actual.to_bits() == expected.to_bits(),
+                            "{prefix:?} + {tail} masked, {exp:?}: {actual} != {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// `sdpa_decode_group` must be a pure loop-nesting inversion of
     /// `sdpa_decode_row`: same operations, same order, per query head. Anything
