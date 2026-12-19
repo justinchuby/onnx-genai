@@ -297,19 +297,21 @@ pub struct WindowedImageInput<'a> {
     pub insert_at: usize,
 }
 
-/// The request does not fit the configured windowed-image Host KV ceiling.
+/// The request does not fit the configured windowed-image KV ceiling.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "windowed CPU worker cache peak requests {requested} bytes including {retained_host_bytes} retained Host rollback bytes, exceeding its {limit}-byte Host KV limit; shorten the prompt or output, or use a smaller image"
+    "windowed image worker cache peak requests {requested} bytes including {retained_host_bytes} retained Host rollback bytes, exceeding its {limit}-byte {tier:?} KV limit; shorten the prompt or output, or use a smaller image"
 )]
 pub struct WindowedImageKvLimitExceeded {
     requested: u64,
     retained_host_bytes: u64,
     limit: NonZeroUsize,
+    tier: nxrt_memory_api::Tier,
 }
 
 pub(crate) struct WindowedImageWorker {
     preparation: WindowedImagePreparation,
+    kv_tier: nxrt_memory_api::Tier,
     weights: Vec<KeyedWeightFile>,
     width: usize,
     load_limits: OnnxLoadLimits,
@@ -579,6 +581,10 @@ impl WindowedImagePreparation {
 }
 
 impl WindowedImageWorker {
+    pub(crate) fn kv_tier(&self) -> nxrt_memory_api::Tier {
+        self.kv_tier
+    }
+
     pub(crate) fn max_peak_kv_bytes(&self) -> NonZeroUsize {
         self.preparation.max_peak_kv_bytes
     }
@@ -586,6 +592,7 @@ impl WindowedImageWorker {
     pub(crate) fn new(
         projector: &AdmittedGgufGroup<'_>,
         options: WindowedImageOptions,
+        kv_tier: nxrt_memory_api::Tier,
         delimiters: ImagePromptTokens,
         built: &gguf::BuiltModel,
     ) -> anyhow::Result<Self> {
@@ -593,6 +600,7 @@ impl WindowedImageWorker {
         let (preparation, _) = WindowedImagePreparation::new(vision, delimiters, options, built)?;
         Ok(Self {
             preparation,
+            kv_tier,
             weights: projector.keyed_files(),
             width: built.input_embedding.logical_shape[1],
             load_limits: options.load_limits,
@@ -708,6 +716,7 @@ impl WindowedImageWorker {
                     requested,
                     retained_host_bytes,
                     limit,
+                    tier: self.kv_tier,
                 }
                 .into());
             }

@@ -84,6 +84,13 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 
 use crate::native_model_source::NativeModelSource;
 
+/// An explicit decoder contract, independent of global runtime defaults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderLoadPolicy {
+    Configured,
+    StrictEagerCuda,
+}
+
 #[derive(Clone)]
 pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
@@ -400,9 +407,46 @@ impl NativeDecodeSession {
         options: NativeDecodeLoadOptions<'_>,
         placement: Option<&dyn HostPlacement>,
     ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            placement,
+            DecoderLoadPolicy::Configured,
+        )
+    }
+
+    pub(crate) fn load_strict_eager_cuda(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+    ) -> anyhow::Result<Self> {
+        Self::load_placed_with_policy(
+            source,
+            device,
+            options,
+            None,
+            DecoderLoadPolicy::StrictEagerCuda,
+        )
+    }
+
+    fn load_placed_with_policy(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+        placement: Option<&dyn HostPlacement>,
+        policy: DecoderLoadPolicy,
+    ) -> anyhow::Result<Self> {
+        let strict_eager_cuda = policy == DecoderLoadPolicy::StrictEagerCuda;
+        anyhow::ensure!(
+            !strict_eager_cuda
+                || (matches!(&device, NativeDecodeDevice::Cuda { .. }) && placement.is_none()),
+            "strict eager CUDA decoding requires a Native CUDA device without Host placement"
+        );
         #[cfg(feature = "native-cuda")]
-        let cuda_owner_recipe =
-            matches!(&device, NativeDecodeDevice::Cuda { .. }).then(|| CudaOwnerLoadRecipe {
+        let cuda_owner_recipe = (matches!(&device, NativeDecodeDevice::Cuda { .. })
+            && !strict_eager_cuda)
+            .then(|| CudaOwnerLoadRecipe {
                 device: device.clone(),
                 limits: *options.onnx_load_limits,
                 state_scope: options.state_scope.clone(),
@@ -510,7 +554,9 @@ impl NativeDecodeSession {
                 .context("initialize session CPU execution provider and fallback resources")?,
         );
         let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = host.clone();
-        builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
+        if !strict_eager_cuda {
+            builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
+        }
 
         let (cpu, placement_run) = if let Some(policy) = placement {
             anyhow::ensure!(
@@ -618,7 +664,12 @@ impl NativeDecodeSession {
             plugin_ep = Some(Arc::clone(&ep_arc));
             builder = builder.execution_provider(ep_arc);
         }
-        builder = builder.runtime_policy(crate::native_decode_device::session_runtime_policy());
+        let runtime_policy = crate::native_decode_device::session_runtime_policy();
+        builder = builder.runtime_policy(if strict_eager_cuda {
+            runtime_policy.with_require_cuda(true)
+        } else {
+            runtime_policy
+        });
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
             (
                 builder.build().context("load native decoder model")?,
@@ -641,7 +692,7 @@ impl NativeDecodeSession {
             NativeDecodeCudaOptions {
                 kv_max_len: None,
                 metadata_max_len: options.metadata_max_len,
-                graph_capture: None,
+                graph_capture: strict_eager_cuda.then_some(false),
                 weight_offload_enabled: {
                     #[cfg(feature = "native-cuda")]
                     {

@@ -162,6 +162,21 @@ Use a separate ordinary decoder for text-only serving. Responses and Messages
 endpoints do not admit this opt-in image path, nor does it admit audio, mixed
 media, persistent sessions, slots, or CUDA.
 
+The separate Engine-only `GgufImportPolicy::windowed_cuda_image_max_peak_kv_bytes`
+opt-in requires an explicit single-sequence Native CUDA device with governed,
+on-demand Device allocation. Bind the original decoder template and image with
+`PreparedModel::prepare_windowed_chat_prompt` and call
+`Engine::generate_prepared_windowed_cuda` on a dedicated empty Engine. The
+projector and embedding/position producer run on Host; only the decoder runs
+on CUDA, through eager routed inputs without CPU decoder fallback. A request
+retires its logical KV owner on success or failure instead of publishing a
+reusable cache. The worker also enforces the loaded decoder's hard physical
+context before projection and shortens the output budget to the remaining
+context. The byte ceiling bounds the logical KV payload; the Device
+governor separately accounts for actual allocations, including reusable
+physical capacity. This opt-in does not enable CUDA image HTTP, capture,
+speculation, audio, mixed media, or named continuation.
+
 ## Resources
 
 ```sh

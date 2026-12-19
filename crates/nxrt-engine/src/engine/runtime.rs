@@ -505,6 +505,7 @@ impl Engine {
             ._prepared_model
             .as_ref()
             .and_then(|prepared| prepared.windowed_image_worker())
+            .filter(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
             .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
         let image = image.map(|input| worker.plan_image(input)).transpose()?;
         let cache = if image.is_some() {
@@ -528,12 +529,7 @@ impl Engine {
         admission: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        anyhow::ensure!(
-            self._prepared_model
-                .as_ref()
-                .is_some_and(|model| Arc::ptr_eq(model, &image.model)),
-            "prepared windowed chat image belongs to a different loaded model; prepare the image with this worker's model"
-        );
+        self.worker_for_prepared_windowed_image(&image)?;
         self.generate_windowed_cpu_inner(
             GenerateRequest {
                 prompt: GeneratePrompt::TokenIds(image.tokens),
@@ -545,6 +541,87 @@ impl Engine {
             admission,
             callback,
         )
+    }
+
+    /// Execute a model-bound image on a dedicated strict eager Native CUDA
+    /// decoder. The CPU produces embeddings and positions for the existing
+    /// eager input bridge; the Device allocator governs KV. No reusable state
+    /// from this request survives success or abort.
+    #[cfg(feature = "native-cuda")]
+    pub fn generate_prepared_windowed_cuda(
+        &mut self,
+        image: crate::multimodal::windowed_image::PreparedWindowedChatImage,
+        mut options: GenerateOptions,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let worker = self.worker_for_prepared_windowed_image(&image)?;
+        anyhow::ensure!(
+            worker.kv_tier() == nxrt_memory_api::Tier::Device,
+            "disposable windowed CUDA image generation requires windowed_cuda_image_max_peak_kv_bytes on the admitted CUDA decoder"
+        );
+        options.validate()?;
+        self.validate_adapter_request(&options)?;
+        anyhow::ensure!(
+            matches!(options.speculative_mode, None | Some(SpeculativeMode::None))
+                && options.num_speculative_tokens.is_none(),
+            "disposable windowed CUDA image generation does not support speculation; disable speculative_mode and omit num_speculative_tokens"
+        );
+        let native = self
+            .native_session
+            .as_ref()
+            .context("missing governed windowed CUDA decoder")?;
+        anyhow::ensure!(
+            self.native_sessions.is_empty()
+                && self.native_default_session.is_none()
+                && self.native_active_session.is_none()
+                && native.current_len() == 0,
+            "disposable windowed CUDA image generation cannot replace an existing decoder owner; close named sessions or use a dedicated empty Engine"
+        );
+        let hard_max = native.cuda_hard_kv_len().context(
+            "governed windowed CUDA decoder has no loaded physical KV limit; reload the model on Native CUDA",
+        )?;
+        let maximum = options
+            .max_context
+            .map_or(hard_max, |requested| requested.min(hard_max));
+        if image.prompt_rows() >= maximum {
+            return Err(crate::ContextLimitError::ExceededPrompt {
+                maximum,
+                prompt_tokens: image.prompt_rows(),
+            }
+            .into());
+        }
+        // The worker clamps output to the remaining context, then the
+        // existing scheduler admits it once before projection.
+        options.max_context = Some(maximum);
+        let bound = worker.plan(image.tokens, options, Some(image.input), 0, control)?;
+        let owner = self.create_native_session_state()?;
+        let result = self.generate_bound_windowed_image(
+            bound,
+            NativePipelineCache::MediaDevice(owner),
+            None,
+            None,
+        );
+        let retirement = self.close_session(owner).context(
+            "retire disposable windowed CUDA image owner; reload the Engine if retirement fails",
+        );
+        match (result, retirement) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(retirement)) => Err(error.context(format!("{retirement:#}"))),
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn worker_for_prepared_windowed_image(
+        &self,
+        image: &crate::multimodal::windowed_image::PreparedWindowedChatImage,
+    ) -> anyhow::Result<&crate::multimodal::windowed_image::WindowedImageWorker> {
+        self._prepared_model
+            .as_ref()
+            .filter(|model| Arc::ptr_eq(model, &image.model))
+            .and_then(|model| model.windowed_image_worker())
+            .context("prepared windowed chat image belongs to a different loaded model; prepare the image with this worker's model")
     }
 
     #[cfg(feature = "native-backend")]
@@ -562,6 +639,7 @@ impl Engine {
             ._prepared_model
             .as_ref()
             .and_then(|prepared| prepared.windowed_image_worker())
+            .filter(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
             .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
         request.options.validate()?;
         self.validate_adapter_request(&request.options)?;
@@ -591,11 +669,11 @@ impl Engine {
         );
         let retained = native.past_snapshot_bytes()?;
         let bound = worker.plan(tokens, request.options, image, retained, control)?;
-        self.generate_bound_windowed_cpu(bound, cache, admission, callback)
+        self.generate_bound_windowed_image(bound, cache, admission, callback)
     }
 
     #[cfg(feature = "native-backend")]
-    fn generate_bound_windowed_cpu(
+    fn generate_bound_windowed_image(
         &mut self,
         bound: crate::multimodal::windowed_image::BoundWindowedTurn<'_>,
         cache: NativePipelineCache,

@@ -486,7 +486,8 @@ impl PreparedModel {
     /// Whether this model was explicitly prepared for the Native CPU still-image worker.
     #[cfg(feature = "native-backend")]
     pub fn has_windowed_image_worker(&self) -> bool {
-        self.windowed_image_worker().is_some()
+        self.windowed_image_worker()
+            .is_some_and(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
     }
 
     /// Validate the decoder's actual reserved image roles and the lower bound
@@ -568,13 +569,37 @@ impl PreparedModel {
         config: &EngineConfig,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<()> {
+        let windowed_peak_kv_bytes = config.gguf_import.windowed_image_peak_kv_bytes()?;
+        #[cfg(not(feature = "native-cuda"))]
         ensure!(
-            self.is_imported()
-                || config
-                    .gguf_import
-                    .windowed_image_max_peak_kv_bytes
-                    .is_none(),
-            "windowed CPU image worker requires a prepared original GGUF decoder and its mmproj; the selected package has no such worker"
+            config
+                .gguf_import
+                .windowed_cuda_image_max_peak_kv_bytes
+                .is_none(),
+            "disposable windowed CUDA image generation requires a build with native-cuda; select the Native CPU worker or rebuild with native-cuda"
+        );
+        #[cfg(feature = "native-cuda")]
+        if config
+            .gguf_import
+            .windowed_cuda_image_max_peak_kv_bytes
+            .is_some()
+        {
+            ensure!(
+                config.native_shared_kv_axes.is_none()
+                    && config.host_placement.is_none()
+                    && config.host_prefill.is_none()
+                    && config.fixed_pipeline.is_none()
+                    && config.startup_lora.is_empty()
+                    && config.draft_model.is_none()
+                    && matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                    && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null)
+                    && crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+                "disposable windowed CUDA images require a dedicated single-sequence decoder without shared KV, split placement, adapters, speculation, or an external KV connector"
+            );
+        }
+        ensure!(
+            self.is_imported() || windowed_peak_kv_bytes.is_none(),
+            "windowed image worker requires a prepared original GGUF decoder and its mmproj; the selected package has no such worker"
         );
         ensure!(
             self.is_imported() || !config.gguf_import.has_source_configs(),
@@ -668,7 +693,14 @@ impl PreparedModel {
                             .windowed_image
                             .as_ref()
                             .map(|worker| worker.max_peak_kv_bytes())
-                            == config.gguf_import.windowed_image_max_peak_kv_bytes,
+                            == windowed_peak_kv_bytes
+                        && imported.windowed_image.as_ref().is_none_or(|worker| {
+                            (worker.kv_tier() == nxrt_memory_api::Tier::Device)
+                                == config
+                                    .gguf_import
+                                    .windowed_cuda_image_max_peak_kv_bytes
+                                    .is_some()
+                        }),
                     "prepared GGUF KV storage, attention layout or windowed image policy differs from the load policy; prepare a fresh capability for the new graph or limit"
                 );
             }
@@ -943,18 +975,30 @@ impl PreparedImport {
         let mapping = planning.mapping_admission();
         let policy = &config.gguf_import;
         let selection_mmproj = config.mmproj.as_ref();
-        let windowed_peak_kv_bytes = policy.windowed_image_max_peak_kv_bytes;
+        let windowed_peak_kv_bytes = policy.windowed_image_peak_kv_bytes()?;
+        let windowed_cuda = policy.windowed_cuda_image_max_peak_kv_bytes.is_some();
         if windowed_peak_kv_bytes.is_some() {
             ensure!(
-                device == crate::NativeDecodeDevice::Cpu
-                    && selection_mmproj.is_some()
+                selection_mmproj.is_some()
                     && policy.kv_storage == super::ImportedKvStorage::Float32
                     && !policy.fixed_attention
                     && !policy.has_source_configs()
                     && config.native_decode_batch.unwrap_or(1) == 1
                     && matches!(config.speculative_mode, crate::SpeculativeMode::None)
                     && config.draft_model.is_none(),
-                "windowed image worker requires Native CPU, one sequence, Float32 append KV, the original decoder and its mmproj, and no extra source configuration or speculation"
+                "windowed image worker requires one sequence, Float32 append KV, the original decoder and its mmproj, and no extra source configuration or speculation"
+            );
+            ensure!(
+                if windowed_cuda {
+                    matches!(
+                        config.native_device.as_ref(),
+                        Some(crate::NativeDecodeDevice::Cuda { .. })
+                    ) && crate::config::resolve_native_decode_batch(config.native_decode_batch)?
+                        == 1
+                } else {
+                    device == crate::NativeDecodeDevice::Cpu
+                },
+                "windowed Host KV requires Native CPU; disposable windowed Device KV requires an explicit single-sequence Native CUDA device"
             );
         }
         if selection_mmproj.is_some() {
@@ -1688,6 +1732,11 @@ impl PreparedImport {
                         )
                         .expect("positive media byte ceiling"),
                         max_peak_kv_bytes,
+                    },
+                    if windowed_cuda {
+                        nxrt_memory_api::Tier::Device
+                    } else {
+                        nxrt_memory_api::Tier::Host
                     },
                     windowed_delimiters
                         .context("windowed worker lost its decoder-owned delimiters")?,
