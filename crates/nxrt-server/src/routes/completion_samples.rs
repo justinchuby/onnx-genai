@@ -176,6 +176,32 @@ pub(super) async fn serve(
     // finish before resolving a possibly unloaded model into an actual owner.
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let _model_lease = handle.acquire_lease();
+    #[cfg(feature = "native-backend")]
+    if matches!(endpoint, Endpoint::Chat)
+        && handle
+            .prepared_model
+            .as_ref()
+            .is_some_and(|model| model.has_windowed_image_worker())
+        && let Some(messages) = body.get("messages")
+    {
+        let messages: Vec<ChatMessage> =
+            serde_path_to_error::deserialize(messages).map_err(|error| {
+                ApiError::invalid_request(format!(
+                    "invalid chat messages: {error}; check message roles and content parts"
+                ))
+            })?;
+        if messages
+            .iter()
+            .filter_map(|message| message.content.as_ref())
+            .flat_map(ChatMessageContent::image_urls)
+            .next()
+            .is_some()
+        {
+            return Err(ApiError::invalid_request(
+                "windowed CPU image chat supports one completion per request; set n or n_cmpl to 1",
+            ));
+        }
+    }
     // Resolve mutable adapter defaults once. Explicit caller values still pass
     // through the original selection validator in each actual transaction.
     if !body.contains_key("lora")

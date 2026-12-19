@@ -197,7 +197,7 @@ pub(crate) async fn audio_transcriptions(
             None,
             request,
             nxrt_engine::ToolCallPolicy::Disabled,
-            Some(input),
+            Some(crate::driver::GenerationMedia::Tensors(input)),
             crate::driver::GenerationDelivery::from_stream(stream),
             None,
         )

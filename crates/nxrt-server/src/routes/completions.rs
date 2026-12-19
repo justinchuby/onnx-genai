@@ -774,7 +774,7 @@ pub(super) async fn chat_completions_prepared(
 
 struct PreparedChatInput {
     prepared: PreparedGenerateRequest,
-    pipeline_input: Option<MultimodalInput>,
+    pipeline_input: Option<crate::driver::GenerationMedia>,
 }
 
 // Inference and token counting must prepare the same tokenizer prompt and media
@@ -795,6 +795,35 @@ async fn prepare_chat_input(
     .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     let image_urls = request.image_urls();
     let input_audio = request.input_audio();
+    #[cfg(feature = "native-backend")]
+    if let Some(model) = handle
+        .prepared_model
+        .as_ref()
+        .filter(|model| model.has_windowed_image_worker())
+        && !image_urls.is_empty()
+    {
+        let [url] = image_urls.as_slice() else {
+            return Err(ApiError::invalid_request(
+                "windowed CPU chat accepts one still image per request; split multiple images into separate requests",
+            ));
+        };
+        if has_session || super::llama::selected_slot(request)?.is_some() || !input_audio.is_empty()
+        {
+            return Err(ApiError::invalid_request(
+                "windowed CPU image chat requires a stateless, image-only conversation; omit the session or slot and remove audio attachments",
+            ));
+        }
+        return prepare_windowed_chat_input(
+            request,
+            handle,
+            config,
+            model,
+            url,
+            output_budget,
+            media_reservation,
+        )
+        .await;
+    }
     nxrt_engine::multimodal::admit_attachments(
         handle.multimodal.as_ref(),
         &format!("model '{}'", handle.id),
@@ -944,7 +973,110 @@ async fn prepare_chat_input(
     }
     Ok(PreparedChatInput {
         prepared,
-        pipeline_input,
+        pipeline_input: pipeline_input.map(crate::driver::GenerationMedia::Tensors),
+    })
+}
+
+#[cfg(feature = "native-backend")]
+async fn prepare_windowed_chat_input(
+    request: &ChatCompletionRequest,
+    handle: &ModelHandle,
+    config: &ServerConfig,
+    model: &Arc<nxrt_engine::PreparedModel>,
+    url: &str,
+    output_budget: usize,
+    media_reservation: usize,
+) -> Result<PreparedChatInput, ApiError> {
+    let template = model.chat_template().ok_or_else(|| {
+        ApiError::invalid_request(
+            "windowed CPU image chat requires the original decoder-owned chat template",
+        )
+    })?;
+    let context = PromptContext {
+        processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
+        reasoning_defaults: Some(&config.reasoning_defaults),
+        chat_template: Some(template),
+        response_template: handle.response_template.as_ref(),
+        tool_protocol: handle.tool_protocol.as_ref(),
+        image_placeholder: None,
+        generation_defaults: handle.generation_defaults.as_ref(),
+        default_reasoning_effort: config.default_reasoning_effort,
+    };
+    let render = |image| {
+        render_prompt_with_messages(request, &context, |message| {
+            use crate::types::{ChatMessageContent, ChatMessageContentPart};
+            use nxrt_model_io::{TemplateContent, TemplateContentPart};
+            let mut rendered = template_message(
+                message,
+                None,
+                context.tool_protocol.map(|protocol| protocol.parsed()),
+            )?;
+            if let Some(ChatMessageContent::Parts(parts)) = &message.content
+                && parts
+                    .iter()
+                    .any(|part| matches!(part, ChatMessageContentPart::ImageUrl { .. }))
+            {
+                rendered.content = TemplateContent::Parts(
+                    parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            ChatMessageContentPart::Text { text } => {
+                                Some(TemplateContentPart::Text { text: text.clone() })
+                            }
+                            ChatMessageContentPart::ToolReference { name } => {
+                                Some(TemplateContentPart::ToolReference { name: name.clone() })
+                            }
+                            ChatMessageContentPart::ImageUrl { .. } if image => {
+                                Some(TemplateContentPart::Image)
+                            }
+                            ChatMessageContentPart::ImageUrl { .. } => {
+                                Some(TemplateContentPart::Text {
+                                    text: String::new(),
+                                })
+                            }
+                            ChatMessageContentPart::InputAudio { .. } => None,
+                        })
+                        .collect(),
+                );
+            }
+            Ok(rendered)
+        })
+    };
+    let invalid =
+        |error| ApiError::invalid_request(format!("prepare windowed CPU image chat: {error:#}"));
+    let prompt = render(true).map_err(invalid)?;
+    let control = render(false).map_err(invalid)?;
+    let limit = nxrt_engine::multimodal::expansion_token_budget(
+        handle.model_max_context,
+        media_reservation,
+    )
+    .map_err(invalid)?;
+    let plan = model
+        .prepare_windowed_chat_prompt(&prompt, &control, limit)
+        .map_err(invalid)?;
+    let mut prepared = prepare_generate_request_with_prompt(
+        request,
+        &handle.tokenizer,
+        &context,
+        output_budget,
+        config.replay_buffer_bytes,
+        prompt,
+        plan.token_ids().to_vec(),
+    )
+    .map_err(invalid)?;
+    crate::lora::apply_request(request, handle, &mut prepared.request.options, false)?;
+    let encoded = crate::media_input::fetch_image(
+        url,
+        std::num::NonZeroUsize::new(crate::media_input::MAX_ENCODED_MEDIA_BYTES)
+            .expect("positive encoded media limit"),
+    )
+    .await
+    .map_err(invalid)?;
+    let image = plan.bind_image(encoded).map_err(invalid)?;
+    prepared.prompt_tokens = image.prompt_rows();
+    Ok(PreparedChatInput {
+        prepared,
+        pipeline_input: Some(crate::driver::GenerationMedia::WindowedCpu(Box::new(image))),
     })
 }
 
@@ -3320,6 +3452,20 @@ fn render_prompt(
     request: &ChatCompletionRequest,
     context: &PromptContext<'_>,
 ) -> anyhow::Result<String> {
+    render_prompt_with_messages(request, context, |message| {
+        template_message(
+            message,
+            context.image_placeholder,
+            context.tool_protocol.map(|protocol| protocol.parsed()),
+        )
+    })
+}
+
+fn render_prompt_with_messages(
+    request: &ChatCompletionRequest,
+    context: &PromptContext<'_>,
+    message_for_template: impl FnMut(&ChatMessage) -> anyhow::Result<TemplateChatMessage>,
+) -> anyhow::Result<String> {
     request.validate_continuation()?;
     let continuation = request.continuation_mode();
     ChatTemplate::validate_kwargs(&request.chat_template_kwargs)?;
@@ -3333,13 +3479,7 @@ fn render_prompt(
         let messages = request
             .messages
             .iter()
-            .map(|message| {
-                template_message(
-                    message,
-                    context.image_placeholder,
-                    context.tool_protocol.map(|protocol| protocol.parsed()),
-                )
-            })
+            .map(message_for_template)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let rendered_tools = context
             .tool_protocol

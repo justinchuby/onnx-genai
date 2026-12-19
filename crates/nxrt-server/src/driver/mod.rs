@@ -30,9 +30,9 @@ use types::*;
 pub(crate) use types::{
     BatchingReport, DriverCommand, DriverEvent, DriverEventReceiver, DriverEventSender,
     DriverFailure, DriverFailureKind, DriverGeneration, ForkPublicationOutcome,
-    GenerateSubmitError, GenerationDelivery, OwnerEngineWorkerFactory, PoolBackingReport,
-    SessionForkPublication, SpeculativeControlOp, SubmittedPrefill, WorkerPermit,
-    WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
+    GenerateSubmitError, GenerationDelivery, GenerationMedia, OwnerEngineWorkerFactory,
+    PoolBackingReport, SessionForkPublication, SpeculativeControlOp, SubmittedPrefill,
+    WorkerPermit, WorkerPolicyResolution, WorkerRuntimeStatus, WorkflowFacts, driver_event_channel,
 };
 #[cfg(feature = "native-backend")]
 pub(crate) use types::{DriverSpeechStream, SpeechEvent, WorkflowMigrationError};
@@ -1130,7 +1130,7 @@ impl EngineDriver {
     /// routing layer before this call. Nothing here can take it: by the time a
     /// command is being built the caller has already occupied a queue slot, and
     /// a refusal decided here would be a refusal decided too late.
-    pub(crate) async fn submit_generation(
+    pub(crate) async fn generate_on(
         &self,
         session: Option<SessionLeaseGuard>,
         request: GenerateRequest,
@@ -1139,23 +1139,23 @@ impl EngineDriver {
         delivery_mode: GenerationDelivery,
         selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
-        self.generate_on(
+        self.submit_generation(
             session,
             request,
             tool_call_policy,
-            input,
+            input.map(GenerationMedia::Tensors),
             delivery_mode,
             selected_worker,
         )
         .await
     }
 
-    pub(crate) async fn generate_on(
+    pub(crate) async fn submit_generation(
         &self,
         session: Option<SessionLeaseGuard>,
         mut request: GenerateRequest,
         tool_call_policy: ToolCallPolicy,
-        input: Option<MultimodalInput>,
+        input: Option<GenerationMedia>,
         delivery_mode: GenerationDelivery,
         selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {

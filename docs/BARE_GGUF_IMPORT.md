@@ -139,10 +139,28 @@ for a stateless image or text request. The Engine binds the prefill tape and
 rotary continuation together after checking the exact splice, context, and
 peak Host KV including retained rollback state. It acquires a scheduler slot
 and the existing Native rollback reservation before decoding pixels or running
-the projector. If projection fails, the prior decoder is not reset.
+the projector. If projection fails or the caller cancels before projection,
+the prior decoder is not reset.
 The supplied byte slice is bounded before preprocessing;
 this cap is not process RSS accounting. Raw workflow inputs cannot enter this
-route, and HTTP, audio, mixed media, and CUDA are not enabled.
+route.
+
+To opt into one still image per stateless `/v1/chat/completions` request:
+
+```sh
+nxrt serve /read-only/models/model.gguf --backend native --device cpu \
+  --mmproj /read-only/models/mmproj.gguf \
+  --gguf-windowed-image-max-peak-kv-bytes 1073741824
+```
+
+Send one `image_url` part with text in the user message and request only one
+completion (`n` or `n_cmpl` set to 1, or omitted). The decoder's original template
+must render its image markers, which the server checks before fetching the image.
+Prompt usage counts the exact image features. After a successful turn the
+stateless image KV is retired before response content is published.
+Use a separate ordinary decoder for text-only serving. Responses and Messages
+endpoints do not admit this opt-in image path, nor does it admit audio, mixed
+media, persistent sessions, slots, or CUDA.
 
 ## Resources
 

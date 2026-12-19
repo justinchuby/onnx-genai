@@ -7,6 +7,7 @@ use super::*;
 enum NativePipelineCache {
     Ordinary,
     MediaHost,
+    StatelessMediaHost,
     MediaDevice(SessionId),
 }
 
@@ -500,12 +501,67 @@ impl Engine {
         image: Option<crate::multimodal::windowed_image::WindowedImageInput<'_>>,
         control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<GenerateResult> {
+        let worker = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.windowed_image_worker())
+            .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
+        let image = image.map(|input| worker.plan_image(input)).transpose()?;
+        let cache = if image.is_some() {
+            NativePipelineCache::MediaHost
+        } else {
+            NativePipelineCache::Ordinary
+        };
+        self.generate_windowed_cpu_inner(request, image, cache, control, None, None)
+    }
+
+    /// Execute a model-bound chat image without reparsing its encoded header
+    /// or accepting a replacement prompt or raw workflow inputs. Output
+    /// callbacks fire only after the Native owner commits and the non-reusable
+    /// image state is retired. A pre-commit failure preserves the previous owner.
+    #[cfg(feature = "native-backend")]
+    pub fn generate_prepared_windowed_cpu(
+        &mut self,
+        image: crate::multimodal::windowed_image::PreparedWindowedChatImage,
+        options: GenerateOptions,
+        control: Option<crate::GenerationControl>,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        anyhow::ensure!(
+            self._prepared_model
+                .as_ref()
+                .is_some_and(|model| Arc::ptr_eq(model, &image.model)),
+            "prepared windowed chat image belongs to a different loaded model; prepare the image with this worker's model"
+        );
+        self.generate_windowed_cpu_inner(
+            GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(image.tokens),
+                options,
+            },
+            Some(image.input),
+            NativePipelineCache::StatelessMediaHost,
+            control,
+            admission,
+            callback,
+        )
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn generate_windowed_cpu_inner(
+        &mut self,
+        request: GenerateRequest,
+        image: Option<(usize, nxrt_preprocess::image::PlannedEncodedImage<'_>)>,
+        cache: NativePipelineCache,
+        control: Option<crate::GenerationControl>,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
         self.workflow.require_execution_admitted()?;
         let worker = self
             ._prepared_model
             .as_ref()
-            .and_then(|prepared| prepared.import())
-            .and_then(|imported| imported.windowed_image.as_ref())
+            .and_then(|prepared| prepared.windowed_image_worker())
             .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
         request.options.validate()?;
         self.validate_adapter_request(&request.options)?;
@@ -535,13 +591,16 @@ impl Engine {
         );
         let retained = native.past_snapshot_bytes()?;
         let bound = worker.plan(tokens, request.options, image, retained, control)?;
-        self.generate_bound_windowed_cpu(bound)
+        self.generate_bound_windowed_cpu(bound, cache, admission, callback)
     }
 
     #[cfg(feature = "native-backend")]
     fn generate_bound_windowed_cpu(
         &mut self,
         bound: crate::multimodal::windowed_image::BoundWindowedTurn<'_>,
+        cache: NativePipelineCache,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
         let (mut request, prompt_rows, features) = bound.into_parts();
         let control = request.generation_control.take();
@@ -553,15 +612,11 @@ impl Engine {
             generation,
             ToolCallPolicy::Disabled,
             control.as_ref(),
-            None,
-            None,
+            admission,
+            callback,
             Some(NativePipelineInvocation {
                 request,
-                cache: if features.has_image() {
-                    NativePipelineCache::MediaHost
-                } else {
-                    NativePipelineCache::Ordinary
-                },
+                cache,
                 windowed: Some((prompt_rows, features)),
             }),
         )
@@ -819,6 +874,11 @@ impl Engine {
             // Both the scheduler slot and the original owner's undo are held.
             // The projector uses its own session and cannot mutate the decoder.
             let project = (|| {
+                if planned.has_image()
+                    && let Some(control) = control
+                {
+                    control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                }
                 let request = pipeline_request
                     .as_mut()
                     .context("windowed worker lost its bound workflow request")?;
@@ -1152,7 +1212,14 @@ impl Engine {
                 };
                 Ok((result, ()))
             },
-            |_, _| Ok(()),
+            |engine, _| {
+                if matches!(cache, NativePipelineCache::StatelessMediaHost) {
+                    engine.reset_session(retained).context(
+                        "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
+                    )?;
+                }
+                Ok(())
+            },
             |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),
             |engine| {
                 engine.scheduler.complete(scheduler_session_id);

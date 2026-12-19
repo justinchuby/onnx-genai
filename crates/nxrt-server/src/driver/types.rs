@@ -244,6 +244,12 @@ pub(crate) enum SpeculativeControlOp {
     },
 }
 
+pub(crate) enum GenerationMedia {
+    Tensors(MultimodalInput),
+    #[cfg(feature = "native-backend")]
+    WindowedCpu(Box<nxrt_engine::multimodal::windowed_image::PreparedWindowedChatImage>),
+}
+
 pub(crate) enum DriverCommand {
     Shutdown,
     SpeculativeControl {
@@ -332,7 +338,7 @@ pub(crate) enum DriverCommand {
         request: Box<GenerateRequest>,
         tool_call_policy: ToolCallPolicy,
         delivery_mode: GenerationDelivery,
-        input: Option<MultimodalInput>,
+        input: Option<GenerationMedia>,
         admission: oneshot::Sender<Result<(), DriverFailure>>,
         events: DriverEventSender,
         permit: WorkerPermit,
@@ -808,6 +814,15 @@ impl DriverFailure {
             .chain()
             .any(|source| source.is::<nxrt_preprocess::image::InvalidEncodedImage>())
         {
+            return Self {
+                message: format!("{error:#}"),
+                kind: DriverFailureKind::InvalidRequest,
+            };
+        }
+        #[cfg(feature = "native-backend")]
+        if error.chain().any(|source| {
+            source.is::<nxrt_engine::multimodal::windowed_image::WindowedImageKvLimitExceeded>()
+        }) {
             return Self {
                 message: format!("{error:#}"),
                 kind: DriverFailureKind::InvalidRequest,

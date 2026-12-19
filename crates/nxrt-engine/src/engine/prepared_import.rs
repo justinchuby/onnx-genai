@@ -474,6 +474,54 @@ impl PreparedModel {
         }
         None
     }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn windowed_image_worker(
+        &self,
+    ) -> Option<&crate::multimodal::windowed_image::WindowedImageWorker> {
+        self.import()
+            .and_then(|imported| imported.windowed_image.as_ref())
+    }
+
+    /// Whether this model was explicitly prepared for the Native CPU still-image worker.
+    #[cfg(feature = "native-backend")]
+    pub fn has_windowed_image_worker(&self) -> bool {
+        self.windowed_image_worker().is_some()
+    }
+
+    /// Validate the decoder's actual reserved image roles and the lower bound
+    /// on prefill rows before acquiring the encoded image.
+    /// The caller renders the typed image and empty-part control with the
+    /// same template and settings. This checks their token boundaries; it
+    /// does not attest who rendered the supplied strings.
+    #[cfg(feature = "native-backend")]
+    pub fn prepare_windowed_chat_prompt(
+        self: &Arc<Self>,
+        rendered: &str,
+        empty_image_control: &str,
+        max_prompt_rows: usize,
+    ) -> anyhow::Result<crate::multimodal::windowed_image::PreparedWindowedChatPrompt> {
+        let worker = self.windowed_image_worker().context(
+            "windowed chat image requires the explicit Native CPU worker and its original mmproj",
+        )?;
+        let tokenizer = self.tokenizer()?;
+        let encode = |prompt| {
+            tokenizer.encode_with_options(
+                prompt,
+                nxrt_model_io::TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+        };
+        worker.prepare_chat_prompt(
+            Arc::clone(self),
+            encode(rendered).context("tokenize the complete typed image chat prompt")?,
+            &encode(empty_image_control).context("tokenize the complete empty image control")?,
+            max_prompt_rows,
+        )
+    }
+
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
