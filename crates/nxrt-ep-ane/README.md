@@ -28,9 +28,11 @@ variable pointing to trusted native code.
 
 ## Admission and execution
 
-- One computed output, statically shaped FP16 tensors of rank 1–4 with
+- One or more computed outputs, statically shaped FP16 tensors of rank 1–4 with
   positive dimensions, standard ONNX opsets 13–25.
-- MatMul with rank at least two, Add, Mul, Relu, Softmax, Transpose and
+- MatMul with rank at least two, Add, Sub, Mul, Div, Pow, binary Max,
+  Relu, Softmax, Sigmoid, Abs, Log, Sqrt, Transpose, Concat, NCHW Conv with
+  inline immutable weights, unpadded 2D MaxPool and AveragePool, and
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
@@ -41,6 +43,25 @@ variable pointing to trusted native code.
 - The provider currently requires the whole submitted graph to qualify. It
   has no packed quantization, dynamic KV cache, token generation loop or
   per-engine scheduling. The session test builds IR directly.
+
+## In-process FP32 graphs with FP16 compute
+
+Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
+loaded opset 18 graph with inline weights. This opt-in path compiles one ANE
+program and keeps FP32 input and output ports. A symbolic leading batch
+specializes to one. The default FP16 plugin admission contract stays separate.
+The in-process compiler needs full immutable weight payloads for Conv and
+constant projections. It does not obtain them through plugin shape metadata.
+
+The EP matches regular Gather windows, real and complex spectral projections,
+one-sided DFT with identity framing, spatial reductions and grouped classifier
+projections. It verifies static operands and preserves shared outputs. Other
+structures may fail compilation. No provider fallback is involved. Reduced
+precision can change logits and rankings. Evaluate representative recordings
+before deploying a classifier.
+
+See the [waveform comparison](../../examples/ane-audio/README.md) for
+original ONNX file inputs, hardware requirements and measurement scope.
 
 ## Binding comparison
 

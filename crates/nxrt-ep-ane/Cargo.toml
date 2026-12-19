@@ -22,6 +22,7 @@ bytemuck = "1"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
 nxrt-session.workspace = true
+nxrt-loader.workspace = true
 nxrt-ep-cpu.workspace = true
 
 [lints]
