@@ -1328,25 +1328,51 @@ impl Executor {
                     }
                     let vid = inputs[index]?;
                     let info = &in_infos[index];
-                    (info.byte_offset == 0
-                            && info.dtype == output_dtypes[0]
-                            && info.shape.as_slice() == output_shapes[0].as_slice()
-                            && nxrt_ir::is_contiguous(&info.shape, &info.strides)
-                            && (external.inputs.is_empty() || !external.inputs.contains_key(&vid))
-                            && (external.outputs.is_empty() || !external.outputs.contains_key(&vid))
-                            && (ctx.views_meta.is_empty() || !ctx.views_meta.contains_key(&vid))
-                            && (ctx.pinned.is_empty() || !ctx.pinned.contains(&vid))
-                            && (ctx.shared_buffers.is_empty()
-                                || !ctx.shared_buffers.contains_key(&vid))
-                            && (self.seq_elem_values.is_empty()
-                                || !self.seq_elem_values.contains_key(&vid))
-                            && !self.graph_output_set.contains(&vid)
-                            // A borrowed buffer aliases the caller's own input
-                            // tensor for this run (`prepare_run_buffers`). Running
-                            // in place would write through it, mutating memory
-                            // this session does not own.
-                            && ctx.buffers.get(&vid).is_some_and(|b| !b.is_borrowed()))
-                    .then_some(vid)
+                    if info.byte_offset != 0
+                        || info.dtype != output_dtypes[0]
+                        || info.shape.as_slice() != output_shapes[0].as_slice()
+                        || !nxrt_ir::is_contiguous(&info.shape, &info.strides)
+                    {
+                        return None;
+                    }
+                    let owner = if !ctx.views_meta.is_empty()
+                        && let Some(view) = ctx.views_meta.get(&vid)
+                    {
+                        // Only streaming runs track exact view liveness and retire
+                        // replay plans. The normal dead-value sweep will remove
+                        // this final view and its pin after the kernel returns.
+                        let root = view.source;
+                        if !ctx.streaming_transient_run
+                            || !self.streaming_dead_view_roots.contains(&root)
+                            || ctx.streaming_view_refcounts.get(&root) != Some(&1)
+                            || self.value_dtypes.get(&root) != Some(&info.dtype)
+                            || inputs.iter().filter(|&&v| v == Some(vid)).count() != 1
+                            || nxrt_ir::checked_numel(resolved.get(&root)?)?
+                                != nxrt_ir::checked_numel(&info.shape)?
+                            || self
+                                .if_last_predicate
+                                .contains_key(&ctx.graph.value(root).producer()?)
+                        {
+                            return None;
+                        }
+                        root
+                    } else {
+                        if !ctx.pinned.is_empty() && ctx.pinned.contains(&vid) {
+                            return None;
+                        }
+                        vid
+                    };
+                    // A borrowed buffer aliases the caller's input. Check the
+                    // actual owner, including when the kernel sees a view.
+                    ((external.inputs.is_empty() || !external.inputs.contains_key(&owner))
+                        && (external.outputs.is_empty() || !external.outputs.contains_key(&owner))
+                        && (ctx.shared_buffers.is_empty()
+                            || !ctx.shared_buffers.contains_key(&owner))
+                        && (self.seq_elem_values.is_empty()
+                            || !self.seq_elem_values.contains_key(&owner))
+                        && !self.graph_output_set.contains(&owner)
+                        && ctx.buffers.get(&owner).is_some_and(|b| !b.is_borrowed()))
+                    .then_some(owner)
                 })
         } else {
             None
