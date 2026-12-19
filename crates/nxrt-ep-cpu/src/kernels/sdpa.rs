@@ -87,11 +87,11 @@ pub struct SdpaConfig {
 pub trait AttnBias: Sync {
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32;
 
-    /// Upper bound on the visible key prefix across all rows and heads.
+    /// Upper bound on the visible key prefix across the query range and all heads.
     /// Every later position must receive negative infinity from this bias.
     /// Callers may pass a shortened row to `add_row` when this is smaller
     /// than the physical cache capacity.
-    fn key_prefix(&self, capacity: usize) -> usize {
+    fn key_prefix(&self, capacity: usize, _queries: std::ops::Range<usize>) -> usize {
         capacity
     }
 
@@ -1704,21 +1704,46 @@ fn sdpa_f32_accelerate(
     // Keep the original K/V head strides. Only shrink the two matrix
     // products and their intermediate score buffer.
     let capacity = kv_seq;
-    // Only prefill can amortize the extra input scan across query rows.
-    let kv_seq = if q_seq > 1 && !cfg.causal && mask.is_identity() && cfg.softcap.is_none() {
-        let prefix = bias.key_prefix(capacity);
-        if prefix > 0 && prefix < capacity && finite_attention_products(t, alpha) {
-            prefix
+    // Scan the mask once for all heads. Early queries in a causal prompt
+    // can omit keys from both products. On Apple Silicon an extra GEMM
+    // pair only paid off above roughly 8K skipped scores per head.
+    const BLOCK: usize = 64;
+    const PAIR_COST: usize = 8192;
+    let mut prefixes = Vec::new();
+    let mut rows = q_seq;
+    let mut kv_seq = capacity;
+    if q_seq > 1 && !cfg.causal && mask.is_identity() && cfg.softcap.is_none() {
+        let width = |range| bias.key_prefix(capacity, range).clamp(1, capacity);
+        // Even removing every key in each full block cannot pay for the
+        // extra pairs when the cache is narrow.
+        if q_seq <= BLOCK || capacity <= PAIR_COST / BLOCK {
+            kv_seq = width(0..q_seq);
         } else {
-            capacity
+            prefixes.reserve(q_seq.div_ceil(BLOCK));
+            for start in (0..q_seq).step_by(BLOCK) {
+                prefixes.push(width(start..(start + BLOCK).min(q_seq)));
+            }
+            kv_seq = *prefixes.iter().max().unwrap();
+            let saved: usize = prefixes
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| (q_seq - i * BLOCK).min(BLOCK) * (kv_seq - w))
+                .sum();
+            if saved > (prefixes.len() - 1) * PAIR_COST {
+                rows = BLOCK;
+            }
         }
-    } else {
-        capacity
-    };
+        if (rows < q_seq || kv_seq < capacity) && !finite_attention_products(t, alpha) {
+            rows = q_seq;
+            kv_seq = capacity;
+        }
+    }
 
     let tile_v = q_seq * v_head_size;
     let total_heads = batch * num_heads;
-    let score_count = q_seq * kv_seq;
+    let score_count = rows
+        .checked_mul(kv_seq)
+        .expect("attention score size overflow");
     let head_body = |bh: usize, y_tile: *mut f32| {
         let b = bh / num_heads;
         let n = bh % num_heads;
@@ -1734,73 +1759,83 @@ fn sdpa_f32_accelerate(
         let run_head = |logits: &mut Vec<f32>| {
             logits.clear();
             logits.reserve(score_count);
-            // SAFETY: Q and K span the dense input tiles above. With beta
-            // zero SGEMM initializes all q_seq × kv_seq reserved scores
-            // without reading their prior contents. Dimensions fit BLAS i32.
-            unsafe {
-                cblas_sgemm(
-                    CBLAS_ROW_MAJOR,
-                    CBLAS_NO_TRANS,
-                    CBLAS_TRANS,
-                    q_seq as i32,
-                    kv_seq as i32,
-                    head_size as i32,
-                    alpha,
-                    q_tile.as_ptr(),
-                    head_size as i32,
-                    k_tile.as_ptr(),
-                    head_size as i32,
-                    0.0,
-                    logits.as_mut_ptr(),
-                    kv_seq as i32,
-                );
-                logits.set_len(score_count);
-            }
+            for start in (0..q_seq).step_by(rows) {
+                let count = rows.min(q_seq - start);
+                let kv_seq = if rows == q_seq {
+                    kv_seq
+                } else {
+                    prefixes[start / rows]
+                };
+                let q_block = &q_tile[start * head_size..(start + count) * head_size];
+                logits.clear();
+                // SAFETY: Q and K span the dense input tiles above. With beta
+                // zero SGEMM initializes all count × kv_seq reserved scores
+                // without reading their prior contents. Dimensions fit BLAS i32.
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_TRANS,
+                        count as i32,
+                        kv_seq as i32,
+                        head_size as i32,
+                        alpha,
+                        q_block.as_ptr(),
+                        head_size as i32,
+                        k_tile.as_ptr(),
+                        head_size as i32,
+                        0.0,
+                        logits.as_mut_ptr(),
+                        kv_seq as i32,
+                    );
+                    logits.set_len(count * kv_seq);
+                }
 
-            // Per-row epilogue: softcap → bias → mask → causal → softmax.
-            for i in 0..q_seq {
-                let row = &mut logits[i * kv_seq..i * kv_seq + kv_seq];
-                if let Some(softcap) = cfg.softcap {
-                    for score in &mut *row {
-                        *score = softcap * (*score / softcap).tanh();
+                // Per-row epilogue: softcap → bias → mask → causal → softmax.
+                for (local, row) in logits.chunks_exact_mut(kv_seq).enumerate() {
+                    let i = start + local;
+                    if let Some(softcap) = cfg.softcap {
+                        for score in &mut *row {
+                            *score = softcap * (*score / softcap).tanh();
+                        }
                     }
-                }
-                if !bias.is_identity() {
-                    bias.add_row(b, n, i, row);
-                }
-                if !mask.is_identity() {
-                    for (j, score) in row.iter_mut().enumerate() {
-                        *score += mask.at(b, i, j);
+                    if !bias.is_identity() {
+                        bias.add_row(b, n, i, row);
                     }
-                }
-                if cfg.causal {
-                    let end = cfg.past_seq.saturating_add(i).saturating_add(1).min(kv_seq);
-                    row[end..].fill(cfg.causal_fill);
+                    if !mask.is_identity() {
+                        for (j, score) in row.iter_mut().enumerate() {
+                            *score += mask.at(b, i, j);
+                        }
+                    }
+                    if cfg.causal {
+                        let end = cfg.past_seq.saturating_add(i).saturating_add(1).min(kv_seq);
+                        row[end..].fill(cfg.causal_fill);
+                    }
+
+                    softmax_in_place(row, SoftmaxExp::F32);
                 }
 
-                softmax_in_place(row, SoftmaxExp::F32);
-            }
-
-            // SAFETY: each worker owns a disjoint tile of q_seq × v_head_size
-            // outputs. beta=0 writes the entire tile from the initialized
-            // probabilities and V, including on a fresh destination.
-            unsafe {
-                cblas_sgemm(
-                    CBLAS_ROW_MAJOR,
-                    CBLAS_NO_TRANS,
-                    CBLAS_NO_TRANS,
-                    q_seq as i32,
-                    v_head_size as i32,
-                    kv_seq as i32,
-                    1.0,
-                    logits.as_ptr(),
-                    kv_seq as i32,
-                    v_tile.as_ptr(),
-                    v_head_size as i32,
-                    0.0,
-                    y_tile,
-                    v_head_size as i32,
-                );
+                // SAFETY: each worker owns a disjoint tile of q_seq × v_head_size
+                // outputs. beta=0 writes the entire tile from the initialized
+                // probabilities and V, including on a fresh destination.
+                unsafe {
+                    cblas_sgemm(
+                        CBLAS_ROW_MAJOR,
+                        CBLAS_NO_TRANS,
+                        CBLAS_NO_TRANS,
+                        count as i32,
+                        v_head_size as i32,
+                        kv_seq as i32,
+                        1.0,
+                        logits.as_ptr(),
+                        kv_seq as i32,
+                        v_tile.as_ptr(),
+                        v_head_size as i32,
+                        0.0,
+                        y_tile.add(start * v_head_size),
+                        v_head_size as i32,
+                    );
+                }
             }
         };
 
@@ -1877,7 +1912,7 @@ mod tests {
                     0.
                 }
             }
-            fn key_prefix(&self, _: usize) -> usize {
+            fn key_prefix(&self, _: usize, _: std::ops::Range<usize>) -> usize {
                 3
             }
             fn add_row(&self, b: usize, h: usize, i: usize, row: &mut [f32]) {
@@ -1961,6 +1996,94 @@ mod tests {
             DenseOutput::Initialized(&mut actual),
         );
         assert!(actual[2].is_nan());
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+    #[test]
+    fn accelerate_preserves_global_query_offsets_across_masked_blocks() {
+        struct Staircase(Option<usize>);
+        impl AttnBias for Staircase {
+            fn at(&self, _: usize, _: usize, i: usize, j: usize) -> f32 {
+                if j <= i && !j.is_multiple_of(5) {
+                    0.
+                } else {
+                    f32::NEG_INFINITY
+                }
+            }
+            fn key_prefix(&self, _: usize, queries: std::ops::Range<usize>) -> usize {
+                queries.end
+            }
+            fn add_row(&self, b: usize, h: usize, i: usize, row: &mut [f32]) {
+                assert_eq!(row.len(), self.0.unwrap_or(((i / 64 + 1) * 64).min(387)));
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x += self.at(b, h, i, j);
+                }
+            }
+        }
+        let q = std::array::from_fn::<_, { 4 * 387 * 2 }, _>(|i| (i % 31) as f32 / 31.);
+        let k = std::array::from_fn::<_, { 2 * 401 * 2 }, _>(|i| (i % 17) as f32 / 17.);
+        let v = std::array::from_fn::<_, { 2 * 401 * 3 }, _>(|i| (i % 23) as f32 / 23.);
+        let mut t = SdpaTensors {
+            q: &q,
+            k: &k,
+            v: &v,
+            batch: 1,
+            num_heads: 4,
+            num_kv_heads: 2,
+            q_seq: 387,
+            kv_seq: 401,
+            head_size: 2,
+            v_head_size: 3,
+        };
+        let cfg = SdpaConfig {
+            scale: ScaleMode::PostDot(0.5),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        };
+        let mut expected = [0.; 4 * 387 * 3];
+        sdpa_f32_scalar(&t, &cfg, &Staircase(None), &NoMask, &mut expected, None);
+        let mut out = [std::mem::MaybeUninit::new(f32::NAN); 4 * 387 * 3];
+        sdpa_f32_into(
+            &t,
+            &cfg,
+            &Staircase(None),
+            &NoMask,
+            DenseOutput::Fresh(&mut out),
+            None,
+        );
+        // SAFETY: the entire destination starts initialized with NaNs.
+        for (&a, e) in unsafe { out.assume_init_ref() }.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-5, "{a} vs {e}");
+        }
+
+        // Masked NaNs in the cache must still reach the context.
+        let mut nonfinite = v;
+        nonfinite[400 * 3] = f32::NAN;
+        t.v = &nonfinite;
+        sdpa_f32(
+            &t,
+            &cfg,
+            &Staircase(Some(401)),
+            &NoMask,
+            &mut expected,
+            None,
+        );
+        assert!(expected[0].is_nan());
+
+        // The small prompt saves too few scores to amortize extra GEMMs.
+        t.v = &v;
+        t.q_seq = 150;
+        t.q = &q[..4 * 150 * 2];
+        sdpa_f32(
+            &t,
+            &cfg,
+            &Staircase(Some(150)),
+            &NoMask,
+            &mut expected[..4 * 150 * 3],
+            None,
+        );
     }
 
     #[test]
