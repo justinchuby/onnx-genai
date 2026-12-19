@@ -203,6 +203,138 @@ pub(super) fn attach_vision_and_audio(
     )
 }
 
+pub(super) fn attach_windowed_image(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::gguf::BuiltModel,
+    metadata_document: serde_json::Value,
+    worker: crate::multimodal::windowed_image::WindowedImageWorker,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    let graph_info = decoder.graph_info()?;
+    let graph_contracts = graph_info
+        .inputs
+        .iter()
+        .chain(&graph_info.outputs)
+        .map(|port| {
+            Ok((
+                port.name.clone(),
+                contract(port, port.name != "position_ids")?,
+            ))
+        })
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    let embedding = crate::multimodal::windowed_embedding::build_windowed_embedding(
+        decoder.input_embedding.clone(),
+        nxrt_mobius::builder::Limits {
+            max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+            max_inline_bytes: config.gguf_import.graph_bytes.get(),
+        },
+    )?;
+    let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
+        name: "embedding".into(),
+        component: component(
+            &embedding.graph,
+            "input_preparation",
+            &["token_ids", "inputs_embeds"],
+        )?,
+        token_input: "token_ids".into(),
+        iteration_input: Some("iteration".into()),
+        embeddings_output: "inputs_embeds".into(),
+        inputs: BTreeMap::from([
+            ("features".into(), "image.features".into()),
+            ("insert_at".into(), "image.insert_at".into()),
+            ("prefill_position_ids".into(), "image.positions".into()),
+            ("position_offset".into(), "image.rotary".into()),
+        ]),
+        outputs: BTreeMap::from([
+            ("inputs_embeds".into(), "image.embeddings".into()),
+            ("position_ids".into(), "image.step_positions".into()),
+            ("next_position".into(), "image.next_rotary".into()),
+        ]),
+        decoder_inputs: BTreeMap::from([("position_ids".into(), "position_ids".into())]),
+    };
+    let mut workflow = nxrt_metadata::decoder_workflow::decoder_workflow_with_embedding_producer(
+        &decoder.decoder_abi(),
+        ComponentImplementation::Graph,
+        &nxrt_metadata::decoder_workflow::DecoderFacts {
+            max_sequence_length: Some(decoder.max_sequence_length),
+            port_contracts: graph_contracts,
+        },
+        producer,
+    )?;
+    workflow.inputs.remove("application.position_ids");
+    let embedding = NativeComponentGraph {
+        graph: embedding.graph,
+        weights: imported.keyed_files.clone(),
+    };
+    let component = &workflow.components["embedding"];
+    let scalar = component.ports.inputs["position_offset"].clone();
+    for (input, contract) in [
+        ("image.features", component.ports.inputs["features"].clone()),
+        (
+            "image.insert_at",
+            component.ports.inputs["insert_at"].clone(),
+        ),
+        (
+            "image.positions",
+            component.ports.inputs["prefill_position_ids"].clone(),
+        ),
+        ("image.initial_rotary", scalar.clone()),
+    ] {
+        workflow
+            .inputs
+            .insert(input.into(), application(input, contract, false));
+    }
+    workflow.state.insert(
+        "image.rotary".into(),
+        WorkflowStateCell {
+            contract: scalar,
+            class: WorkflowStateClass::Semantic,
+            scope: WorkflowStateScope::Invocation,
+            initializer: "image.initial_rotary".into(),
+            recurrence: ShapeRecurrence::Invariant,
+            management: StateManagement::Workflow,
+            release_boundary: None,
+            service_group: None,
+            session: None,
+        },
+    );
+    let carried = workflow
+        .steps
+        .iter_mut()
+        .find_map(|step| match step {
+            WorkflowStep::Loop { carried, .. } => Some(carried),
+            _ => None,
+        })
+        .context("windowed worker decoder lost its declared generation loop")?;
+    carried.push(WorkflowCarry {
+        cell: "image.rotary".into(),
+        initial: None,
+        next: "image.next_rotary".into(),
+    });
+    let graphs = BTreeMap::from([
+        ("embedding".into(), embedding),
+        (
+            "decoder".into(),
+            NativeComponentGraph {
+                graph: decoder.graph.clone(),
+                weights: imported.keyed_files.clone(),
+            },
+        ),
+    ]);
+    finish_paired_workflow(
+        imported,
+        decoder.graph,
+        metadata_document,
+        workflow,
+        &graph_info,
+        graphs,
+        serde_json::Map::new(),
+        config,
+    )?;
+    imported.windowed_image = Some(worker);
+    Ok(())
+}
+
 fn build_audio_preprocessing(
     audio: &nxrt_mobius::gguf::audio_mmproj::AudioContract,
     mel_contract: &TensorContract,
@@ -453,7 +585,6 @@ fn attach_multimodal(
         None
     };
 
-    let preprocessing_identity = serde_json::Value::Object(preprocessing_map.clone());
     let graph_info = decoder.graph_info()?;
     let graph_contracts = graph_info
         .inputs
@@ -884,6 +1015,41 @@ fn attach_multimodal(
         next: next_pos_out.into(),
     });
     workflow.components = components.into();
+    let context = decoder.max_sequence_length;
+    finish_paired_workflow(
+        imported,
+        decoder.graph,
+        metadata_document,
+        workflow,
+        &graph_info,
+        graphs,
+        preprocessing_map,
+        config,
+    )?;
+    imported.image_geometry = image_geometry;
+    if let Some(ac) = audio_contract_copy {
+        imported.audio_geometry = Some(super::prepared_import::PreparedAudioGeometry {
+            max_context: context,
+            sample_rate: ac.sample_rate,
+            hop_length: ac.hop_length.max(1),
+            total_frame_stride: ac.total_frame_stride.max(1),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_paired_workflow(
+    imported: &mut PreparedImport,
+    decoder: nxrt_ir::Graph,
+    metadata_document: serde_json::Value,
+    workflow: WorkflowSpec,
+    graph_info: &nxrt_ir::graph_io::ModelGraphInfo,
+    graphs: BTreeMap<String, NativeComponentGraph>,
+    preprocessing_map: serde_json::Map<String, serde_json::Value>,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    let preprocessing_identity = serde_json::Value::Object(preprocessing_map.clone());
     let mut facts = metadata_document
         .as_object()
         .cloned()
@@ -907,7 +1073,7 @@ fn attach_multimodal(
         .context("paired metadata lost actual tokenizer special-token facts")?
         .clone();
     let metadata =
-        nxrt_mobius::metadata::workflow_metadata(workflow, &graph_info, "decoder", facts, &tokens)?;
+        nxrt_mobius::metadata::workflow_metadata(workflow, graph_info, "decoder", facts, &tokens)?;
     metadata.check_json_size(config.gguf_import.metadata_bytes.get())?;
     let final_metadata_document = metadata.document().clone();
     imported.metadata = metadata.into_metadata();
@@ -946,7 +1112,7 @@ fn attach_multimodal(
     crate::state_identity::canonical(&mut hash, &preprocessing_identity)?;
     crate::state_identity::part(&mut hash, b"native-cpu/model-precision");
     imported.identity = hash.finalize().into();
-    imported.graph = decoder.graph;
+    imported.graph = decoder;
     imported.paired_workflow = Some(Arc::new(PreparedWorkflow {
         directory,
         graphs,
@@ -954,15 +1120,6 @@ fn attach_multimodal(
         mapping: Arc::clone(&imported.mapping),
         source_bytes,
     }));
-    imported.image_geometry = image_geometry;
-    if let Some(ac) = audio_contract_copy {
-        imported.audio_geometry = Some(super::prepared_import::PreparedAudioGeometry {
-            max_context: decoder.max_sequence_length,
-            sample_rate: ac.sample_rate,
-            hop_length: ac.hop_length.max(1),
-            total_frame_stride: ac.total_frame_stride.max(1),
-        });
-    }
     Ok(())
 }
 

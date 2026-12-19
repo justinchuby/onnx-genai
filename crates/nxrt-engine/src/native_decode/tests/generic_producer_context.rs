@@ -17,13 +17,6 @@ use std::{
     },
 };
 
-mod worker_fixture {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/worker_mrope_embedding.rs"
-    ));
-}
-
 // Prototype binding boundary for the test worker. No Engine request entry
 // point currently accepts this producer's inputs or component overrides.
 fn bind_image_fixture(
@@ -378,7 +371,13 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
         logical_shape: vec![32, 1],
         packed_format: None,
     };
-    let artifact = worker_fixture::mrope_embedding_fixture(table)?;
+    let artifact = crate::multimodal::windowed_embedding::build_windowed_embedding(
+        table,
+        nxrt_mobius::builder::Limits {
+            max_nodes: 64,
+            max_inline_bytes: 4096,
+        },
+    )?;
     let mut graph = artifact.graph;
     let table = *graph
         .initializers()
@@ -584,9 +583,10 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
     // rollback of a previously committed Engine owner.
     let mut run = |control: Option<&GenerationControl>| {
         let request = bind_image_fixture(request(), &plan, features()?, 1, worker_context)?;
+        let bound_options = request.request.options.clone();
         decoder.generate_with_callback_and_staged_observer(
             &prompt,
-            &options,
+            &bound_options,
             &chain,
             &tokenizer,
             &runtime,

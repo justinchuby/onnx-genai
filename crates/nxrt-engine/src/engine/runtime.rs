@@ -11,6 +11,13 @@ enum NativePipelineCache {
 }
 
 #[cfg(feature = "native-backend")]
+struct NativePipelineInvocation {
+    request: PipelineGenerateRequest,
+    cache: NativePipelineCache,
+    bound_prompt_rows: Option<usize>,
+}
+
+#[cfg(feature = "native-backend")]
 impl NativePipelineCache {
     fn is_media(self) -> bool {
         !matches!(self, Self::Ordinary)
@@ -480,6 +487,93 @@ impl Engine {
     }
 
     #[cfg(feature = "native-backend")]
+    /// Run one stateless text or still-image request on an explicitly prepared
+    /// Native CPU windowed-image Engine. Use the decoder's original delimiter
+    /// tokens for image requests. Coordinates and continuation are derived
+    /// internally; applications cannot bind or override worker inputs.
+    pub fn generate_windowed_cpu(
+        &mut self,
+        request: GenerateRequest,
+        image: Option<crate::multimodal::windowed_image::WindowedImageInput<'_>>,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let worker = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.import())
+            .and_then(|imported| imported.windowed_image.as_ref())
+            .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        reject_native_request_speculation(&request.options)?;
+        anyhow::ensure!(
+            image.is_none() || matches!(&request.prompt, GeneratePrompt::TokenIds(_)),
+            "windowed CPU image insertion requires pretokenized text and its actual vision delimiters"
+        );
+        let tokens = self.tokenize_prompt(&request.prompt)?;
+        let inventory = self.require_tokenizer()?.token_id_inventory();
+        anyhow::ensure!(
+            tokens.iter().all(|&id| inventory.contains(id)),
+            "windowed CPU prompt contains an ID absent from the actual tokenizer; use the admitted tokenizer without virtual media sentinels"
+        );
+        let native = self
+            .native_session
+            .as_mut()
+            .context("windowed CPU worker lost its Native decoder")?;
+        anyhow::ensure!(
+            native.supports_past_snapshots(),
+            "windowed CPU worker requires restorable Host-owned Native state"
+        );
+        let retained = native.past_snapshot_bytes()?;
+        let bound = worker.bind(
+            tokens,
+            request.options,
+            image,
+            retained,
+            || {
+                let resources = self
+                    .governor
+                    .managed_cpu_memory_resources(Default::default())?;
+                Ok(Arc::new(
+                    nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
+                ))
+            },
+            control,
+        )?;
+        self.generate_bound_windowed_cpu(bound)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn generate_bound_windowed_cpu(
+        &mut self,
+        bound: crate::multimodal::windowed_image::BoundWindowedTurn,
+    ) -> anyhow::Result<GenerateResult> {
+        let (mut request, prompt_rows, media) = bound.into_parts();
+        let control = request.generation_control.take();
+        let generation = GenerateRequest {
+            prompt: request.request.prompt.clone(),
+            options: request.request.options.clone(),
+        };
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            generation,
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            None,
+            None,
+            Some(NativePipelineInvocation {
+                request,
+                cache: if media {
+                    NativePipelineCache::MediaHost
+                } else {
+                    NativePipelineCache::Ordinary
+                },
+                bound_prompt_rows: Some(prompt_rows),
+            }),
+        )
+    }
+
+    #[cfg(feature = "native-backend")]
     pub(super) fn generate_native_pipeline_with_callbacks(
         &mut self,
         mut request: PipelineGenerateRequest,
@@ -529,7 +623,11 @@ impl Engine {
                 control.as_ref(),
                 admission_callback,
                 callback,
-                Some((request, cache)),
+                Some(NativePipelineInvocation {
+                    request,
+                    cache,
+                    bound_prompt_rows: None,
+                }),
             );
             if let Some(id) = cache.invocation_owner() {
                 engine.native_sessions.remove(&id);
@@ -549,11 +647,15 @@ impl Engine {
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-        pipeline: Option<(PipelineGenerateRequest, NativePipelineCache)>,
+        pipeline: Option<NativePipelineInvocation>,
     ) -> anyhow::Result<GenerateResult> {
-        let (mut pipeline_request, cache) = pipeline
-            .map_or((None, NativePipelineCache::Ordinary), |(request, cache)| {
-                (Some(request), cache)
+        let (mut pipeline_request, cache, bound_prompt_rows) =
+            pipeline.map_or((None, NativePipelineCache::Ordinary, None), |pipeline| {
+                (
+                    Some(pipeline.request),
+                    pipeline.cache,
+                    pipeline.bound_prompt_rows,
+                )
             });
         let invocation_owner = cache.invocation_owner();
         self.workflow.discard_committed_output_publications();
@@ -576,16 +678,24 @@ impl Engine {
         if prompt_tokens.is_empty() && pipeline_request.is_none() {
             anyhow::bail!("prompt must contain at least one token");
         }
-        let image_positions = match (self._prepared_model.as_ref(), pipeline_request.as_ref()) {
-            (Some(model), Some(request)) => model.image_feature_positions(request)?,
-            _ => 0,
+        let prompt_positions = match bound_prompt_rows {
+            Some(rows) => rows,
+            None => {
+                let image_positions =
+                    match (self._prepared_model.as_ref(), pipeline_request.as_ref()) {
+                        (Some(model), Some(request)) => model.image_feature_positions(request)?,
+                        _ => 0,
+                    };
+                prompt_tokens
+                    .len()
+                    .checked_add(image_positions)
+                    .context("expanded Native prompt positions overflow")?
+            }
         };
-        let prompt_positions = prompt_tokens
-            .len()
-            .checked_add(image_positions)
-            .context("expanded Native prompt positions overflow")?;
-        options.max_context = self.max_context_for_request(&options);
-        self.apply_generation_context_limit(prompt_positions, &mut options)?;
+        if bound_prompt_rows.is_none() {
+            options.max_context = self.max_context_for_request(&options);
+            self.apply_generation_context_limit(prompt_positions, &mut options)?;
+        }
         let chain = self
             .build_governed_processor_chain(
                 &mut options,

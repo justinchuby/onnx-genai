@@ -24,6 +24,9 @@ pub struct GgufImportPolicy {
     /// Request a fixed-capacity unpadded dense attention graph.
     pub fixed_attention: bool,
     pub kv_storage: ImportedKvStorage,
+    /// Opt in to a Native CPU windowed-image worker with this combined Host KV
+    /// payload ceiling. The ordinary GGUF workflows do not select this mode.
+    pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
     pub graph_bytes: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
     pub max_shards: NonZeroUsize,
@@ -37,6 +40,7 @@ impl Default for GgufImportPolicy {
             auxiliary_configs: Default::default(),
             fixed_attention: false,
             kv_storage: ImportedKvStorage::Float32,
+            windowed_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: DEFAULT_GGUF_HEADER_BYTES,
             max_shards: DEFAULT_GGUF_MAX_SHARDS,
@@ -58,6 +62,14 @@ pub(crate) struct WorkflowPackageConfig(EngineConfig);
 
 impl WorkflowPackageConfig {
     pub(crate) fn admit(directory: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config
+                .gguf_import
+                .windowed_image_max_peak_kv_bytes
+                .is_none(),
+            "workflow package {} cannot select the original GGUF windowed image worker; prepare the original decoder and its mmproj",
+            directory.display()
+        );
         anyhow::ensure!(
             !config.gguf_import.has_source_configs(),
             "workflow package {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select original GGUF sources",
