@@ -44,6 +44,9 @@ cosine/sine on device, with interleaved or split-half channels and a full or
 partial rotary width. It does not gather phase rows from `position_ids`.
 Strict Device invocations require nonempty outputs; use positive batch and
 sequence extents with the plugin.
+For equal dense FP32 tensors, the strict Device plugin can fuse a default
+alpha `Swish` consumed only by an equal-shape `Mul`. The resulting SwiGLU
+gate keeps the rounded Swish result before the final multiplication.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified packed projections without

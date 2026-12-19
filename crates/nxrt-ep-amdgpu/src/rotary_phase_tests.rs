@@ -252,10 +252,11 @@ fn rotary_phase_executes_both_resident_outputs_against_onnx_reference() {
     let provider = AmdGpuExecutionProvider::load(Path::new("/opt/rocm/lib"), 0).unwrap();
     let Fixture { mut graph, .. } = fixture(-1, false);
     assert!(provider.claim_graph(&graph).unwrap().is_empty());
-    let passes = provider.custom_passes();
-    let [pass] = passes.as_slice() else {
-        panic!("HIPRTC must supply the strict Device rotary rewrite");
-    };
+    let pass = provider
+        .custom_passes()
+        .into_iter()
+        .find(|pass| pass.name() == Fuse.name())
+        .expect("HIPRTC must supply the strict Device rotary rewrite");
     bind_plugin_replacement(&mut graph, pass.as_ref());
     let [claimed] = provider.claim_graph(&graph).unwrap().try_into().unwrap();
     let node = graph.node(claimed);
