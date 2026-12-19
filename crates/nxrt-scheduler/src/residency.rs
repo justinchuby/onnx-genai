@@ -35,6 +35,22 @@ pub struct ResidencyPlan {
     pub savings_ns: u128,
 }
 
+/// Suggest a smaller slot budget for a fresh admission pass. Aim for half
+/// the funded count, preferring a boundary between distinct net savings.
+/// A byte constraint can change the winners on the next pass.
+pub fn smaller_region_limit(
+    funded: impl IntoIterator<Item = ResidencyOffer>,
+) -> Option<NonZeroUsize> {
+    let mut gains: Vec<_> = funded.into_iter().map(ResidencyOffer::benefit).collect();
+    gains.sort_unstable_by(|a, b| b.cmp(a));
+    let half = gains.len() / 2;
+    let count = (1..gains.len())
+        .filter(|&i| gains[i - 1] != gains[i])
+        .min_by_key(|&i| i.abs_diff(half))
+        .unwrap_or(half);
+    NonZeroUsize::new(count)
+}
+
 /// For bytes alone, compare benefit per byte against the best standalone
 /// offer (at least half the optimum for additive savings). When region count
 /// also constrains admission, compare greedy plans priced by bytes, by slots,
@@ -111,6 +127,21 @@ mod tests {
             setup_ns: setup,
         }
     }
+    #[test]
+    fn smaller_budgets_use_funded_net_savings() {
+        let a = offer(1, 10, 2, 3);
+        let b = offer(2, 9, 0, 0);
+        let c = offer(1, 4, 0, 0);
+        assert_eq!(smaller_region_limit([]), None);
+        assert_eq!(smaller_region_limit([a]), None);
+        assert_eq!(smaller_region_limit([a; 5]), NonZeroUsize::new(2));
+        assert_eq!(smaller_region_limit([c, a, b, c, a]), NonZeroUsize::new(3));
+        assert_eq!(
+            smaller_region_limit([c, a, b, c, a, offer(1, 1, 0, 0), c, c]),
+            NonZeroUsize::new(3)
+        );
+    }
+
     #[test]
     fn phases_share_one_allocation_and_setup_can_preclude_offload() {
         let options = [

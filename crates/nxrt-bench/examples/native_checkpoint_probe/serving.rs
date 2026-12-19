@@ -61,6 +61,8 @@ struct DriftSearch {
     include_split: bool,
     /// Probe this many single-owner splits after measuring the whole fleet.
     split_probes: Option<NonZeroUsize>,
+    /// Additional smaller admissions per shortlisted split on prediction mismatch.
+    split_retries: Option<NonZeroUsize>,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
     #[serde(default)]
     require_drift_decode: bool,
@@ -130,6 +132,8 @@ struct Placement {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     prefill_only: Vec<usize>,
     decode_only: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<split_probes::Recovery>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_guard: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -631,6 +635,9 @@ impl Config {
 
     fn for_candidate(&self, placement: &Placement) -> std::borrow::Cow<'_, Self> {
         let mut config = std::borrow::Cow::Borrowed(self);
+        if let Some(retry) = placement.recovery {
+            config.to_mut().ane_max_regions = Some(retry.region_limit);
+        }
         for &i in &placement.prefill_only {
             config.to_mut().models[i].ane_decode = false;
         }
@@ -1254,7 +1261,7 @@ fn serve(
 struct UnfundedCut(usize);
 
 type Assigned = Vec<Vec<(u32, NonZeroUsize)>>;
-fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
+fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<(Assigned, Option<NonZeroUsize>)> {
     let mut offers = vec![];
     let mut regions = vec![];
     for (i, (entry, model)) in ready.iter().zip(&config.models).enumerate() {
@@ -1322,7 +1329,16 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
         "{}",
         json!({"budget":config.ane_weight_bytes,"assigned":plan.bytes,"region_limit":config.ane_max_regions,"assigned_regions":plan.selected.len(),"estimated_savings_ms":plan.savings_ns as f64/1e6})
     );
-    Ok(assigned)
+    let smaller = config
+        .drift_search
+        .as_ref()
+        .and_then(|s| s.split_retries)
+        .and_then(|_| {
+            nxrt_scheduler::residency::smaller_region_limit(
+                plan.selected.iter().map(|&i| offers[i]),
+            )
+        });
+    Ok((assigned, smaller))
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -2076,12 +2092,14 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         let mut approved = vec![];
         let config = config.for_candidate(&drift);
         println!("{}", json!({"calibrating_drift":drift}));
+        let mut smaller = None;
         let mut rejection = "latency_limits";
         let score = with_workers(
             &config,
             &drift,
             config.drift_search.is_none(),
-            |workers, assigned, _, _ready| {
+            |workers, assigned, admission, _ready| {
+                smaller = admission.smaller;
                 if let Some(candidate) =
                     split_probes::tile_candidate(&config, &drift, _ready, assigned)?
                 {
@@ -2175,6 +2193,9 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 json!({"candidate":drift,"rejected":"prediction_mismatch",
                 "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
             );
+            if let Some(candidate) = split_probes::retry(&config, &drift, mismatch.model, smaller) {
+                pending.push_back(candidate);
+            }
             continue;
         }
         let score = score?;
@@ -2316,6 +2337,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
 }
 
 struct Validation {
+    smaller: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     host_ns: Vec<Option<NonZeroU64>>,
     #[cfg(feature = "ane")]
@@ -2394,8 +2416,9 @@ fn with_workers<T>(
             .iter()
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let assigned = assign(config, &ready)?;
+        let (assigned, smaller) = assign(config, &ready)?;
         let mut validation = Validation {
+            smaller,
             #[cfg(feature = "ane")]
             host_ns: vec![None; workers.len()],
             #[cfg(feature = "ane")]
@@ -2769,7 +2792,7 @@ mod tests {
             drift_search: None,
         };
         let sessions = [ready(), ready()];
-        let slots = assign(&config, &sessions).unwrap();
+        let slots = assign(&config, &sessions).unwrap().0;
         assert!(slots[0].is_empty());
         assert_eq!(slots[1], [(42, NonZeroUsize::new(100).unwrap())]);
         // Only the second worker has a region left to bind.
@@ -2778,13 +2801,13 @@ mod tests {
         let mut config = config;
         config.ane_weight_bytes = 200;
         config.setup_us_per_region = 0;
-        let both = assign(&config, &[ready(), ready()]).unwrap();
+        let both = assign(&config, &[ready(), ready()]).unwrap().0;
         assert!(both.iter().all(|regions| regions.len() == 1));
         config.ane_max_regions = Some(NonZeroUsize::MIN);
-        assert_eq!(assign(&config, &[ready(), ready()]).unwrap(), slots);
+        assert_eq!(assign(&config, &[ready(), ready()]).unwrap().0, slots);
         config.models[0].setup_us_per_region = Some(0);
         config.models[1].setup_us_per_region = Some(200);
-        let slots = assign(&config, &[ready(), ready()]).unwrap();
+        let slots = assign(&config, &[ready(), ready()]).unwrap().0;
         assert_eq!(slots[0].len(), 1);
         assert!(slots[1].is_empty());
     }
@@ -2954,6 +2977,57 @@ mod tests {
         assert!(config.models[0].ane_decode);
         config.models[0].pipeline_cuts[1] = cut(1);
         assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn split_retries_reserve_each_variant_and_only_reduce_the_failed_owner() -> anyhow::Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "ane_max_regions":12, "setup_us_per_region":0, "runs":3,
+            "models":[model(1),model(1)],
+            "drift_search":{
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "split_retries":2, "max_candidates":6
+            }
+        }))?;
+        config.models[0].ane_tile_search_max = Some(nz(256));
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("split_probes")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(7);
+        config.placements()?;
+        let mut split = Placement {
+            whole: vec![1],
+            decode_only: vec![0],
+            ..Default::default()
+        };
+        let retry = |p: &Placement, i, n| split_probes::retry(&config, p, i, NonZeroUsize::new(n));
+        assert!(retry(&split, 1, 5).is_none());
+        assert!(retry(&split, 0, 0).is_none());
+        let first = retry(&split, 0, 5).unwrap();
+        assert!(split_probes::tile_candidate(&config, &first, &[], &vec![])?.is_none());
+        assert_eq!(config.for_candidate(&first).ane_max_regions, Some(nz(5)));
+        assert_eq!(config.ane_max_regions, Some(nz(12)));
+        assert!(retry(&retry(&first, 0, 3).unwrap(), 0, 1).is_none());
+        split.tile_rows.push((0, nz(192)));
+        assert_eq!(retry(&split, 0, 5).unwrap().tile_rows, split.tile_rows);
+        split.cuts.push((0, nz(3)));
+        assert!(retry(&split, 0, 5).is_none());
+        config.models[0].ane_tile_search_max = None;
+        config.drift_search.as_mut().unwrap().split_probes = None;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("split_retries")
+        );
         Ok(())
     }
 
@@ -3276,6 +3350,7 @@ mod tests {
                 max_validation_candidates: None,
                 include_split: false,
                 split_probes: None,
+                split_retries: None,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
                 amortize_setup: false,
@@ -3498,6 +3573,7 @@ mod tests {
             config.models[0].id = Some("first".into());
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
+                recovery: None,
                 combination: None,
                 guarded_rows: vec![],
                 cuts: vec![],
