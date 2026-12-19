@@ -1482,6 +1482,14 @@ pub(super) fn deliver_driver_event(
     event: DriverEvent,
     grace: Duration,
 ) -> Result<(), DriverDeliveryError> {
+    crate::worker::event_callback(|| deliver_to_receiver(events, event, grace))
+}
+
+fn deliver_to_receiver(
+    events: &DriverEventSender,
+    event: DriverEvent,
+    grace: Duration,
+) -> Result<(), DriverDeliveryError> {
     let mut pending = match events.try_send(event) {
         Ok(()) => return Ok(()),
         Err(mpsc::error::TrySendError::Full(event)) => event,

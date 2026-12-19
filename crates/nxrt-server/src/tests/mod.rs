@@ -3347,6 +3347,24 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
     })
     .await
     .expect("worker 1 reports failure");
+    for path in ["/health", "/v1/status"] {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["runtime_health"], "degraded");
+        assert_eq!(
+            body[if path == "/health" {
+                "ready"
+            } else {
+                "healthy"
+            }],
+            true
+        );
+    }
 
     let after = router
         .clone()
@@ -3378,6 +3396,9 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
             .to_vec(),
     )
     .unwrap();
+    assert!(metrics.contains("onnx_genai_runtime_degraded 1\n"));
+    assert!(metrics.contains("onnx_genai_worker_failed 1\n"));
+    assert!(metrics.contains("onnx_genai_runtime_ready 1\n"));
     assert!(
         metrics.contains(&format!("onnx_genai_host_ram_used_bytes {worker0_only}\n")),
         "metrics must use the same live shared-ledger snapshot:\n{metrics}"

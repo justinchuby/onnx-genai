@@ -32,6 +32,7 @@ struct Pin;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReleaseBehavior {
     Complete,
+    Unknown,
     Quarantine,
 }
 
@@ -156,6 +157,9 @@ impl DeviceAllocator for TestAllocator {
                 self.releases.fetch_add(1, Ordering::Relaxed);
 
                 AllocationReleaseOutcome::complete(ReleaseAccounting::eager(bytes as u64))
+            }
+            ReleaseBehavior::Unknown => {
+                AllocationReleaseOutcome::completion_unknown(ptr.as_ptr() as usize, bytes, align)
             }
             ReleaseBehavior::Quarantine => AllocationReleaseOutcome::quarantined(
                 ReleaseAccounting::new(bytes as u64, 0),
@@ -943,6 +947,44 @@ fn quarantined_rollback_keeps_charge_and_prevents_reuse() {
 }
 
 #[test]
+fn release_health_counts_unknown_completion_once() {
+    let fixture = Fixture::new(DeviceKey::HOST, 4096, unlimited());
+    *fixture.allocator.release_behavior.lock().unwrap() = ReleaseBehavior::Unknown;
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let allocation = binding
+        .allocate(
+            AllocationRequest::managed(
+                64,
+                1,
+                Tier::Host,
+                MemoryRole::Weights,
+                fixture.holder.clone(),
+                64,
+            ),
+            AllocationPublication::exclusive(64, 64, 1),
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.manager.release_health().unwrap().completion_unknown,
+        0
+    );
+    assert!(allocation.release_now().unwrap().is_quarantined());
+    for _ in 0..2 {
+        let health = fixture.manager.release_health().unwrap();
+        assert_eq!((health.device_losses, health.completion_unknown), (0, 1));
+        assert_eq!(
+            health
+                .mechanisms
+                .iter()
+                .map(|m| m.quarantined_bytes)
+                .sum::<u64>(),
+            64
+        );
+    }
+    fixture.allocator.cleanup();
+}
+
+#[test]
 fn quarantine_never_uses_allocation_length_to_refund_rounded_charge() {
     let fixture = Fixture::new(DeviceKey::HOST, 4096, unlimited());
     fixture.allocator.quarantine();
@@ -1601,6 +1643,7 @@ fn device_loss_broadcasts_to_all_sibling_contexts_without_manager_locks() {
     manager
         .invalidate_device(DeviceKey::device(0), "shared device loss")
         .unwrap();
+    assert_eq!(manager.release_health().unwrap().device_losses, 1);
     assert_eq!(first.calls.load(Ordering::Relaxed), 1);
     assert_eq!(second.calls.load(Ordering::Relaxed), 1);
     assert!(matches!(

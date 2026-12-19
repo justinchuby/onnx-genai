@@ -194,6 +194,8 @@ pub(crate) fn build_llama_model_meta_from_props(
 
 #[derive(Debug, Serialize)]
 pub(crate) struct HealthResponse {
+    runtime_health: &'static str,
+    ready: bool,
     status: &'static str,
     model: String,
 }
@@ -209,6 +211,7 @@ pub(crate) struct HealthResponse {
 pub(crate) struct NodeStatus {
     node_id: String,
     healthy: bool,
+    runtime_health: &'static str,
     kv_usage: f32,
     kv_pages_used: u32,
     kv_pages_total: u32,
