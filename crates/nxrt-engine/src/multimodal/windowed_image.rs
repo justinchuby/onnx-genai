@@ -10,8 +10,8 @@ use anyhow::{Context, ensure};
 use nxrt_ep_api::{ExecutionProvider, resources::ExecutionResources};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
-use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OnnxLoadLimits};
-use nxrt_metadata::SequenceInputKind;
+use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OnnxLoadLimits};
+use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     gguf::{
@@ -20,11 +20,198 @@ use nxrt_mobius::{
     },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
+use nxrt_model_io::{
+    ChatMessage, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
+    TokenizationOptions, TokenizerAsset, tokenizer_asset::PreparedGgufTokenizer,
+};
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+};
 
 const LOGITS_INDEX: &str = "logits_indices";
+
+#[derive(Clone, Copy)]
+struct ImagePromptTokens {
+    start: i64,
+    placeholder: i64,
+    end: i64,
+}
+
+impl ImagePromptTokens {
+    fn resolve(template: &str, model: &PreparedGgufTokenizer) -> anyhow::Result<Self> {
+        const LEFT: &str = "NXRT_IMAGE_PROBE_LEFT";
+        const RIGHT: &str = "NXRT_IMAGE_PROBE_RIGHT";
+        const LIMITS: TemplateLimits = TemplateLimits {
+            max_output_bytes: NonZeroUsize::new(4096).unwrap(),
+            max_operations: NonZeroU64::new(100_000).unwrap(),
+        };
+        fn split(output: &str) -> anyhow::Result<(&str, &str, &str)> {
+            ensure!(
+                output.matches(LEFT).count() == 1 && output.matches(RIGHT).count() == 1,
+                "decoder tokenizer.chat_template must preserve both image probe text anchors exactly once"
+            );
+            let (prefix, rest) = output.split_once(LEFT).expect("checked left anchor");
+            let (middle, suffix) = rest.split_once(RIGHT).context(
+                "decoder tokenizer.chat_template reordered the image probe text anchors",
+            )?;
+            Ok((prefix, middle, suffix))
+        }
+        let tokenizer = &model.tokenizer;
+        let facts = &model.facts;
+        let template = ChatTemplate::from_source_with_special_tokens(
+            template,
+            facts
+                .bos_token_id
+                .and_then(|id| tokenizer.inner().id_to_token(id)),
+            model
+                .primary_eos_token_id
+                .and_then(|id| tokenizer.inner().id_to_token(id)),
+        );
+        let render = |image| {
+            let parts = vec![
+                TemplateContentPart::Text { text: LEFT.into() },
+                if image {
+                    TemplateContentPart::Image
+                } else {
+                    TemplateContentPart::Text {
+                        text: String::new(),
+                    }
+                },
+                TemplateContentPart::Text { text: RIGHT.into() },
+            ];
+            let mut message = ChatMessage::new("user", "");
+            message.content = TemplateContent::Parts(parts);
+            template.render_with_limited_kwargs(
+                &[message],
+                None,
+                true,
+                None,
+                &Default::default(),
+                LIMITS,
+            )
+        };
+        let control = render(false).context("render embedded decoder template without an image")?;
+        let image =
+            render(true).context("render embedded decoder template with one typed image")?;
+        let (before, empty, after) = split(&control)?;
+        let (image_before, middle, image_after) = split(&image)?;
+        ensure!(
+            empty.is_empty() && before == image_before && after == image_after,
+            "decoder tokenizer.chat_template must insert one span only for a typed image, not the empty text control, without changing surrounding text"
+        );
+        let encode = |text| {
+            tokenizer.encode_with_options(
+                text,
+                TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+        };
+        let tokens = encode(middle)?;
+        let &[start, placeholder, end] = tokens.as_slice() else {
+            anyhow::bail!(
+                "decoder tokenizer.chat_template must render an image opener, placeholder and closer as three tokens; rendered {} tokens at the image boundary",
+                tokens.len()
+            );
+        };
+        ensure!(
+            start != placeholder
+                && placeholder != end
+                && start != end
+                && facts
+                    .image_token_id
+                    .is_none_or(|declared| declared == placeholder),
+            "decoder tokenizer.chat_template has conflicting image roles: opener {start}, placeholder {placeholder}, closer {end}, tokenizer image token {:?}; require three distinct tokens and a matching declared placeholder",
+            facts.image_token_id
+        );
+        let mut spellings = String::new();
+        for id in [start, placeholder, end] {
+            ensure!(
+                !facts.eos_token_id.contains(&id)
+                    && [
+                        facts.bos_token_id,
+                        facts.eot_token_id,
+                        facts.sep_token_id,
+                        facts.pad_token_id,
+                        facts.decoder_start_token_id,
+                        facts.audio_token_id,
+                        facts.video_token_id,
+                    ]
+                    .into_iter()
+                    .all(|reserved| reserved != Some(id)),
+                "decoder tokenizer.chat_template image token ID {id} collides with a different decoder token role"
+            );
+            let spelling = tokenizer.inner().id_to_token(id)
+                .with_context(|| format!("decoder tokenizer.chat_template image token ID {id} is not in the decoder tokenizer"))?;
+            ensure!(
+                tokenizer.inner().is_special_token(&spelling),
+                "decoder tokenizer.chat_template image token ID {id} ({spelling:?}) must be an original special token"
+            );
+            spellings.push_str(&spelling);
+        }
+        ensure!(
+            middle == spellings,
+            "decoder tokenizer.chat_template must render the three literal special tokens without normalization"
+        );
+        let control_ids = encode(&control).context("tokenize the complete empty text probe")?;
+        if let Some(id) = control_ids.iter().find(|id| tokens.contains(id)) {
+            anyhow::bail!(
+                "decoder tokenizer.chat_template emitted reserved image token ID {id} in the empty text control; keep image tokens inside the typed image slot"
+            );
+        }
+        let image_ids = encode(&image).context("tokenize the complete typed image probe")?;
+        let boundary = image_before.len() + LEFT.len();
+        let left = encode(&image[..boundary])?;
+        let right = encode(&image[boundary + middle.len()..])?;
+        // The text control has no special-token split point, so its ordinary
+        // text can merge across the empty slot. Only the image render must split here.
+        ensure!(
+            image_ids
+                .iter()
+                .eq(left.iter().chain(&tokens).chain(&right))
+                && !left.iter().chain(&right).any(|id| tokens.contains(id)),
+            "decoder tokenizer.chat_template must tokenize as one contiguous image token triple at the proven boundary with no other reserved image tokens"
+        );
+        Ok(Self {
+            start: i64::from(start),
+            placeholder: i64::from(placeholder),
+            end: i64::from(end),
+        })
+    }
+
+    fn contains(self, id: i64) -> bool {
+        [self.start, self.placeholder, self.end].contains(&id)
+    }
+
+    fn check_span(self, before: &[i64], after: &[i64]) -> anyhow::Result<()> {
+        ensure!(
+            before.last() == Some(&self.start)
+                && after.first() == Some(&self.end)
+                && before[..before.len() - 1]
+                    .iter()
+                    .chain(&after[1..])
+                    .all(|&id| !self.contains(id)),
+            "image boundary at lexical row {} requires exactly one start/end pair (IDs {} and {}) immediately around the feature insertion; remove the image placeholder and any extra image tokens",
+            before.len(),
+            self.start,
+            self.end
+        );
+        Ok(())
+    }
+}
+
+/// A checked request borrows the exact prompt and bytes used to size its cache,
+/// positions, and projector. Nothing in this plan mutates a decoder.
+struct PreparedWindowedImage<'a> {
+    ids: &'a [i64],
+    insert_at: usize,
+    image: PlannedEncodedImage<'a>,
+    positions: MropePositions,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct WindowedImageOptions {
@@ -48,19 +235,26 @@ pub struct WindowedImageOutput {
 /// One CPU request sequence: one complete image prefill, then text appends.
 /// The supplied GGUF groups already own their admitted original mappings.
 pub struct WindowedImageSession {
-    vision: ResolvedWindowedVision,
+    preparation: WindowedImagePreparation,
     vision_weights: Vec<KeyedWeightFile>,
     embeddings: InferenceSession,
     decoder: InferenceSession,
     cache: Vec<CacheSlot>,
-    kv_bytes_per_row: usize,
     cpu: Arc<CpuExecutionProvider>,
-    options: WindowedImageOptions,
-    budget: NonZeroUsize,
+    load_limits: OnnxLoadLimits,
     width: usize,
-    input_vocab: usize,
     output_vocab: usize,
     cursor: MropeCursor,
+}
+
+struct WindowedImagePreparation {
+    vision: ResolvedWindowedVision,
+    delimiters: ImagePromptTokens,
+    max_encoded_bytes: NonZeroUsize,
+    max_peak_kv_bytes: NonZeroUsize,
+    budget: NonZeroUsize,
+    input_vocab: usize,
+    kv_bytes_per_row: usize,
 }
 
 struct CacheSlot {
@@ -72,6 +266,8 @@ struct CacheSlot {
 }
 
 impl WindowedImageSession {
+    /// The admitted decoder must own an embedded chat template that proves
+    /// one typed image slot. Companion files cannot override its image roles.
     pub fn new(
         decoder: &AdmittedGgufGroup<'_>,
         projector: &AdmittedGgufGroup<'_>,
@@ -94,8 +290,42 @@ impl WindowedImageSession {
             MAX_IMAGE_PIXELS,
         )
         .context("resolve the admitted windowed image projector")?;
+        let index = decoder.index();
+        let Some(GgufMetadataValue::String(template)) =
+            index.index.metadata.get("tokenizer.chat_template")
+        else {
+            anyhow::bail!(
+                "windowed image requests require decoder-owned tokenizer.chat_template to declare the image boundary; use a decoder with its original typed image template"
+            );
+        };
+        let source = &decoder.sources()[index.source_order[0]];
+        let asset = TokenizerAsset {
+            path: source.source().path().to_path_buf(),
+            format: if index
+                .index
+                .metadata
+                .contains_key("tokenizer.huggingface.json")
+            {
+                TokenizerArtifactFormat::GgufHuggingFaceJson
+            } else {
+                TokenizerArtifactFormat::GgufVocabulary
+            },
+        };
+        let delimiters =
+            ImagePromptTokens::resolve(template, &asset.load_from_gguf_source(source)?)
+                .context("bind decoder-owned image prompt roles to its admitted tokenizer")?;
         let built = gguf::build_mrope_with_logits_indices(decoder, options.build, LOGITS_INDEX)
             .context("build the opt-in MRoPE image decoder")?;
+        ensure!(
+            [delimiters.start, delimiters.placeholder, delimiters.end]
+                .into_iter()
+                .all(|id| { usize::try_from(id).is_ok_and(|id| id < built.input_vocab) }),
+            "image opener, placeholder and closer IDs {}, {} and {} must fit the decoder's {}-row embedding table; use the original matching GGUF tokenizer",
+            delimiters.start,
+            delimiters.placeholder,
+            delimiters.end,
+            built.input_vocab
+        );
         let budget = NonZeroUsize::new(built.max_sequence_length)
             .context("windowed image decoder must declare a positive physical context")?;
         let width = built.input_embedding.logical_shape[1];
@@ -181,17 +411,22 @@ impl WindowedImageSession {
         let decoder = cpu_session(built.graph, weights, &cpu, options.load_limits)
             .context("load the windowed image decoder")?;
         Ok(Self {
-            vision,
+            preparation: WindowedImagePreparation {
+                vision,
+                delimiters,
+                max_encoded_bytes: options.max_encoded_bytes,
+                max_peak_kv_bytes: options.max_peak_kv_bytes,
+                budget,
+                input_vocab: built.input_vocab,
+                kv_bytes_per_row,
+            },
             vision_weights: projector.keyed_files(),
             embeddings,
             decoder,
             cache,
-            kv_bytes_per_row,
             cpu,
-            options,
-            budget,
+            load_limits: options.load_limits,
             width,
-            input_vocab: built.input_vocab,
             output_vocab: built.output_vocab,
             cursor: MropeCursor::default(),
         })
@@ -203,52 +438,31 @@ impl WindowedImageSession {
 
     /// Prefill one still image between pretokenized text chunks. Include the
     /// actual model start/end image delimiters in `ids` immediately before
-    /// and after `insert_at`. This API never scans for or replaces a sentinel.
+    /// and after `insert_at`. This API validates that boundary, never searches
+    /// for an insertion point or attests how the caller rendered the prompt.
     pub fn prefill_image(
         &mut self,
         ids: &[i64],
         insert_at: usize,
         encoded: &[u8],
     ) -> anyhow::Result<WindowedImageOutput> {
+        let retained_rows = self.cursor.kv_rows();
         ensure!(
-            self.cursor.kv_rows() == 0,
+            retained_rows == 0,
             "windowed image prefill is only allowed on a new sequence; continue with text or start a new session"
         );
-        ensure!(
-            (1..ids.len()).contains(&insert_at),
-            "image insertion boundary {insert_at} must leave text before and after the image within {} lexical rows; include the model's actual media delimiters",
-            ids.len()
-        );
-        self.validate_ids(ids)?;
-        let byte_budget = self
-            .options
-            .max_encoded_bytes
-            .min(NonZeroUsize::new(MAX_ENCODED_MEDIA_BYTES).expect("positive media byte ceiling"));
-        let (min, max) = self.vision.pixel_area();
-        let image = PlannedEncodedImage::for_pixel_area_resize(
-            encoded,
-            byte_budget,
-            self.vision.patch_size(),
-            self.vision.spatial_merge(),
-            min,
-            max,
-        )
-        .context("plan the encoded still image before decoding")?;
+        let PreparedWindowedImage {
+            ids,
+            insert_at,
+            image,
+            positions,
+        } = self
+            .preparation
+            .plan(retained_rows, ids, insert_at, encoded)?;
+        let vision = &self.preparation.vision;
         let grid = image.grid();
-        let positions = self.cursor.append(
-            &[
-                MropeSpan::Text(NonZeroUsize::new(insert_at).expect("checked nonempty prefix")),
-                MropeSpan::StillImage(grid),
-                MropeSpan::Text(
-                    NonZeroUsize::new(ids.len() - insert_at).expect("checked nonempty suffix"),
-                ),
-            ],
-            self.budget,
-        )?;
-        self.admit_kv_peak(positions.continuation())?;
         let (width, height) = grid.pixel_dimensions();
-        let projector = self
-            .vision
+        let projector = vision
             .build_for_pixels((width as usize, height as usize))
             .context("admit exact image rectangle before decoding pixels")?;
         let rows = grid.merged_feature_count();
@@ -259,14 +473,14 @@ impl WindowedImageSession {
             projector.projected_width,
             self.width
         );
-        let interpolation = match self.vision.interpolation {
+        let interpolation = match vision.interpolation {
             ImageInterpolation::PillowBicubic => Interpolation::PillowBicubic,
         };
         let (shape, pixel_values) = image.into_nchw(
             interpolation,
             &Normalization::MeanStd {
-                mean: self.vision.mean,
-                std: self.vision.std,
+                mean: vision.mean,
+                std: vision.std,
             },
         )?;
         let pixels = Tensor::from_f32(&shape, &pixel_values)?;
@@ -275,7 +489,7 @@ impl WindowedImageSession {
             projector.artifact.graph,
             self.vision_weights.clone(),
             &self.cpu,
-            self.options.load_limits,
+            self.load_limits,
         )
         .context("load the exact-rectangle CPU projector")?;
         let features = run_one(&mut vision, &[("pixel_values", &pixels)], "image_features")?;
@@ -297,52 +511,26 @@ impl WindowedImageSession {
             self.cursor.kv_rows() > 0,
             "prefill one still image before appending text"
         );
-        self.validate_ids(ids)?;
-        let count = NonZeroUsize::new(ids.len())
-            .context("text continuation needs at least one lexical token")?;
-        let positions = self.cursor.append(&[MropeSpan::Text(count)], self.budget)?;
-        self.admit_kv_peak(positions.continuation())?;
-        let empty = Tensor::zeros(DataType::Float32, vec![0, self.width])?;
-        self.run_append(ids, 0, &empty, 0, positions)
-    }
-
-    fn admit_kv_peak(&self, next: MropeCursor) -> anyhow::Result<()> {
         let past_rows = self.cursor.kv_rows();
-        let next_rows = next.kv_rows();
-        let limit = self.options.max_peak_kv_bytes;
-        // The committed cache stays live until all replacement outputs pass validation.
-        let requested = past_rows
-            .checked_add(next_rows)
-            .and_then(|rows| rows.checked_mul(self.kv_bytes_per_row))
-            .with_context(|| {
-                format!(
-                    "windowed CPU cache peak for {past_rows} committed and {next_rows} replacement KV rows at {} bytes per row exceeds addressable memory and the {limit}-byte Host KV limit; shorten the request",
-                    self.kv_bytes_per_row
-                )
-            })?;
-        ensure!(
-            requested <= limit.get(),
-            "windowed CPU cache peak requests {requested} bytes for {past_rows} committed and {next_rows} replacement KV rows, exceeding the {limit}-byte Host KV limit; shorten the text or use a smaller image"
-        );
-        Ok(())
-    }
-
-    fn validate_ids(&self, ids: &[i64]) -> anyhow::Result<()> {
-        let past = self.cursor.kv_rows();
-        ensure!(
-            ids.len() <= self.budget.get() - past,
-            "{} lexical rows with {past} cached rows exceed the {}-row physical context; use less text",
-            ids.len(),
-            self.budget
-        );
-        for (index, &id) in ids.iter().enumerate() {
-            ensure!(
-                usize::try_from(id).is_ok_and(|id| id < self.input_vocab),
-                "lexical token {index} has ID {id} outside the decoder's {}-row embedding table; use the model tokenizer without virtual media sentinels",
-                self.input_vocab
+        self.preparation.validate_ids(ids, past_rows)?;
+        if let Some((index, id)) = ids
+            .iter()
+            .enumerate()
+            .find(|&(_, &id)| self.preparation.delimiters.contains(id))
+        {
+            anyhow::bail!(
+                "text continuation token {index} contains reserved image token ID {id}; append text without image delimiters or placeholders, or start a new image request"
             );
         }
-        Ok(())
+        let count = NonZeroUsize::new(ids.len())
+            .context("text continuation needs at least one lexical token")?;
+        let positions = self.cursor.append_with_admission(
+            &[MropeSpan::Text(count)],
+            self.preparation.budget,
+            |rows| self.preparation.admit_kv_peak(past_rows, rows),
+        )?;
+        let empty = Tensor::zeros(DataType::Float32, vec![0, self.width])?;
+        self.run_append(ids, 0, &empty, 0, positions)
     }
 
     fn run_append(
@@ -431,6 +619,90 @@ impl WindowedImageSession {
             cursor,
             image_feature_rows,
         })
+    }
+}
+
+impl WindowedImagePreparation {
+    fn plan<'a>(
+        &self,
+        retained_rows: usize,
+        ids: &'a [i64],
+        insert_at: usize,
+        encoded: &'a [u8],
+    ) -> anyhow::Result<PreparedWindowedImage<'a>> {
+        ensure!(
+            (1..ids.len()).contains(&insert_at),
+            "image insertion boundary {insert_at} must leave text before and after the image within {} lexical rows; include the model's actual media delimiters",
+            ids.len()
+        );
+        self.validate_ids(ids, 0)?;
+        let (before, after) = ids.split_at(insert_at);
+        self.delimiters.check_span(before, after)?;
+        let byte_budget = self
+            .max_encoded_bytes
+            .min(NonZeroUsize::new(MAX_ENCODED_MEDIA_BYTES).expect("positive media byte ceiling"));
+        let (min, max) = self.vision.pixel_area();
+        let image = PlannedEncodedImage::for_pixel_area_resize(
+            encoded,
+            byte_budget,
+            self.vision.patch_size(),
+            self.vision.spatial_merge(),
+            min,
+            max,
+        )
+        .context("plan the encoded still image before decoding")?;
+        let positions = MropeCursor::default().append_with_admission(
+            &[
+                MropeSpan::Text(NonZeroUsize::new(before.len()).expect("checked nonempty prefix")),
+                MropeSpan::StillImage(image.grid()),
+                MropeSpan::Text(NonZeroUsize::new(after.len()).expect("checked nonempty suffix")),
+            ],
+            self.budget,
+            |rows| self.admit_kv_peak(retained_rows, rows),
+        )?;
+        Ok(PreparedWindowedImage {
+            ids,
+            insert_at,
+            image,
+            positions,
+        })
+    }
+
+    fn admit_kv_peak(&self, retained_rows: usize, replacement_rows: usize) -> anyhow::Result<()> {
+        let limit = self.max_peak_kv_bytes;
+        // A cold prefill can start at zero while an earlier turn's cache stays live.
+        let requested = retained_rows
+            .checked_add(replacement_rows)
+            .and_then(|rows| rows.checked_mul(self.kv_bytes_per_row))
+            .with_context(|| {
+                format!(
+                    "windowed CPU cache peak for {retained_rows} committed and {replacement_rows} replacement KV rows at {} bytes per row exceeds addressable memory and the {limit}-byte Host KV limit; shorten the request",
+                    self.kv_bytes_per_row
+                )
+            })?;
+        ensure!(
+            requested <= limit.get(),
+            "windowed CPU cache peak requests {requested} bytes for {retained_rows} committed and {replacement_rows} replacement KV rows, exceeding the {limit}-byte Host KV limit; shorten the text or use a smaller image"
+        );
+        Ok(())
+    }
+
+    fn validate_ids(&self, ids: &[i64], past: usize) -> anyhow::Result<()> {
+        ensure!(
+            past.checked_add(ids.len())
+                .is_some_and(|rows| rows <= self.budget.get()),
+            "{} lexical rows with {past} cached rows exceed the {}-row physical context; use less text",
+            ids.len(),
+            self.budget
+        );
+        for (index, &id) in ids.iter().enumerate() {
+            ensure!(
+                usize::try_from(id).is_ok_and(|id| id < self.input_vocab),
+                "lexical token {index} has ID {id} outside the decoder's {}-row embedding table; use the model tokenizer without virtual media sentinels",
+                self.input_vocab
+            );
+        }
+        Ok(())
     }
 }
 

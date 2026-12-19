@@ -27,10 +27,34 @@ mod oracle {
 
     impl Fixture {
         pub(super) fn qwen2vl_container(&self, sections: Option<&[u32]>) -> Vec<u8> {
+            self.qwen2vl_container_with_template(sections, Some(super::IMAGE_TEMPLATE))
+        }
+
+        pub(super) fn qwen2vl_container_with_template(
+            &self,
+            sections: Option<&[u32]>,
+            template: Option<&str>,
+        ) -> Vec<u8> {
             let mut facts = self.bare_facts(64);
+            facts.retain(|(name, _, _)| name != "tokenizer.chat_template");
+            if let Some(template) = template {
+                facts.push(("tokenizer.chat_template".into(), 8, wire::string(template)));
+            }
             for (name, _, value) in &mut facts {
                 if name == "general.architecture" {
                     *value = wire::string("qwen2vl");
+                } else if name == "tokenizer.huggingface.json" {
+                    let mut tokenizer: serde_json::Value =
+                        serde_json::from_slice(&value[8..]).unwrap();
+                    tokenizer["model"]["vocab"]["<image>"] = 7.into();
+                    let added = tokenizer["added_tokens"].as_array_mut().unwrap();
+                    for (id, content) in [(3, "c"), (4, "d"), (7, "<image>")] {
+                        added.push(serde_json::json!({
+                            "id": id, "content": content, "special": true, "single_word": false,
+                            "lstrip": false, "rstrip": false, "normalized": false
+                        }));
+                    }
+                    *value = wire::string(&tokenizer.to_string());
                 } else if let Some(suffix) = name.strip_prefix("llama.") {
                     *name = format!("qwen2vl.{suffix}");
                 }
@@ -104,6 +128,9 @@ mod oracle {
 use oracle::Fixture;
 
 const SECTIONS: [u32; 4] = [2, 1, 3, 0];
+const IMAGE_TEMPLATE: &str = "{% for part in messages[0].content %}{% if part.type == 'image' %}c<image>d{% else %}{{ part.text }}{% endif %}{% endfor %}";
+const SWAPPED_CONFIG: &[u8] =
+    br#"{"thinker_config":{"vision_start_token_id":4,"vision_end_token_id":3}}"#;
 
 #[derive(Debug)]
 struct MapFixture;
@@ -121,9 +148,20 @@ fn with_source(
     bytes: &[u8],
     run: impl FnOnce(&AdmittedGgufGroup<'_>, KeyedWeightFile, Arc<MapFixture>),
 ) {
+    with_source_files(bytes, None, run);
+}
+
+fn with_source_files(
+    bytes: &[u8],
+    unrelated_config: Option<&[u8]>,
+    run: impl FnOnce(&AdmittedGgufGroup<'_>, KeyedWeightFile, Arc<MapFixture>),
+) {
     let dir = tempfile::tempdir().unwrap();
     let name = "qwen2vl.gguf";
     std::fs::write(dir.path().join(name), bytes).unwrap();
+    if let Some(config) = unrelated_config {
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+    }
     let policy = Arc::new(MapFixture);
     let source = OpenedWeightSource::open_confined(dir.path(), name, name)
         .unwrap()
@@ -152,7 +190,7 @@ fn count(n: usize) -> NonZeroUsize {
 }
 
 fn fixture() -> Fixture {
-    let mut fixture = Fixture::new(24, vec![12, 12]);
+    let mut fixture = Fixture::with_vocab(24, vec![12, 12], 8);
     fixture.rotary_split_half = true;
     fixture
 }
@@ -352,6 +390,62 @@ fn qwen2vl_mrope_requires_declared_sections_without_changing_linear_build() {
 }
 
 #[test]
+fn windowed_image_requires_an_unambiguous_decoder_owned_template() {
+    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
+    use nxrt_ep_cpu::CpuExecutionProvider;
+
+    let fixture = fixture();
+    let projector_bytes = oracle::windowed_projector(fixture.hidden);
+    let options = WindowedImageOptions {
+        build: opts(),
+        load_limits: Default::default(),
+        max_encoded_bytes: count(8 * 1024),
+        max_peak_kv_bytes: count(16 * 1024),
+    };
+    with_source(&projector_bytes, |projector, _, _| {
+        let cpu =
+            Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+        for (template, expected) in [
+            (None, "require decoder-owned tokenizer.chat_template"),
+            (
+                Some(IMAGE_TEMPLATE.replace("c<image>d", "")),
+                "rendered 0 tokens",
+            ),
+            (
+                Some(IMAGE_TEMPLATE.replace("c<image>d", "ccd")),
+                "conflicting image roles",
+            ),
+            (
+                Some(IMAGE_TEMPLATE.replace("c<image>d", "[EOS]<image>d")),
+                "collides with a different decoder token role",
+            ),
+            (
+                Some(format!("<image>{IMAGE_TEMPLATE}")),
+                "reserved image token ID 7 in the empty text control",
+            ),
+            (
+                Some(
+                    "{% for part in messages[0].content %}{% if loop.length == 3 and loop.index == 2 %}c<image>d{% endif %}{{ part.text }}{% endfor %}"
+                        .into(),
+                ),
+                "only for a typed image, not the empty text control",
+            ),
+        ] {
+            let decoder =
+                fixture.qwen2vl_container_with_template(Some(&SECTIONS), template.as_deref());
+            with_source_files(&decoder, Some(SWAPPED_CONFIG), |decoder, _, _| {
+                let Err(error) =
+                    WindowedImageSession::new(decoder, projector, options, cpu.clone())
+                else {
+                    panic!("invalid template must not allow image dispatch");
+                };
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            });
+        }
+    });
+}
+
+#[test]
 fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
     use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
     use nxrt_ep_cpu::CpuExecutionProvider;
@@ -371,7 +465,7 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
         // Two layers, two KV heads, 12 Float32 values per key or value per row.
         max_peak_kv_bytes: count(24 * 192),
     };
-    with_source(&decoder_bytes, |decoder, _, _| {
+    with_source_files(&decoder_bytes, Some(SWAPPED_CONFIG), |decoder, _, _| {
         with_source(&projector_bytes, |projector, _, _| {
             let cpu = Arc::new(
                 CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
@@ -399,12 +493,24 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             let mut session =
                 WindowedImageSession::new(decoder, projector, options, cpu.clone()).unwrap();
             assert!(session.append_text(&[1]).is_err());
+            for (ids, insertion) in [
+                (&prefix[..], 2),
+                (&[1, 2, 4, 3, 5], 3),
+                (&[3, 2, 3, 4, 5], 3),
+                (&[1, 2, 6, 4, 5], 3),
+                (&[7, 2, 3, 4, 5], 3),
+            ] {
+                let Err(error) = session.prefill_image(ids, insertion, image) else {
+                    panic!("wrong, swapped, or repeated image delimiters must not be admitted");
+                };
+                assert!(error.to_string().contains("exactly one start/end pair"));
+            }
             let too_large = vec![0; image.len() + 1];
             let Err(error) = session.prefill_image(&prefix, 3, &too_large) else {
                 panic!("oversized encoded bytes must fail before image decode");
             };
             assert!(format!("{error:#}").contains("input budget"), "{error:#}");
-            let Err(error) = session.prefill_image(&[1; 9], 3, image) else {
+            let Err(error) = session.prefill_image(&[1, 2, 3, 4, 5, 1, 1, 1, 1], 3, image) else {
                 panic!("fifteen image-expanded rows must not fit a fourteen-row context");
             };
             assert!(
@@ -434,6 +540,18 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             assert!(error.contains("requests 4800 bytes"), "{error}");
             assert!(error.contains("11 committed and 14 replacement"), "{error}");
             assert!(error.contains("4608-byte Host KV limit"), "{error}");
+            for id in [3, 4, 7] {
+                let Err(error) = session.append_text(&[6, id]) else {
+                    panic!("text-only continuation must reject the reserved image token {id}");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("reserved image token ID {id}")),
+                    "{error}"
+                );
+                assert_eq!(session.cursor(), first.cursor);
+            }
             assert!(session.prefill_image(&prefix, 3, image).is_err());
             assert_eq!(session.cursor(), first.cursor);
             let next = session.append_text(&[6, 1]).unwrap();

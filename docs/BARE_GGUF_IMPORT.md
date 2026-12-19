@@ -109,13 +109,23 @@ this opt-in graph does not enable multimodal serving.
 For an explicit Native CPU image request, `WindowedImageSession` pairs
 admitted decoder and projector sources. It accepts one encoded still-image
 prefill with caller-tokenized text and its image delimiters, then text-only
-appends. The same image plan supplies the projected row count and rotary
-coordinates. The session returns last-row logits and keeps physical KV rows
-separate from rotary continuation. Set `WindowedImageOptions::max_peak_kv_bytes`
+appends. The decoder's own embedded `tokenizer.chat_template` must render one
+typed image as a literal opener, placeholder and closer, all distinct special
+tokens in its tokenizer. The complete image probe must contain this triple
+exactly once at the image boundary, and the text control must contain none of
+those tokens. A companion config cannot supply or override these
+roles. Remove the placeholder, keeping the opener and closer immediately around
+the feature insertion. Text-only appends must not contain any of the three
+image tokens. This checks token placement, not how the caller rendered the
+prompt. The same byte-bound image plan
+supplies the projected row count and rotary coordinates. The session returns
+last-row logits and keeps physical KV rows separate from rotary continuation.
+Set `WindowedImageOptions::max_peak_kv_bytes`
 to cap the combined Host payload of committed and replacement K/V tensors.
-Requests exceeding that cap are rejected before pixel decoding or append
-execution, independently of the physical context limit. The cap is not a
-memory reservation and does not include weights, activations, or workspace.
+Requests exceeding that cap are rejected before allocating the position tape,
+decoding pixels, or executing an append, independently of the physical context
+limit. The cap is not a memory reservation and does not include weights,
+activations, or workspace.
 This API is not a CLI or HTTP serving route and does not admit audio or mixed
 media.
 
