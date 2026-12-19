@@ -739,7 +739,7 @@ struct Model {
     #[serde(default)]
     ane_tile_candidates: Vec<NonZeroUsize>,
     ane_tile_search_max: Option<NonZeroUsize>,
-    ane_tile_probes: Option<NonZeroUsize>,
+    ane_tile_probes: Option<usize>,
     ane_decode: bool,
     /// Preserve native decoder state when no fixed KV handoff is available.
     #[serde(default)]
@@ -763,8 +763,8 @@ fn default_tile_rows() -> NonZeroUsize {
 }
 
 impl Model {
-    fn tile_probes(&self) -> NonZeroUsize {
-        self.ane_tile_probes.unwrap_or(NonZeroUsize::MIN)
+    fn tile_probes(&self) -> usize {
+        self.ane_tile_probes.unwrap_or(1)
     }
 
     fn supports_split(&self) -> bool {
@@ -1154,10 +1154,10 @@ fn serve(
         )
     };
     let mut tile_offers = Vec::new();
-    if let Some(max) = tile_search {
-        for tile_rows in
-            profile.prefill_tile_candidates(admission_rows, max, model.tile_probes())?
-        {
+    if let Some(max) = tile_search
+        && let Some(probes) = NonZeroUsize::new(model.tile_probes())
+    {
+        for tile_rows in profile.prefill_tile_candidates(admission_rows, max, probes)? {
             let alternative = nxrt_ep_ane::prefill::Profile {
                 tile_rows,
                 ..profile
@@ -2411,7 +2411,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     },
                 )?;
                 if let Some(probes) = probes {
-                    pending.extend(probes.propose(&drift)?);
+                    pending.extend(probes.propose(&drift, _ready)?);
                 }
                 if drift.whole.len() == config.models.len() {
                     primary_setup_ms = charge.total_ms;
@@ -3422,7 +3422,7 @@ mod tests {
         let winners = split_probes::tile_candidates(&config, &split, &inputs)?;
         assert_eq!(winners.len(), 1);
         assert_eq!(winners[0].tile_rows, [(0, nz(192))]);
-        config.models[0].ane_tile_probes = Some(nz(2));
+        config.models[0].ane_tile_probes = Some(2);
         let winners = split_probes::tile_candidates(&config, &split, &inputs)?;
         assert_eq!(winners.len(), 2);
         assert_eq!(winners[0].tile_rows, [(0, nz(192))]);
@@ -3431,6 +3431,56 @@ mod tests {
         let (assigned, _) = assign(&config, &inputs)?;
         assert!(assigned[0].is_empty());
         assert_eq!(assigned[1], [(42, nz(100))]);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_extra_probes_choose_a_width_before_measuring_the_split() -> anyhow::Result<()> {
+        let mut owner = model(1);
+        owner.ane_tile_search_max = NonZeroUsize::new(256);
+        owner.ane_tile_probes = Some(0);
+        owner.ane_direct_input = true;
+        let config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
+            "models": [model(1), owner],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "max_candidates":3, "compare_staged":true
+            }
+        }))?;
+        let whole = config.placements()?.remove(0);
+        let propose = |tokens| -> anyhow::Result<_> {
+            let mut inputs = [ready(), ready()];
+            inputs[1].tokens = tokens;
+            let mut probes = split_probes::Samples::new(&config, &whole).unwrap();
+            let request = |prefill_ms| Measure {
+                guard_alternate: None,
+                queue_ms: 0.,
+                prefill_ms,
+                handoff_ms: 0.,
+                decode_ms: 0.,
+                worst_gap_ms: 0.,
+                predicted: vec![],
+            };
+            for i in 0..config.schedules().len() {
+                probes.record(i, &[request(1.), request(2.)])?;
+            }
+            probes.propose(&whole, &inputs)
+        };
+        for (tokens, expected) in [(150, 160), (84, 128)] {
+            let plans = propose(tokens)?;
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[1].staged, [1]);
+            for plan in plans {
+                assert_eq!(plan.decode_only, [1]);
+                assert!(split_probes::tile_owner(&plan).is_none());
+                let applied = config.for_candidate(&plan);
+                assert_eq!(applied.models[1].ane_tile_rows.get(), expected);
+                assert_eq!(applied.models[0].ane_tile_rows, default_tile_rows());
+            }
+        }
+        assert!(propose(0).unwrap_err().to_string().contains("model 1"));
         Ok(())
     }
 
@@ -3446,7 +3496,7 @@ mod tests {
                 "split_probes":1, "max_candidates":2
             }
         }))?;
-        config.models[0].ane_tile_probes = Some(nz(2));
+        config.models[0].ane_tile_probes = Some(2);
         assert!(
             config
                 .placements()
@@ -3701,7 +3751,7 @@ mod tests {
             for (prefill, queue) in [1., 10., 11.].into_iter().zip(queues) {
                 probes.record(0, &[request(15., 0.), request(prefill, queue)])?;
             }
-            let plans = probes.propose(&base)?;
+            let plans = probes.propose(&base, &[])?;
             assert_eq!(plans.len(), 1);
             Ok(plans[0].decode_only[0])
         };
@@ -3766,7 +3816,7 @@ mod tests {
                 &[request(50.), request(1.), request(300.), request(400.)],
             )?;
         }
-        let plans = probes.propose(&base)?;
+        let plans = probes.propose(&base, &[])?;
         assert_eq!(plans.len(), 2);
         for plan in &plans {
             assert_eq!(plan.decode_only, [1]);
@@ -3778,7 +3828,7 @@ mod tests {
         for s in 0..2 {
             tied.record(s, &[request(1.), request(1.), request(1.), request(1.)])?;
         }
-        assert_eq!(tied.propose(&base)?[0].decode_only, [0]);
+        assert_eq!(tied.propose(&base, &[])?[0].decode_only, [0]);
         config.drift_search.as_mut().unwrap().include_split = false;
         assert!(config.placements().is_err());
         Ok(())
