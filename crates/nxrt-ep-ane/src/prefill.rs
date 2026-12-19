@@ -3,6 +3,7 @@
 mod admission;
 mod calibration;
 pub use calibration::ProjectionDecision;
+mod multi;
 mod norm;
 mod packed;
 mod pair;
@@ -35,9 +36,11 @@ pub struct Profile {
     pub tile_rows: std::num::NonZeroUsize,
     /// Restrict mixed precision to large batches or include one-token decode.
     pub min_rows: std::num::NonZeroUsize,
-    /// Offer standalone packed projections for multi-row ANE execution.
+    /// Offer standalone and grouped packed projections for multi-row ANE execution.
     pub linear_prefill: bool,
     pub host_gflops: f64,
+    /// Sustained throughput for banks sharing the same activation on the host.
+    pub host_multi_gflops: f64,
     /// Effective packed host throughput for a single activation row.
     pub host_gemv_gflops: f64,
     pub ane_gemv_gflops: f64,
@@ -50,6 +53,7 @@ impl Profile {
     fn validate(self) -> Result<()> {
         if [
             self.host_gflops,
+            self.host_multi_gflops,
             self.host_gemv_gflops,
             self.ane_gemv_gflops,
             self.ane_gflops,
@@ -75,7 +79,8 @@ impl Profile {
                 && n.inputs()[2].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
                 && packed::candidate(g, &residual::plain(n));
         }
-        candidate(g, n) || (self.linear_prefill && packed::candidate(g, n))
+        candidate(g, n)
+            || (self.linear_prefill && (packed::candidate(g, n) || multi::candidate(g, n)))
     }
     fn decode(self, s: &Region) -> bool {
         self.min_rows.get() == 1 && matches!(s.op, Operation::SwiGlu { .. })
@@ -84,7 +89,7 @@ impl Profile {
         self.savings_us(s) > 0.
     }
     fn savings_us(self, s: &Region) -> f64 {
-        if matches!(s.op, Operation::Linear(_)) && (!self.linear_prefill || s.rows == 1) {
+        if !matches!(s.op, Operation::SwiGlu { .. }) && (!self.linear_prefill || s.rows == 1) {
             return 0.;
         }
         if self
@@ -99,6 +104,8 @@ impl Profile {
         let ops = 2. * s.rows as f64 * s.parameters() as f64;
         let (cpu_rate, ane_rate) = if s.rows == 1 {
             (self.host_gemv_gflops, self.ane_gemv_gflops)
+        } else if matches!(s.op, Operation::Multi(_)) {
+            (self.host_multi_gflops, self.ane_gflops)
         } else {
             (self.host_gflops, self.ane_gflops)
         };
@@ -267,14 +274,23 @@ impl MixedPrecisionProvider {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum Operation {
+    Multi(multi::Group),
     Linear(Format),
     SwiGlu { hidden: usize, formats: [Format; 3] },
 }
 impl Operation {
+    fn weight_slot(&self, bank: usize) -> usize {
+        if matches!(self, Self::Multi(_)) {
+            multi::weight_slot(bank)
+        } else {
+            1 + bank
+        }
+    }
     fn formats(&self) -> &[Format] {
         match self {
+            Self::Multi(group) => &group.formats,
             Self::Linear(f) => std::slice::from_ref(f),
             Self::SwiGlu { formats, .. } => formats,
         }
@@ -290,18 +306,21 @@ struct Region {
 impl Region {
     fn parameters(&self) -> usize {
         match self.op {
-            Operation::Linear(_) => self.k * self.n,
+            Operation::Multi(_) | Operation::Linear(_) => self.k * self.n,
             Operation::SwiGlu { hidden, .. } => hidden * (2 * self.k + self.n),
         }
     }
     fn max_width(&self) -> usize {
         let width = self.k.max(self.n);
         match self.op {
-            Operation::Linear(_) => width,
+            Operation::Multi(_) | Operation::Linear(_) => width,
             Operation::SwiGlu { hidden, .. } => width.max(hidden),
         }
     }
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == multi::OP {
+            return multi::Group::parse(node, shapes);
+        }
         if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul" {
             let (rows, k, n, format) = packed::matrix(node, shapes)?;
             nxrt_quantization::validate_gguf_format(format).ok()?;
@@ -438,7 +457,7 @@ impl Region {
                 .map_err(error)
         };
         enum Constants {
-            Linear(ane::Tensor),
+            Linear(Vec<ane::Tensor>),
             SwiGlu {
                 banks: Vec<(ane::Tensor, ane::Tensor, ane::Tensor)>,
                 half: ane::Tensor,
@@ -446,8 +465,16 @@ impl Region {
             },
         }
         let constants = match self.op {
+            Operation::Multi(ref group) => Constants::Linear(
+                group
+                    .widths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &n)| constant(i, 0..n, 0..self.k, [n, self.k]))
+                    .collect::<Result<_>>()?,
+            ),
             Operation::Linear(_) => {
-                Constants::Linear(constant(0, 0..self.n, 0..self.k, [self.n, self.k])?)
+                Constants::Linear(vec![constant(0, 0..self.n, 0..self.k, [self.n, self.k])?])
             }
             Operation::SwiGlu { hidden, .. } => {
                 let mut banks = Vec::new();
@@ -479,7 +506,11 @@ impl Region {
                 }
             };
             let y = match &constants {
-                Constants::Linear(weight) => project(&x, weight, 0).map_err(error)?,
+                Constants::Linear(weights) => weights
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| project(&x, w, i).map_err(error))
+                    .collect::<Result<Vec<_>>>()?,
                 Constants::SwiGlu { banks, half, one } => {
                     let mut sum = None;
                     for (gate, up, down) in banks {
@@ -500,11 +531,11 @@ impl Region {
                             Some(previous) => g.addition(&previous, &partial).map_err(error)?,
                         });
                     }
-                    sum.ok_or_else(|| error("empty SwiGLU contraction"))?
+                    vec![sum.ok_or_else(|| error("empty SwiGLU contraction"))?]
                 }
             };
             feeds.push(x);
-            outputs.push([y]);
+            outputs.push(y);
         }
         let targets: Vec<_> = outputs
             .iter()
@@ -524,33 +555,46 @@ impl Region {
             )));
         }
         let mut compiled: Vec<Program> = Vec::with_capacity(programs.len());
-        for (((executable, x), [y]), width) in
+        for (((executable, x), ys), width) in
             programs.into_iter().zip(feeds).zip(outputs).zip(widths)
         {
             let input_spec = executable.input(x).map_err(error)?;
-            let output_spec = executable.output(y).map_err(error)?;
-            let (input, output) = if let Some(full) = compiled.first() {
-                // SAFETY: view_as checks size and alignment and retains the allocation.
-                // All procedures are private to one bank lock. A synchronous run
-                // follows full input initialization and precedes every output read.
-                // Views never overlap across input and output allocations.
-                unsafe {
-                    (
-                        full.input.view_as(input_spec).map_err(error)?,
-                        full.output.view_as(output_spec).map_err(error)?,
-                    )
+            let surface = |spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
+                if let Some(storage) = full {
+                    // SAFETY: view_as checks size and alignment and retains the allocation.
+                    // A bank lock serializes all procedures and all surface accesses.
+                    // Every port owns separate storage on the largest procedure.
+                    unsafe { storage.view_as(spec).map_err(error) }
+                } else {
+                    spec.allocate().map_err(error)
                 }
-            } else {
-                (
-                    input_spec.allocate().map_err(error)?,
-                    output_spec.allocate().map_err(error)?,
+            };
+            let input = surface(input_spec, compiled.first().map(|p| &p.input))?;
+            let outputs: Box<[_]> = ys
+                .iter()
+                .enumerate()
+                .map(|(i, &y)| {
+                    surface(
+                        executable.output(y).map_err(error)?,
+                        compiled.first().map(|p| &p.outputs[i]),
+                    )
+                })
+                .collect::<Result<_>>()?;
+            let binding = if outputs.len() > 1 {
+                Some(
+                    executable
+                        .bind(&[&input], &outputs.iter().collect::<Vec<_>>())
+                        .map_err(error)?,
                 )
+            } else {
+                None
             };
             compiled.push(Program {
                 width,
                 executable,
                 input,
-                output,
+                outputs,
+                binding,
             });
         }
         Ok(compiled)
@@ -738,7 +782,8 @@ struct Program {
     width: usize,
     executable: ane::Executable,
     input: ane::TensorData,
-    output: ane::TensorData,
+    outputs: Box<[ane::TensorData]>,
+    binding: Option<ane::BoundExecution>,
 }
 // Address identity is valid only while all original owners are retained.
 // A provider has one tile policy, independent of executor shape-cache eviction.
@@ -756,7 +801,7 @@ impl BankKey {
                 .map(|b| (b.as_ptr() as usize, b.len()))
                 .collect(),
             dimensions: [region.k, region.n],
-            op: region.op,
+            op: region.op.clone(),
         }
     }
 }
@@ -906,15 +951,15 @@ struct Projection {
 }
 impl Kernel for Projection {
     fn can_run_in_place(&self, input_index: usize) -> bool {
-        matches!(self.boundary, Boundary::Plain)
+        !matches!(self.region.op, Operation::Multi(_))
+            && matches!(self.boundary, Boundary::Plain)
             && input_index == 0
             && self.region.k == self.region.n
             && self.region.rows <= self.shared.tile
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
-        self.immutable = flags
-            .get(1..=self.shared.banks.len())
-            .is_some_and(|weights| weights.iter().all(|&v| v));
+        self.immutable = (0..self.shared.banks.len())
+            .all(|i| flags.get(self.region.op.weight_slot(i)) == Some(&true));
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.execute_in_context(
@@ -955,36 +1000,54 @@ impl Kernel for Projection {
                 ));
             }
         };
-        let ([x, weights @ ..], [y]) = (inputs, outputs) else {
-            return Err(error(
-                "ANE projection requires an activation, weights and one output",
-            ));
+        let [x, weights @ ..] = inputs else {
+            return Err(error("ANE projection requires an activation"));
         };
         let r = &self.region;
-        let count = self.shared.banks.len();
-        if weights.len() < count
-            || weights[count..].iter().any(|v| !v.is_absent())
-            || !self.immutable
-        {
-            return Err(error(
-                "ANE prefill needs immutable projection weight inputs; keep runtime weights on host",
-            ));
+        let widths = match &r.op {
+            Operation::Multi(group) => &*group.widths,
+            _ => std::slice::from_ref(&r.n),
+        };
+        if outputs.len() != widths.len() || !self.immutable {
+            return Err(error(format!(
+                "ANE projection requires immutable banks and {} outputs",
+                widths.len()
+            )));
+        }
+        if let Operation::Multi(group) = &r.op {
+            group.validate(inputs, outputs)?;
+        } else {
+            let count = self.shared.banks.len();
+            if weights.len() < count || weights[count..].iter().any(|v| !v.is_absent()) {
+                return Err(error(
+                    "ANE projection requires the original weight slots without biases",
+                ));
+            }
         }
         let Some((&depth, prefix)) = x.shape.split_last() else {
             return Err(error("projection activation requires a feature axis"));
         };
         if depth != r.k
             || prefix.iter().try_fold(1usize, |n, d| n.checked_mul(*d)) != Some(r.rows)
-            || y.shape.split_last() != Some((&r.n, prefix))
             || x.dtype != DataType::Float32
-            || y.dtype != DataType::Float32
         {
             return Err(error(format!(
-                "expected F32 [{},{}] -> [{},{}], got {:?} {:?} -> {:?} {:?}",
-                r.rows, r.k, r.rows, r.n, x.dtype, x.shape, y.dtype, y.shape
+                "expected F32 activation [{},{}], got {:?} {:?}",
+                r.rows, r.k, x.dtype, x.shape
             )));
         }
-        host::validate_host_output("ANE projection", y)?;
+        for (y, n) in outputs.iter().zip(widths) {
+            if y.shape.split_last() != Some((n, prefix))
+                || y.dtype != DataType::Float32
+                || (!y.is_contiguous() && (r.rows > self.shared.tile || widths.len() > 1))
+            {
+                return Err(error(format!(
+                    "expected dense F32 projection output [{},{n}], got {:?} {:?}",
+                    r.rows, y.dtype, y.shape
+                )));
+            }
+            host::validate_host_output("ANE projection", y)?;
+        }
         let shared = &self.shared;
         let pairing = shared
             .pairing
@@ -1005,6 +1068,7 @@ impl Kernel for Projection {
             self.counters.compiled.fetch_add(1, Ordering::Relaxed);
         }
         if let (Some(wait), Some((norm, scale)), Some(skip)) = (pairing, normalization, skip) {
+            let y = &mut outputs[0];
             let timing = self.counters.timing.get().map(|t| &t[1]);
             shared.programs.submit(
                 guard,
@@ -1030,7 +1094,7 @@ impl Kernel for Projection {
                     let p = decode_program(bank, width)?;
                     let start = timing.map(|_| std::time::Instant::now());
                     p.executable
-                        .run(&[&p.input], Some(&[&p.output]), None)
+                        .run(&[&p.input], Some(&[&p.outputs[0]]), None)
                         .map_err(|e| {
                             error(format!(
                                 "SwiGLU decode width {width}: {e}. Retry without pairing"
@@ -1049,8 +1113,7 @@ impl Kernel for Projection {
                 },
                 |bank, row| {
                     let start = timing.map(|_| std::time::Instant::now());
-                    let result = decode_program(bank, row + 1)?
-                        .output
+                    let result = decode_program(bank, row + 1)?.outputs[0]
                         .as_f32_slice()
                         .map_err(error)?;
                     residual::add(y, skip, Some((0, &result[row * r.n..(row + 1) * r.n])))?;
@@ -1071,9 +1134,6 @@ impl Kernel for Projection {
             .ok_or_else(|| error("missing compiled ANE program"))?;
         // The extra two-row view is reserved for paired decode only.
         let programs = &programs[..programs.len() - usize::from(shared.pairing.is_some())];
-        if !y.is_contiguous() && r.rows > shared.tile {
-            return Err(error("tiled ANE output requires contiguous host storage"));
-        }
         let timing = self
             .counters
             .timing
@@ -1106,32 +1166,41 @@ impl Kernel for Projection {
                 dst[values..].fill(0.);
             }
             let run_begin = timing.map(|_| std::time::Instant::now());
-            p.executable
-                .run(&[&p.input], Some(&[&p.output]), None)
-                .map_err(|e| {
-                    error(format!(
-                        "ANE projection rows {start}..{}: {e}",
-                        start + count
-                    ))
-                })?;
-            let output_begin = timing.map(|_| std::time::Instant::now());
-            let result = p.output.as_f32_slice().map_err(error)?;
-            let valid = &result[..count * r.n];
-            if let Some(skip) = skip {
-                residual::add(y, skip, Some((start * r.n, valid)))?;
-            } else if count == r.rows {
-                host::write_dense_f32(y, valid)?;
-            } else {
-                let shape = [valid.len()];
-                let offset = y
-                    .byte_offset
-                    .checked_add(start * r.n * 4)
-                    .ok_or_else(|| error("tiled ANE output offset overflow"))?;
-                let mut view = TensorMut::new(y.data, y.dtype, &shape, &[1], y.device)
-                    .with_byte_offset(offset);
-                host::write_dense_f32(&mut view, valid)?;
+            let _completed = match &p.binding {
+                Some(binding) => binding.submit().and_then(|submission| submission.wait()),
+                None => p.executable.run(&[&p.input], Some(&[&p.outputs[0]]), None),
             }
-            drop(result);
+            .map_err(|e| {
+                error(format!(
+                    "ANE projection rows {start}..{}: {e}",
+                    start + count
+                ))
+            })?;
+            let output_begin = timing.map(|_| std::time::Instant::now());
+            for (i, ((y, &n), surface)) in
+                outputs.iter_mut().zip(widths).zip(&p.outputs).enumerate()
+            {
+                let result = surface.as_f32_slice().map_err(error)?;
+                let valid = &result[..count * n];
+                if widths.len() > 1
+                    && let Some(bias) = multi::bias(inputs, i)
+                {
+                    multi::publish(y, start * n, valid, bias)?;
+                } else if let Some(skip) = skip {
+                    residual::add(y, skip, Some((start * n, valid)))?;
+                } else if count == r.rows {
+                    host::write_dense_f32(y, valid)?;
+                } else {
+                    let shape = [valid.len()];
+                    let offset = y
+                        .byte_offset
+                        .checked_add(start * n * 4)
+                        .ok_or_else(|| error("tiled ANE output offset overflow"))?;
+                    let mut view = TensorMut::new(y.data, y.dtype, &shape, &[1], y.device)
+                        .with_byte_offset(offset);
+                    host::write_dense_f32(&mut view, valid)?;
+                }
+            }
             if let (Some(t), Some(a), Some(b), Some(c)) =
                 (timing, input_begin, run_begin, output_begin)
             {
@@ -1318,8 +1387,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if let Some(region) = Region::parse(req.node, shapes)
                 && self.profile.select(&region)
             {
-                let banks: Arc<[_]> = (1..=region.op.formats().len())
-                    .map(|slot| retained(&req, slot))
+                let banks: Arc<[_]> = (0..region.op.formats().len())
+                    .map(|i| retained(&req, region.op.weight_slot(i)))
                     .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
                 if let Some(plan) = &self.admission
@@ -1756,11 +1825,11 @@ mod tests {
             solo.input.as_f32_slice_mut().map_err(error)?.fill(1.);
             both.input.as_f32_slice_mut().map_err(error)?[K..].fill(-2.);
             both.executable
-                .run(&[&both.input], Some(&[&both.output]), None)
+                .run(&[&both.input], Some(&[&both.outputs[0]]), None)
                 .map_err(error)?;
             for (view, offset, x) in [(solo, 0, 1f32), (both, K, -2f32)] {
                 let expected = x * x / (1. + (-x).exp());
-                let result = view.output.as_f32_slice().map_err(error)?;
+                let result = view.outputs[0].as_f32_slice().map_err(error)?;
                 assert!(
                     result[offset..offset + K]
                         .iter()
@@ -1770,8 +1839,11 @@ mod tests {
         }
         for p in programs {
             assert_eq!(p.input.base_address(), programs[0].input.base_address());
-            assert_eq!(p.output.base_address(), programs[0].output.base_address());
-            assert_ne!(p.input.base_address(), p.output.base_address());
+            assert_eq!(
+                p.outputs[0].base_address(),
+                programs[0].outputs[0].base_address()
+            );
+            assert_ne!(p.input.base_address(), p.outputs[0].base_address());
         }
         assert_eq!(counters.snapshot(), (1, 30, 1786));
         assert_eq!(counters.staged_bytes(), 893 * K * (8 + 4));
@@ -1896,6 +1968,7 @@ mod tests {
             tile_rows: std::num::NonZeroUsize::new(128).unwrap(),
             min_rows: std::num::NonZeroUsize::MIN,
             host_gflops: 500.,
+            host_multi_gflops: 1000.,
             host_gemv_gflops: 60.,
             linear_prefill: false,
             ane_gemv_gflops: 250.,

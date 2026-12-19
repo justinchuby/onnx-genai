@@ -149,7 +149,7 @@ pub(super) fn matrix(node: &Node, shapes: &[Vec<usize>]) -> Option<(usize, usize
     Some((activation_rows(x, k)?, k, n, format))
 }
 
-fn activation_rows(x: &[usize], k: usize) -> Option<usize> {
+pub(super) fn activation_rows(x: &[usize], k: usize) -> Option<usize> {
     let (&last, prefix) = x.split_last()?;
     if last != k {
         return None;

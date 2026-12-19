@@ -199,6 +199,43 @@ The single decode step varied from 14.77 to 15.90 ms on 0.5B and
 These measurements cover mixed CPU and ANE execution including the
 remaining host attention and multi-projection work.
 
+### Shared-input linear projections
+
+The same `--ane-linear` option covers Float32
+`BlockQuantizedMultiMatMul` nodes with immutable weight banks. One
+activation surface feeds all projections in a single ANE request.
+Each result has its own surface shared across tile sizes. The host
+publishes valid rows in graph order, adding any declared F32 vector
+bias during the write. A missing bias leaves the following weight in
+its original slot. Explicit integer activation modes stay on the host.
+
+The placement profile prices one input and the sum of output widths.
+The host can already reuse the activation across banks. To estimate
+`host_multi_gflops`, divide twice the product of rows, input width and
+summed output widths by the host projection time, counting every group
+in the trace. On M5 Ultra with eight Rayon workers, 379-token host
+multi-projection time was 20.04 ms across 24 groups on the smaller
+checkpoint and 63.99 ms across 28 on the larger one. These rates of
+0.94 and 1.04 TFLOP/s motivate the experimental 1000 GFLOP/s setting.
+Use local rates when configuring a different host.
+
+Repeat the ABBA probe above with `--ane-linear` on both builds.
+The baseline covers standalone projections and SwiGLU. Program counts
+include all three types of region in the new build.
+
+| Parameters | Tokens | Programs before → after | Previous (ms) | New (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 0.5B | 84 | 48 → 48 | 34.48 | 33.55 |
+| 0.5B | 379 | 48 → 48 | 113.60 | 114.28 |
+| 1.5B | 84 | 56 → 84 | 76.25 | 63.98 |
+| 1.5B | 379 | 56 → 84 | 235.79 | 194.42 |
+
+All 96 paired greedy predictions agreed. The smaller groups stayed on
+the host. For the larger model each extra group costs one F32 input
+and three F32 output transfers per tile. In this run the 379-row
+prefill staged about 145 MiB more across the 28 layers. Extra compilation
+and residency also matter for cold or memory-limited deployments.
+
 ### Optional blockwise constants
 
 Add `--ane-blockwise` to the probe with `--ane-fp16` or

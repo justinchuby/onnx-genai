@@ -12,6 +12,8 @@ pub fn profile(decode: bool) -> Profile {
         },
         linear_prefill: false,
         host_gflops: 500.,
+        // M5 Ultra, eight host workers. See the ANE EP prefill measurements.
+        host_multi_gflops: 1000.,
         ane_gflops: 5000.,
         dispatch_us: 160.,
         host_gemv_gflops: 60.,
