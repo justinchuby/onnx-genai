@@ -87,12 +87,19 @@ plan["drift_search"].update(split_probes=1, max_candidates=2)
 
 With `include_split`, `require_drift_decode` and `whole_reference` enabled,
 `split_probes` picks up to that many models for separate full prefill
-trials. Each trial leaves all peers on whole Drift. The search ranks
-eligible models by median warm Drift prefill time per schedule, averaged
+trials. Each trial leaves all peers on whole Drift. In each warm round
+the search prices a model's prefill time plus the portion of its
+`first_token_cost` and `completion_cost` that removing prefill could save.
+For each target, multiply the smaller of the latency excess and the
+prefill duration by `weight_percent / 100`. Decode gaps do not include
+prefill. Without these costs the price equals prefill time.
+
+The search takes the median price per schedule and averages those medians
 with `arrival_mix` weights or equal weights. Ties follow `eligible` order.
-Inspect `ranked_prefill_ms` for model indices and scores. A large prefill
-time indicates work that might move. Only measured joint latency and
-prediction checks decide which plan to export.
+Inspect `ranked_prefill_cost_ms` for the shortlist order and
+`ranked_prefill_ms` for the raw duration ranking. The price estimates
+which work is worth testing. Measured joint latency, setup charges,
+admission limits and prediction checks still decide which plan to export.
 
 The planner reserves room for the largest possible set of selected
 models' tile, staging and weight variants before loading any checkpoint.

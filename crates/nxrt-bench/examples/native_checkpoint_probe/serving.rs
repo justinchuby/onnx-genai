@@ -1634,6 +1634,18 @@ fn trial_case(
 }
 
 impl Measure {
+    // Both intervals contain prefill. Gaps between decode tokens do not.
+    fn prefill_latencies(&self, model: &Model) -> [Option<LatencySample>; 2] {
+        [
+            model
+                .first_token_cost
+                .map(|c| c.sample(self.first_token_ms())),
+            model
+                .completion_cost
+                .map(|c| c.sample(self.completion_ms())),
+        ]
+    }
+
     fn first_token_ms(&self) -> f64 {
         self.queue_ms + self.prefill_ms + self.handoff_ms
     }
@@ -1731,16 +1743,13 @@ impl RoundSamples {
             .iter()
             .zip(requests)
             .flat_map(|(model, request)| {
+                let [first, completion] = request.prefill_latencies(model);
                 [
-                    model
-                        .first_token_cost
-                        .map(|c| c.sample(request.first_token_ms())),
+                    first,
                     model
                         .decode_gap_cost
                         .map(|c| c.sample(request.worst_gap_ms)),
-                    model
-                        .completion_cost
-                        .map(|c| c.sample(request.completion_ms())),
+                    completion,
                 ]
                 .into_iter()
                 .flatten()
@@ -2099,7 +2108,7 @@ fn measure(
                 trial_case(workers, schedules[i], "calibration", round, reference, case)?;
             samples[i].record(config, wall, &requests)?;
             if let Calibration::Probe(probes) = &mut calibration {
-                probes.record(i, &requests);
+                probes.record(i, &requests)?;
             }
         }
         if let Calibration::Bounded(ceiling) = calibration
@@ -2402,7 +2411,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     },
                 )?;
                 if let Some(probes) = probes {
-                    pending.extend(probes.propose(&config, &drift)?);
+                    pending.extend(probes.propose(&drift)?);
                 }
                 if drift.whole.len() == config.models.len() {
                     primary_setup_ms = charge.total_ms;
@@ -3660,6 +3669,55 @@ mod tests {
     }
 
     #[test]
+    fn split_probes_price_only_the_latency_that_prefill_can_remove() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1), model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "max_candidates":2,
+                "arrival_mix":[{"schedule":"Concurrent","weight":1}]
+            }
+        }))?;
+        let base = config.placements()?.remove(0);
+        let cost = LatencyCost {
+            target_ms: 20,
+            weight_percent: std::num::NonZeroU32::new(1000).unwrap(),
+        };
+        config.models[1].first_token_cost = Some(cost);
+        config.models[0].decode_gap_cost = Some(cost);
+        let winner = |config: &Config, queues: [f64; 3]| -> anyhow::Result<_> {
+            let mut probes = split_probes::Samples::new(config, &base).unwrap();
+            let request = |prefill_ms, queue_ms| Measure {
+                guard_alternate: None,
+                queue_ms,
+                prefill_ms,
+                handoff_ms: 0.,
+                decode_ms: 100.,
+                worst_gap_ms: 100.,
+                predicted: vec![],
+            };
+            for (prefill, queue) in [1., 10., 11.].into_iter().zip(queues) {
+                probes.record(0, &[request(15., 0.), request(prefill, queue)])?;
+            }
+            let plans = probes.propose(&base)?;
+            assert_eq!(plans.len(), 1);
+            Ok(plans[0].decode_only[0])
+        };
+        // Price paired rounds before the median. The 1 ms prefill can
+        // remove only 1 ms of a long queue's excess. Prices are 11,10,121.
+        assert_eq!(winner(&config, [100., 0., 100.])?, 0);
+        // Moving the queue to the longer prefill changes the winning owner.
+        // A decode gap penalty must never buy a prefill probe.
+        assert_eq!(winner(&config, [0., 100., 100.])?, 1);
+        config.models[1].first_token_cost = None;
+        config.models[1].completion_cost = Some(cost);
+        assert_eq!(winner(&config, [0.; 3])?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn split_probes_rank_warm_work_and_reserve_the_largest_variant_bundle() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
@@ -3702,13 +3760,13 @@ mod tests {
             probes.record(
                 0,
                 &[request(time), request(20.), request(300.), request(400.)],
-            );
+            )?;
             probes.record(
                 1,
                 &[request(50.), request(1.), request(300.), request(400.)],
-            );
+            )?;
         }
-        let plans = probes.propose(&config, &base)?;
+        let plans = probes.propose(&base)?;
         assert_eq!(plans.len(), 2);
         for plan in &plans {
             assert_eq!(plan.decode_only, [1]);
@@ -3718,9 +3776,9 @@ mod tests {
         assert_eq!(plans[1].tile_rows, [(1, NonZeroUsize::new(64).unwrap())]);
         let mut tied = split_probes::Samples::new(&config, &base).unwrap();
         for s in 0..2 {
-            tied.record(s, &[request(1.), request(1.), request(1.), request(1.)]);
+            tied.record(s, &[request(1.), request(1.), request(1.), request(1.)])?;
         }
-        assert_eq!(tied.propose(&config, &base)?[0].decode_only, [0]);
+        assert_eq!(tied.propose(&base)?[0].decode_only, [0]);
         config.drift_search.as_mut().unwrap().include_split = false;
         assert!(config.placements().is_err());
         Ok(())
