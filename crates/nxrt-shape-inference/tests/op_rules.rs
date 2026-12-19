@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        350,
+        351,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        415,
+        416,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -2134,6 +2134,27 @@ fn assert_quantized_matmul_shapes(n: &Node, n_in: usize) {
 fn block_quantized_matmul_uses_n_and_preserves_leading_dims() {
     let n = quantized_matmul_node("BlockQuantizedMatMul", "pkg.nxrt._private", 2, 4864);
     assert_quantized_matmul_shapes(&n, 2);
+}
+
+#[test]
+fn gated_causal_convolution_separates_token_and_state_axes() {
+    let op = "GatedCausalConvWithState";
+    let mut n = with_domain(node(op, 4, 2), "pkg.nxrt._private");
+    for (name, value) in [("H", 32), ("conv_kernel", 4), ("dilation", 2)] {
+        n.attributes.insert(name.into(), Attribute::Int(value));
+    }
+    let inputs = |width| {
+        vec![
+            f32in(vec![sym(0), sym(1), c(width)]),
+            f32in(vec![c(32), c(4)]),
+            NodeIo::default(),
+            f32in(vec![sym(0), c(32), c(6)]),
+        ]
+    };
+    let outputs = run(&n, inputs(96), 1);
+    assert_eq!(out_shape(&outputs), vec![sym(0), sym(1), c(32)]);
+    assert_eq!(out_shape(&outputs[1..]), vec![sym(0), c(32), c(6)]);
+    assert_invalid(try_run(&n, inputs(32), 1).unwrap_err(), op, "must equal");
 }
 
 #[test]
@@ -9499,6 +9520,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "DequantizePackedGather", 1),
     ("pkg.nxrt._private", "Elu", 1),
     ("pkg.nxrt._private", "Expm1", 1),
+    ("pkg.nxrt._private", "GatedCausalConvWithState", 1),
     ("pkg.nxrt._private", "Gelu", 1),
     ("pkg.nxrt._private", "GeluErf", 1),
     ("pkg.nxrt._private", "GeluQuick", 1),

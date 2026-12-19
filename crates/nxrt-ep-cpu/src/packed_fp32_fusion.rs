@@ -25,7 +25,8 @@
 //!    3-way `Slice`/`Split`, pre-gate `Mul`, `Transpose([0,2,1])`,
 //!    `CausalConvWithState` (peeling private `[H, K] -> [H, 1, K]` weight
 //!    `Reshape`), inverse `Transpose([0,2,1])`, post-gate `Mul`, and optional
-//!    packed `out_proj` into `BlockQuantizedShortConv`.
+//!    packed `out_proj` into `BlockQuantizedShortConv`. When a projection
+//!    must remain visible, fuse only the interior as `GatedCausalConvWithState`.
 //! 3. [`CpuBlockQuantizedSwiGluFusion`]: fuses sibling packed `gate` + `up`,
 //!    `Swish`/`Silu`, `Mul`, and optional packed `down` into
 //!    `BlockQuantizedSwiGLU`.
@@ -49,7 +50,7 @@ use nxrt_ir::{
 };
 
 use crate::kernels::block_quantized_fused::{
-    BANK_ARITHMETICS_ATTR, MAX_MULTI_BANKS, OP_MULTI, OP_SHORTCONV, OP_SWIGLU,
+    BANK_ARITHMETICS_ATTR, MAX_MULTI_BANKS, OP_GATED, OP_MULTI, OP_SHORTCONV, OP_SWIGLU,
     bank_arithmetic_supported,
 };
 use crate::kernels::block_quantized_matmul::BlockFormat;
@@ -1003,18 +1004,31 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             banks.extend(folded_out_proj.as_ref().map(|out_p| out_p.arithmetic));
             stamp_fused_bank_arithmetics(&mut fused.attributes, &banks, stream_rows);
 
-            // Both banks would disappear into one kernel. Let later passes
-            // consider them separately before changing any graph edges.
-            if let Some(keep) = &self.boundary
-                && (keep(graph, graph.node(in_proj_id), &fused)
+            // An independently placed projection must stay visible, but
+            // the private gates, layout changes and convolution still fuse.
+            let separate = self.boundary.as_ref().is_some_and(|keep| {
+                keep(graph, graph.node(in_proj_id), &fused)
                     || folded_out_proj
                         .as_ref()
-                        .is_some_and(|out| keep(graph, graph.node(out.node_id), &fused)))
-            {
-                continue;
+                        .is_some_and(|out| keep(graph, graph.node(out.node_id), &fused))
+            });
+            if separate {
+                fused.op_type = OP_GATED.into();
+                fused.set_inputs(vec![Some(bcx_out), Some(actual_conv_w), b_conv, past_state]);
+                fused.set_outputs(
+                    std::iter::once(Some(gated))
+                        .chain(present_state.map(Some))
+                        .collect(),
+                );
+                fused.attributes.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "H" | "conv_kernel" | "piece_order" | "dilation" | "conv_activation"
+                    )
+                });
             }
             graph.insert_node(fused);
-            if let Some(ref out_p) = folded_out_proj {
+            if !separate && let Some(ref out_p) = folded_out_proj {
                 graph.remove_node(out_p.node_id);
             }
             graph.remove_node(post_mul_id);
@@ -1028,9 +1042,11 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             for sid in &split_match.split_nodes {
                 graph.remove_node(*sid);
             }
-            graph.remove_node(in_proj.node_id);
+            if !separate {
+                graph.remove_node(in_proj.node_id);
+            }
 
-            if folded_out_proj.is_some() {
+            if !separate && folded_out_proj.is_some() {
                 graph.gc_value_if_orphan(gated);
             }
             graph.gc_value_if_orphan(conv_out);
@@ -2004,7 +2020,6 @@ mod tests {
     fn shortconv_checks_each_bank_before_replacing_the_chain() {
         for width in [96, 32, 64] {
             let (mut graph, _, y, state) = shortconv_graph(None, None);
-            let nodes = graph.nodes().len();
             let mut pass = CpuBlockQuantizedShortConvFusion::default();
             pass.set_fusion_boundary(std::sync::Arc::new(move |_, source, replacement| {
                 assert_eq!(replacement.op_type, OP_SHORTCONV);
@@ -2012,7 +2027,28 @@ mod tests {
                 source.attr("N").and_then(Attribute::as_int) == Some(width)
             }));
             pass.run(&mut graph, &PassContext::new()).unwrap();
-            assert_eq!(graph.nodes().len(), if width == 64 { 1 } else { nodes });
+            assert_eq!(graph.nodes().len(), if width == 64 { 1 } else { 3 });
+            if width != 64 {
+                let gate = graph
+                    .nodes()
+                    .iter()
+                    .find(|(_, n)| n.op_type == OP_GATED)
+                    .unwrap()
+                    .1;
+                assert_eq!(gate.outputs()[1], Some(state));
+                assert_eq!(
+                    graph
+                        .nodes()
+                        .iter()
+                        .filter(|(_, n)| n.op_type == "BlockQuantizedMatMul")
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    graph.node(graph.value(y).producer().unwrap()).inputs()[0],
+                    gate.outputs()[0]
+                );
+            }
             graph.validate().unwrap();
         }
     }

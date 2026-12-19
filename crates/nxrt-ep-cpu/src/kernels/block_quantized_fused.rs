@@ -2121,30 +2121,23 @@ enum ShortConvActivation {
     Silu,
 }
 
+mod gated;
+use gated::GatedConv;
+pub use gated::{GatedConvFactory, OP_GATED};
+
 struct ShortConvConfig {
     k: usize,
-    h: usize,
     n_out: usize,
-    conv_kernel: usize,
-    pad: usize,
-    dilation: usize,
-    piece_order: [usize; 3],
+    gate: GatedConv,
     has_out_proj: bool,
-    conv_activation: ShortConvActivation,
     formats: Vec<BlockFormat>,
     integer: Vec<Option<IntegerRowDot>>,
 }
 
 fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
     let k = required_positive_attr(node, "K").map_err(|e| op_err(OP_SHORTCONV, e))?;
-    let h = required_positive_attr(node, "H").map_err(|e| op_err(OP_SHORTCONV, e))?;
+    let gate = GatedConv::parse(node, OP_SHORTCONV)?;
     let n_out = required_positive_attr(node, "N_out").map_err(|e| op_err(OP_SHORTCONV, e))?;
-    let conv_kernel =
-        required_positive_attr(node, "conv_kernel").map_err(|e| op_err(OP_SHORTCONV, e))?;
-    let _three_h = h
-        .checked_mul(3)
-        .ok_or_else(|| op_err(OP_SHORTCONV, "3 * H overflows usize"))?;
-
     let has_out_proj =
         match optional_int_attr(node, "has_out_proj").map_err(|e| op_err(OP_SHORTCONV, e))? {
             Some(0) => false,
@@ -2156,63 +2149,15 @@ fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
                 ));
             }
         };
-    if !has_out_proj && n_out != h {
-        return Err(op_err(
-            OP_SHORTCONV,
-            format!("when has_out_proj=0, N_out ({n_out}) must equal H ({h})"),
-        ));
-    }
-
-    let order_raw = node
-        .attr("piece_order")
-        .and_then(Attribute::as_ints)
-        .unwrap_or(&[0, 2, 1]);
-    let [p0, p1, p2] = order_raw else {
+    if !has_out_proj && n_out != gate.h {
         return Err(op_err(
             OP_SHORTCONV,
             format!(
-                "attribute 'piece_order' must have length 3, got {}",
-                order_raw.len()
-            ),
-        ));
-    };
-    let mut sorted = [*p0, *p1, *p2];
-    sorted.sort_unstable();
-    if sorted != [0, 1, 2] {
-        return Err(op_err(
-            OP_SHORTCONV,
-            format!(
-                "attribute 'piece_order' must be a permutation of [0, 1, 2], got {order_raw:?}"
+                "when has_out_proj=0, N_out ({n_out}) must equal H ({})",
+                gate.h
             ),
         ));
     }
-    let piece_order = [*p0 as usize, *p1 as usize, *p2 as usize];
-
-    let raw_dil = optional_int_attr(node, "dilation")
-        .map_err(|e| op_err(OP_SHORTCONV, e))?
-        .unwrap_or(1);
-    let dil = Dilation::from_value(raw_dil).map_err(|d| op_err(OP_SHORTCONV, d))?;
-    let pad = dil
-        .history_usize(conv_kernel)
-        .map_err(|d| op_err(OP_SHORTCONV, d))?;
-    let dilation = if conv_kernel == 1 {
-        1
-    } else {
-        dil.value() as usize
-    };
-
-    let conv_activation = match node.attr("conv_activation").and_then(Attribute::as_str) {
-        None | Some("none") => ShortConvActivation::None,
-        Some("silu") | Some("swish") => ShortConvActivation::Silu,
-        Some(other) => {
-            return Err(op_err(
-                OP_SHORTCONV,
-                format!(
-                    "attribute 'conv_activation' must be 'none', 'silu', or 'swish'; got {other:?}"
-                ),
-            ));
-        }
-    };
 
     let expected_banks = if has_out_proj { 2 } else { 1 };
     let formats = parse_formats_attr(OP_SHORTCONV, node, expected_banks)?;
@@ -2221,14 +2166,9 @@ fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
 
     Ok(ShortConvConfig {
         k,
-        h,
         n_out,
-        conv_kernel,
-        pad,
-        dilation,
-        piece_order,
+        gate,
         has_out_proj,
-        conv_activation,
         formats,
         integer,
     })
@@ -2236,14 +2176,9 @@ fn parse_shortconv_config(node: &Node) -> Result<ShortConvConfig> {
 
 pub struct BlockQuantizedShortConvKernel {
     k: usize,
-    h: usize,
     n_out: usize,
-    conv_kernel: usize,
-    pad: usize,
-    dilation: usize,
-    piece_order: [usize; 3],
+    gate: GatedConv,
     has_out_proj: bool,
-    conv_activation: ShortConvActivation,
     fmt_in: BlockFormat,
     fmt_out: Option<BlockFormat>,
     /// Per-bank integer executors `[in, out?]`; `None` = float32 bank. The
@@ -2285,10 +2220,11 @@ impl BlockQuantizedShortConvFactory {
     fn build(&self, node: &Node) -> Result<BlockQuantizedShortConvKernel> {
         let cfg = parse_shortconv_config(node)?;
         let three_h = cfg
+            .gate
             .h
             .checked_mul(3)
             .ok_or_else(|| op_err(OP_SHORTCONV, "3 * H overflows usize"))?;
-        let dims = [(cfg.k, three_h), (cfg.h, cfg.n_out)];
+        let dims = [(cfg.k, three_h), (cfg.gate.h, cfg.n_out)];
         let rows8 = rows8_banks(
             &self.memory,
             &cfg.integer,
@@ -2297,14 +2233,9 @@ impl BlockQuantizedShortConvFactory {
         );
         Ok(BlockQuantizedShortConvKernel {
             k: cfg.k,
-            h: cfg.h,
             n_out: cfg.n_out,
-            conv_kernel: cfg.conv_kernel,
-            pad: cfg.pad,
-            dilation: cfg.dilation,
-            piece_order: cfg.piece_order,
+            gate: cfg.gate,
             has_out_proj: cfg.has_out_proj,
-            conv_activation: cfg.conv_activation,
             fmt_in: cfg.formats[0],
             fmt_out: if cfg.has_out_proj {
                 Some(cfg.formats[1])
@@ -2323,7 +2254,7 @@ impl BlockQuantizedShortConvKernel {
     /// then the freshly produced gated intermediate for an integer out bank.
     fn quantized_bytes(&self, rows: usize) -> Result<usize> {
         let input = quantized_bytes(OP_SHORTCONV, &self.integer[..1], rows, self.k)?;
-        let out = quantized_bytes(OP_SHORTCONV, &self.integer[1..], rows, self.h)?;
+        let out = quantized_bytes(OP_SHORTCONV, &self.integer[1..], rows, self.gate.h)?;
         Ok(input.max(out))
     }
 
@@ -2331,12 +2262,12 @@ impl BlockQuantizedShortConvKernel {
         let rows = batch
             .checked_mul(seq_len)
             .ok_or_else(|| op_err(OP_SHORTCONV, "batch * seq_len overflow"))?;
-        let three_h = self.h * 3;
+        let three_h = self.gate.h * 3;
         let bcx_elems = rows
             .checked_mul(three_h)
             .ok_or_else(|| op_err(OP_SHORTCONV, "bcx workspace overflow"))?;
         let gated_elems = if self.has_out_proj {
-            rows.checked_mul(self.h)
+            rows.checked_mul(self.gate.h)
                 .ok_or_else(|| op_err(OP_SHORTCONV, "gated workspace overflow"))?
         } else {
             0
@@ -2345,8 +2276,8 @@ impl BlockQuantizedShortConvKernel {
             .checked_mul(self.n_out)
             .ok_or_else(|| op_err(OP_SHORTCONV, "output workspace overflow"))?;
         let state_elems = batch
-            .checked_mul(self.h)
-            .and_then(|bh| bh.checked_mul(self.pad))
+            .checked_mul(self.gate.h)
+            .and_then(|bh| bh.checked_mul(self.gate.pad))
             .ok_or_else(|| op_err(OP_SHORTCONV, "state workspace overflow"))?;
 
         WorkspaceLayout::new([
@@ -2389,7 +2320,7 @@ impl BlockQuantizedShortConvKernel {
             ));
         }
         let (batch, seq_len) = (x_view.shape[0], x_view.shape[1]);
-        if seq_len.checked_add(self.pad).is_none() {
+        if seq_len.checked_add(self.gate.pad).is_none() {
             return Err(op_err(OP_SHORTCONV, "seq_len + pad overflows usize"));
         }
 
@@ -2413,7 +2344,7 @@ impl BlockQuantizedShortConvKernel {
             ));
         }
 
-        let present_shape = [batch, self.h, self.pad];
+        let present_shape = [batch, self.gate.h, self.gate.pad];
         let want_present = outputs.get(1).is_some_and(|o| !o.is_absent());
         if want_present {
             require_compute_dtype(OP_SHORTCONV, "present_state", outputs[1].dtype)?;
@@ -2428,7 +2359,7 @@ impl BlockQuantizedShortConvKernel {
             }
         }
 
-        let three_h = 3 * self.h;
+        let three_h = 3 * self.gate.h;
         let x = to_dense_f32_widen(OP_SHORTCONV, x_view)?;
         let w_in = require_packed_weight(
             OP_SHORTCONV,
@@ -2441,14 +2372,18 @@ impl BlockQuantizedShortConvKernel {
 
         let conv_w_view = &inputs[2];
         require_compute_dtype(OP_SHORTCONV, "conv_w", conv_w_view.dtype)?;
-        let valid_conv_shape = conv_w_view.shape == [self.h, 1, self.conv_kernel]
-            || conv_w_view.shape == [self.h, self.conv_kernel];
+        let valid_conv_shape = conv_w_view.shape == [self.gate.h, 1, self.gate.conv_kernel]
+            || conv_w_view.shape == [self.gate.h, self.gate.conv_kernel];
         if !valid_conv_shape {
             return Err(op_err(
                 OP_SHORTCONV,
                 format!(
                     "conv_w must have shape [{}, 1, {}] or [{}, {}], got {:?}",
-                    self.h, self.conv_kernel, self.h, self.conv_kernel, conv_w_view.shape
+                    self.gate.h,
+                    self.gate.conv_kernel,
+                    self.gate.h,
+                    self.gate.conv_kernel,
+                    conv_w_view.shape
                 ),
             ));
         }
@@ -2480,7 +2415,7 @@ impl BlockQuantizedShortConvKernel {
                 "w_out",
                 view,
                 self.n_out,
-                self.h,
+                self.gate.h,
                 fmt_out,
             )?)
         } else {
@@ -2496,10 +2431,13 @@ impl BlockQuantizedShortConvKernel {
         let b_in = read_optional_bias(OP_SHORTCONV, "b_in", inputs, 5, x_view.dtype, three_h)?;
         let b_conv = if let Some(bv) = inputs.get(6).filter(|v| !v.is_absent()) {
             require_compute_dtype(OP_SHORTCONV, "b_conv", bv.dtype)?;
-            if bv.shape != [self.h] {
+            if bv.shape != [self.gate.h] {
                 return Err(op_err(
                     OP_SHORTCONV,
-                    format!("b_conv must have shape [{}], got {:?}", self.h, bv.shape),
+                    format!(
+                        "b_conv must have shape [{}], got {:?}",
+                        self.gate.h, bv.shape
+                    ),
                 ));
             }
             Some(to_dense_f32_widen(OP_SHORTCONV, bv)?)
@@ -2519,7 +2457,7 @@ impl BlockQuantizedShortConvKernel {
         };
 
         let rows = batch * seq_len;
-        let state_elems = batch * self.h * self.pad;
+        let state_elems = batch * self.gate.h * self.gate.pad;
         if batch == 0 {
             write_dense_f32_narrow(OP_SHORTCONV, &mut outputs[0], &[])?;
             if want_present {
@@ -2587,7 +2525,11 @@ impl BlockQuantizedShortConvKernel {
 
         let ws_layout = self.workspace_for_batch_seq(batch, seq_len)?;
         let bcx_elems = rows * three_h;
-        let gated_elems = if self.has_out_proj { rows * self.h } else { 0 };
+        let gated_elems = if self.has_out_proj {
+            rows * self.gate.h
+        } else {
+            0
+        };
 
         let mut fb_bcx = Vec::new();
         let mut fb_gated = Vec::new();
@@ -2767,9 +2709,6 @@ impl BlockQuantizedShortConvKernel {
         // Step 2: Fused pre-gate (`pre_a * pre_b`), causal depthwise 1-D conv,
         // `present_state` update, and post-gate (`post * conv`) directly in `[B, S, H]`
         // row-major layout without materializing transposed `[B, H, S]` tensors.
-        let pre_a_off = self.piece_order[0] * self.h;
-        let pre_b_off = self.piece_order[1] * self.h;
-        let post_off = self.piece_order[2] * self.h;
         let gated_dst_ptr = if self.has_out_proj { gated_ptr } else { y_ptr };
         let gated_send = SendMutPtr(gated_dst_ptr);
         // SAFETY: Step 1 completed without error and initialized all `bcx_elems`.
@@ -2778,175 +2717,20 @@ impl BlockQuantizedShortConvKernel {
         } else {
             &[]
         };
-        let past_ref = past_state.as_deref();
-        let b_conv_ref = b_conv.as_deref();
-        let pad = self.pad;
-        let k_conv = self.conv_kernel;
-        let dil = self.dilation;
-        let conv_act = self.conv_activation;
-        let h = self.h;
-
-        let process_channel_strip = |b_idx: usize, c_start: usize, c_len: usize| {
-            let gated_ptr = gated_send;
-            let pres_ptr_opt = present_ptr;
-            let mut stack_bx = [0.0f32; 256];
-            let mut stack_conv = [0.0f32; 256];
-            let mut heap_bx = Vec::new();
-            let mut heap_conv = Vec::new();
-            let (bx_buf, conv_buf): (&mut [f32], &mut [f32]) = if seq_len <= 256 {
-                (&mut stack_bx[..seq_len], &mut stack_conv[..seq_len])
-            } else {
-                heap_bx.resize(seq_len, 0.0);
-                heap_conv.resize(seq_len, 0.0);
-                (heap_bx.as_mut_slice(), heap_conv.as_mut_slice())
-            };
-
-            for c in c_start..(c_start + c_len) {
-                let w_row = &conv_w[c * k_conv..(c + 1) * k_conv];
-                let bias_c = b_conv_ref.map_or(0.0, |bv| bv[c]);
-                let state_row = past_ref.map(|sv| {
-                    let st_off = (b_idx * h + c) * pad;
-                    &sv[st_off..st_off + pad]
-                });
-
-                if seq_len == 1 {
-                    let bcx_row = &bcx_ref[b_idx * three_h..(b_idx + 1) * three_h];
-                    let bx_0 = bcx_row[pre_a_off + c] * bcx_row[pre_b_off + c];
-                    let post_0 = bcx_row[post_off + c];
-
-                    let mut acc = bias_c;
-                    if dil == 1 {
-                        for (k_i, &w_val) in w_row[..pad].iter().enumerate() {
-                            acc += w_val * state_row.map_or(0.0, |s| s[k_i]);
-                        }
-                        acc += w_row[pad] * bx_0;
-                    } else {
-                        for (k_i, &w_val) in w_row.iter().enumerate() {
-                            let pos = k_i * dil;
-                            let val = if pos < pad {
-                                state_row.map_or(0.0, |s| s[pos])
-                            } else {
-                                bx_0
-                            };
-                            acc += w_val * val;
-                        }
-                    }
-
-                    let conv_val = if conv_act == ShortConvActivation::Silu {
-                        let mut out_s = [0.0f32; 1];
-                        silu_f32_chunk(&[acc], &mut out_s);
-                        out_s[0]
-                    } else {
-                        acc
-                    };
-
-                    if let Some(pres_ptr) = pres_ptr_opt {
-                        let st_off = (b_idx * h + c) * pad;
-                        // SAFETY: Disjoint `(b_idx, c)` channel slice in `present_ptr`.
-                        let pres_row =
-                            unsafe { std::slice::from_raw_parts_mut(pres_ptr.0.add(st_off), pad) };
-                        for (slot, src) in pres_row[..pad - 1].iter_mut().zip(1..pad) {
-                            *slot = state_row.map_or(0.0, |s| s[src]);
-                        }
-                        pres_row[pad - 1] = bx_0;
-                    }
-
-                    // SAFETY: Disjoint `(b_idx, c)` element in `gated_ptr`.
-                    unsafe {
-                        gated_ptr.0.add(b_idx * h + c).write(post_0 * conv_val);
-                    }
-                } else {
-                    for (t, bx_slot) in bx_buf.iter_mut().enumerate() {
-                        let bcx_row = &bcx_ref
-                            [(b_idx * seq_len + t) * three_h..(b_idx * seq_len + t + 1) * three_h];
-                        *bx_slot = bcx_row[pre_a_off + c] * bcx_row[pre_b_off + c];
-                    }
-
-                    if dil == 1 {
-                        for (t, out_t) in conv_buf.iter_mut().enumerate() {
-                            let mut acc = bias_c;
-                            for (k_i, &w_val) in w_row.iter().enumerate() {
-                                let pos = t + k_i;
-                                let val = if pos < pad {
-                                    state_row.map_or(0.0, |s| s[pos])
-                                } else {
-                                    bx_buf[pos - pad]
-                                };
-                                acc += w_val * val;
-                            }
-                            *out_t = acc;
-                        }
-                    } else {
-                        for (t, out_t) in conv_buf.iter_mut().enumerate() {
-                            let mut acc = bias_c;
-                            for (k_i, &w_val) in w_row.iter().enumerate() {
-                                let pos = t + k_i * dil;
-                                let val = if pos < pad {
-                                    state_row.map_or(0.0, |s| s[pos])
-                                } else {
-                                    bx_buf[pos - pad]
-                                };
-                                acc += w_val * val;
-                            }
-                            *out_t = acc;
-                        }
-                    }
-
-                    if conv_act == ShortConvActivation::Silu {
-                        let mut act_tmp = [0.0f32; 256];
-                        for sub in conv_buf.chunks_mut(256) {
-                            let n = sub.len();
-                            act_tmp[..n].copy_from_slice(sub);
-                            silu_f32_chunk(&act_tmp[..n], sub);
-                        }
-                    }
-
-                    if let Some(pres_ptr) = pres_ptr_opt {
-                        let st_off = (b_idx * h + c) * pad;
-                        // SAFETY: Disjoint `(b_idx, c)` channel slice in `present_ptr`.
-                        let pres_row =
-                            unsafe { std::slice::from_raw_parts_mut(pres_ptr.0.add(st_off), pad) };
-                        for (p, slot) in pres_row.iter_mut().enumerate() {
-                            let pos = seq_len + p;
-                            *slot = if pos < pad {
-                                state_row.map_or(0.0, |s| s[pos])
-                            } else {
-                                bx_buf[pos - pad]
-                            };
-                        }
-                    }
-
-                    for (t, &conv_val) in conv_buf.iter().enumerate() {
-                        let post_t = bcx_ref[(b_idx * seq_len + t) * three_h + post_off + c];
-                        // SAFETY: Each strip owns disjoint channels `c_start..c_start + c_len`
-                        // aligned to 64 floats (256B = 4 cache lines) across every `(b_idx, t)`.
-                        unsafe {
-                            gated_ptr
-                                .0
-                                .add((b_idx * seq_len + t) * h + c)
-                                .write(post_t * conv_val);
-                        }
-                    }
-                }
-            }
-        };
-
-        const CHAN_TILE: usize = 64; // 256B cache-line-aligned channel tile.
-        let chan_tiles_per_batch = h.div_ceil(CHAN_TILE);
-        let total_chan_tiles = batch * chan_tiles_per_batch;
-        let conv_work = rows.saturating_mul(h).saturating_mul(k_conv + 4);
-        if shard_limit > 1 && total_chan_tiles > 1 && conv_work >= 8_192 {
-            run_bounded_fused_tiles(shard_limit, total_chan_tiles, |tile_idx| {
-                let b_idx = tile_idx / chan_tiles_per_batch;
-                let c_tile = tile_idx % chan_tiles_per_batch;
-                let c_start = c_tile * CHAN_TILE;
-                let c_len = (h - c_start).min(CHAN_TILE);
-                process_channel_strip(b_idx, c_start, c_len);
-            });
-        } else {
-            for b_idx in 0..batch {
-                process_channel_strip(b_idx, 0, h);
-            }
+        // SAFETY: the checked projection and workspace layouts provide disjoint
+        // row-major gate and optional channel-major state destinations.
+        unsafe {
+            self.gate.run(
+                batch,
+                seq_len,
+                bcx_ref,
+                &conv_w,
+                b_conv.as_deref(),
+                past_state.as_deref(),
+                gated_send,
+                present_ptr,
+                shard_limit,
+            );
         }
 
         // Step 3: Optional packed `out_proj` from L2-hot `gated_slice [rows, H]` into `y_ptr`.
@@ -2967,12 +2751,12 @@ impl BlockQuantizedShortConvKernel {
                     fmt_out,
                     w_out_bytes,
                     rows8_out.as_deref().map(|w| w.as_slice()),
-                    self.h,
+                    self.gate.h,
                     self.n_out,
                 ),
                 gated_slice,
                 rows,
-                self.h,
+                self.gate.h,
                 b_out.as_deref(),
                 quantized_storage,
                 SendMutPtr(y_ptr),
@@ -2984,12 +2768,13 @@ impl BlockQuantizedShortConvKernel {
                 w_out_bytes,
                 gated_slice,
                 rows,
-                self.h,
+                self.gate.h,
                 self.n_out,
                 b_out.as_deref(),
             )?;
             let y_send = SendMutPtr(y_ptr);
-            if let Some(chunk_cols) = choose_fused_col_chunk(self.n_out, rows, self.h, shard_limit)
+            if let Some(chunk_cols) =
+                choose_fused_col_chunk(self.n_out, rows, self.gate.h, shard_limit)
             {
                 let num_tiles = self.n_out.div_ceil(chunk_cols);
                 let err_slot = std::sync::Mutex::new(None::<EpError>);
@@ -4673,6 +4458,76 @@ mod tests {
         );
         drop(state);
         assert_eq!(books.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn standalone_gated_convolution_preserves_piece_order_and_state() {
+        const H: usize = 67;
+        for (seq, taps, dilation) in [
+            (1, 3, 1),
+            (2, 4, 2),
+            (257, 7, 1),
+            (5, 1, 1),
+            (31, 5, 4),
+            (19, 6, 3),
+        ] {
+            let pad = (taps - 1) * dilation;
+            let node = make_node(
+                OP_GATED,
+                BTreeMap::from([
+                    ("H".into(), Attribute::Int(H as i64)),
+                    ("conv_kernel".into(), Attribute::Int(taps as i64)),
+                    ("dilation".into(), Attribute::Int(dilation as i64)),
+                    ("piece_order".into(), Attribute::Ints(vec![1, 2, 0])),
+                ]),
+            );
+            let kernel = GatedConvFactory.create(&node, &[]).unwrap();
+            let x: Vec<_> = (0..2 * seq * 3 * H)
+                .map(|i| ((i % 47) as f32 - 23.) / 29.)
+                .collect();
+            let w: Vec<_> = (0..H * taps).map(|i| (i % 11) as f32 / 17.).collect();
+            let past: Vec<_> = (0..2 * H * pad).map(|i| -(i as f32) / 43.).collect();
+            let bias: Vec<_> = (0..H).map(|i| i as f32 / 13.).collect();
+            let mut y = vec![f32::NAN; 2 * seq * H];
+            let mut state = vec![f32::NAN; 2 * H * pad];
+            let past_shape = [2, H, pad];
+            let past_strides = [(H * pad) as i64, pad as i64, 1];
+            kernel
+                .execute(
+                    &[
+                        view_f32(
+                            &x,
+                            &[2, seq, 3 * H],
+                            &[(seq * 3 * H) as i64, (3 * H) as i64, 1],
+                        ),
+                        view_f32(&w, &[H, taps], &[taps as i64, 1]),
+                        view_f32(&bias, &[H], &[1]),
+                        view_f32(&past, &past_shape, &past_strides),
+                    ],
+                    &mut [
+                        test_mut(&mut y, &[2, seq, H]),
+                        test_mut(&mut state, &past_shape),
+                    ],
+                )
+                .unwrap();
+            for b in 0..2 {
+                for c in 0..H {
+                    let start = (b * H + c) * pad;
+                    let mut history = past[start..start + pad].to_vec();
+                    for t in 0..seq {
+                        let row = b * seq + t;
+                        let col = row * 3 * H + c;
+                        history.push(x[col + H] * x[col + 2 * H]);
+                        let mut expected = bias[c];
+                        for j in 0..taps {
+                            expected += w[c * taps + j] * history[t + j * dilation];
+                        }
+                        assert_eq!(y[row * H + c].to_bits(), (x[col] * expected).to_bits());
+                    }
+                    assert_eq!(&state[start..start + pad], &history[seq..]);
+                }
+            }
+        }
     }
 
     #[test]

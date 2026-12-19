@@ -1505,6 +1505,11 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     rec.register(
+        OpKey::new(block_quantized_fused::OP_GATED, nxrt_ir::RUNTIME_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(block_quantized_fused::GatedConvFactory),
+    );
+    rec.register(
         OpKey::new(
             block_quantized_fused::OP_SHORTCONV,
             nxrt_ir::RUNTIME_DOMAIN,
@@ -4170,7 +4175,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 173
+                + 174 // Includes the standalone gated convolution.
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + nxrt_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + nxrt_ir::ai_ggml::normalization::Kind::ALL.len()
@@ -4261,6 +4266,10 @@ mod tests {
                 1
             )
             .is_some()
+        );
+        assert!(
+            reg.lookup(block_quantized_fused::OP_GATED, nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
         );
         assert!(
             reg.lookup("BlockQuantizedMoE", nxrt_ir::RUNTIME_DOMAIN, 1)
