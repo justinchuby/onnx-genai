@@ -156,7 +156,34 @@ fn validate_projection_residual(
     shape: &[DimExpr],
     slot: usize,
 ) -> Result<(), ShapeInferError> {
-    if ctx.node.inputs().len() != projection_arity(ctx, slot + 1)?
+    let base = if ctx.node.op_type == "BlockQuantizedMatMulResidual"
+        && let Some(opset) = ctx.node.attr("input_attention_opset")
+    {
+        if !matches!(opset.as_int(), Some(23..))
+            || shape.len() != 3
+            || ctx.node.inputs().len() != 6
+            || ctx.node.inputs()[3..].iter().any(Option::is_none)
+            || ctx
+                .node
+                .attr("input_heads")
+                .and_then(Attribute::as_int)
+                .is_none_or(|h| h <= 0)
+            || [3, 4].into_iter().any(|i| {
+                ctx.input_dtype(i).is_some_and(|d| d != DataType::Float32)
+                    || ctx.input_shape(i).is_some_and(|s| s.len() != 4)
+            })
+            || ctx.input_dtype(5).is_some_and(|d| d != DataType::Bool)
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a rank-three activation with input_heads, rank-four Float32 key and value and a boolean attention mask".into(),
+            });
+        }
+        6
+    } else {
+        slot + 1
+    };
+    if ctx.node.inputs().len() != projection_arity(ctx, base)?
         || ctx.node.inputs()[slot].is_none()
         || dtype != DataType::Float32
         || ctx.input_dtype(slot).is_some_and(|d| d != dtype)

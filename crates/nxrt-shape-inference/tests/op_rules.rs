@@ -2270,6 +2270,42 @@ fn packed_projection_post_normalization_checks_output_width() {
 }
 
 #[test]
+fn masked_attention_projection_checks_cache_and_mask_inputs() {
+    let op = "BlockQuantizedMatMulResidual";
+    let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 6, 64);
+    n.attributes.insert("input_heads".into(), Attribute::Int(4));
+    n.attributes
+        .insert("input_attention_opset".into(), Attribute::Int(24));
+    let inputs = vec![
+        f32in(vec![sym(0), c(8), c(32)]),
+        NodeIo::default(),
+        f32in(vec![sym(0), c(8), c(64)]),
+        f32in(vec![sym(0), c(2), c(512), c(8)]),
+        f32in(vec![sym(0), c(2), c(512), c(8)]),
+        tin(DataType::Bool, vec![c(8), c(512)]),
+    ];
+    assert_eq!(
+        out_shape(&run(&n, inputs.clone(), 1)),
+        vec![sym(0), c(8), c(64)]
+    );
+    for slot in [3, 4, 5] {
+        let mut invalid = inputs.clone();
+        invalid[slot] = f32in(vec![c(8), c(512)]);
+        assert_invalid(
+            try_run(&n, invalid, 1).unwrap_err(),
+            op,
+            "boolean attention mask",
+        );
+    }
+    n.attributes.remove("input_attention_opset");
+    assert_invalid(
+        try_run(&n, inputs, 1).unwrap_err(),
+        op,
+        "without broadcasting",
+    );
+}
+
+#[test]
 fn packed_projection_residual_preserves_rows_and_rejects_broadcast() {
     let op = "BlockQuantizedMatMulResidual";
     let n = quantized_matmul_node(op, "pkg.nxrt._private", 3, 64);
