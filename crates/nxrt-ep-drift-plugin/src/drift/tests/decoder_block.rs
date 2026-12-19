@@ -5149,9 +5149,17 @@ fn check_packed_swiglu(
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_q8_split_gate_and_kv_pair() -> anyhow::Result<()> {
+    check_q8_split_gate_and_kv_pair(Some(metal_device()?))
+}
+
+#[test]
+fn q8_fuses_split_gate_with_kv_pair() -> anyhow::Result<()> {
+    check_q8_split_gate_and_kv_pair(None)
+}
+
+fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape};
 
-    let device = metal_device()?;
     let depth = 512usize;
     let groups = 2usize;
     let half_width = 8usize;
@@ -5274,6 +5282,10 @@ fn metal_v5_whole_graph_q8_split_gate_and_kv_pair() -> anyhow::Result<()> {
         g.add_output(out);
     }
 
+    let Some(device) = device else {
+        // Splitting Q/gate and K/V into two shaders would still pass numerical parity.
+        return super::assert_single_shader(&g);
+    };
     let exec = crate::drift::graph::compile(&device, &g)?;
     let act = shared(&device, &input)?;
     let mut wq_buf = device.allocate(p_q.len(), true)?;
@@ -6458,13 +6470,21 @@ fn check_swiglu_router(
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
-
     check_swiglu_router(true, 1024, Some(metal_device()?))?;
     check_swiglu_router(false, 1024, Some(metal_device()?))?;
     // One extra Q8 block leaves just eight active float4 lanes on the last load.
     check_swiglu_router(false, 1056, Some(metal_device()?))?;
-    let device = metal_device()?;
+    check_rotary_pair(Some(metal_device()?))
+}
+
+#[test]
+fn rms_rotary_fuses_query_and_key() -> anyhow::Result<()> {
+    check_rotary_pair(None)
+}
+
+fn check_rotary_pair(device: Option<Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -6610,6 +6630,9 @@ fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     gr.add_output(oq);
     gr.add_output(ok);
 
+    let Some(device) = device else {
+        return super::assert_single_shader(&gr);
+    };
     let exec_r = crate::drift::graph::compile(&device, &gr)?;
     let xqv: Vec<f32> = (0..hq * width)
         .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
