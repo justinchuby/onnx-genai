@@ -131,7 +131,8 @@ pruning stays off for full splits in this mode so slower owners remain
 available for combinations. Omit the field for independent trials only.
 
 Set `drift_search.split_retries` to a positive count to retry a shortlisted
-split when its own predictions differ from whole Drift. Reserve that many
+split when its own predictions differ from whole Drift or ANE denies a
+program load due to resource pressure. Reserve that many
 extra candidates per split variant, including proposed tiles. For example,
 one whole reference and one split with two retries need `max_candidates=4`,
 or 7 with an additional tile. Each retry targets half the funded region
@@ -199,8 +200,16 @@ phases, workers and guard prefixes. One region may require multiple programs,
 so calibrate the cap on the target device and workload. If ANE reports
 a program load failure due to resource exhaustion, lower
 `ane_max_regions` and repeat calibration. A joint trial can exhaust
-program slots even when both single-owner trials fit. Execution errors
-stop the search and prevent export.
+program slots even when both single-owner trials fit.
+
+With `whole_reference`, a confirmed ANE program capacity denial during
+calibration rejects the affected alternative. Inspect `ane_program_capacity`
+and the underlying error in the probe log. Joint trials release their sessions
+and consume their trial slot. They never inherit either model's single-owner
+retry budget. On reopening, `max_validation_candidates` bounds how many
+already qualified alternatives the probe can try after a denial.
+The probe exports only a successfully reopened deployment. Unknown failures
+and failures of the reference still abort the search.
 
 ## Startup warmup
 

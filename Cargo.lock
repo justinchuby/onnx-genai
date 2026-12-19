@@ -2797,6 +2797,7 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-quantization",
  "nxrt-session",
+ "objc2-foundation",
 ]
 
 [[package]]

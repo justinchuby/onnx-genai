@@ -1157,6 +1157,12 @@ fn serve(
             ));
         }
     }
+    // Each worker owns fresh counters and terminates at the first failed
+    // forward. Never attribute a peer's resource failure to this worker.
+    #[cfg(not(feature = "ane"))]
+    let loads = [counters.clone()];
+    #[cfg(feature = "ane")]
+    let mut loads = vec![counters.clone()];
     if ready
         .send(Ok(Ready {
             tile_offers,
@@ -1170,6 +1176,7 @@ fn serve(
                         .context("missing alternate prefix. Reopen the guard")?;
                     let indices = branch.regions.resolve(&prepared.offers)?;
                     alt.commit(indices.iter().map(|&i| &prepared.offers[i]))?;
+                    loads.push(prepared.counters.clone());
                     Ok((branch.cut, (alt, prepared.counters.clone())))
                 })
                 .collect::<anyhow::Result<_>>()?,
@@ -1244,13 +1251,21 @@ fn serve(
             } else {
                 decode.as_deref_mut().unwrap_or(&mut *native)
             };
-            let logits = replay.forward(step, || {
-                let _overlap = guard_load
-                    .as_ref()
-                    .filter(|_| step == 0 && !primary_prefill)
-                    .map(|load| load.decode_forward());
-                active.decode_next_logits(input, past)
-            })?;
+            let logits = replay
+                .forward(step, || {
+                    let _overlap = guard_load
+                        .as_ref()
+                        .filter(|_| step == 0 && !primary_prefill)
+                        .map(|load| load.decode_forward());
+                    active.decode_next_logits(input, past)
+                })
+                .map_err(|err| {
+                    if loads.iter().any(|c| c.program_denials() > 0) {
+                        err.context(ProgramPressure)
+                    } else {
+                        err
+                    }
+                })?;
             past += input.len();
             let row = logits.iter().next_back().context("no logits returned")?;
             token = super::greedy_token(row)
@@ -1478,6 +1493,12 @@ impl Worker {
         }
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "ANE program resources exhausted. Reduce ane_max_regions or retry after releasing other programs"
+)]
+struct ProgramPressure;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -1881,11 +1902,11 @@ fn validate_ranked(
     let mut last = NoPlacement("no measured placement passed prediction and latency checks").into();
     for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
         match validate(&placement, &score) {
-            Err(error) if error.is::<NoPlacement>() => {
+            Err(error) if error.is::<NoPlacement>() || error.is::<ProgramPressure>() => {
                 println!(
                     "{}",
                     json!({"validation_rank": index+1, "rejected_placement":placement,
-                                      "reason":error.to_string()})
+                                      "reason":format!("{error:#}")})
                 );
                 last = error;
             }
@@ -2233,6 +2254,51 @@ pub fn run_worker() -> anyhow::Result<std::process::ExitCode> {
     }
 }
 
+/// Return an optional budgeted retry. Unclassified failures abort calibration.
+fn rejected_candidate(
+    config: &Config,
+    drift: &Placement,
+    smaller: Option<NonZeroUsize>,
+    err: anyhow::Error,
+) -> anyhow::Result<Option<Placement>> {
+    if let Some(cut) = err.downcast_ref::<UnfundedCut>() {
+        println!(
+            "{}",
+            json!({"candidate":drift,"rejected":"unfunded_cut","model":cut.0})
+        );
+        return Ok(None);
+    }
+    if drift.whole.len() == config.models.len()
+        || !config
+            .drift_search
+            .as_ref()
+            .is_some_and(|search| search.whole_reference)
+    {
+        return Err(err);
+    }
+    let owner = if err.is::<ProgramPressure>() {
+        println!(
+            "{}",
+            json!({"candidate":drift,"rejected":"ane_program_capacity","reason":format!("{err:#}")})
+        );
+        // Only single-owner trials have reserved smaller admissions.
+        let [i] = drift.decode_only.as_slice() else {
+            return Ok(None);
+        };
+        *i
+    } else if let Some(mismatch) = err.downcast_ref::<PredictionMismatch>() {
+        println!(
+            "{}",
+            json!({"candidate":drift,"rejected":"prediction_mismatch",
+            "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
+        );
+        mismatch.model
+    } else {
+        return Err(err);
+    };
+    Ok(split_probes::retry(config, drift, owner, smaller))
+}
+
 fn run_budget(config: Config) -> anyhow::Result<()> {
     if let Some(cores) = config.cpu_cores {
         nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
@@ -2341,34 +2407,15 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 Ok(score)
             },
         );
-        if let Err(err) = &score
-            && let Some(cut) = err.downcast_ref::<UnfundedCut>()
-        {
-            println!(
-                "{}",
-                json!({"candidate":drift,"rejected":"unfunded_cut","model":cut.0})
-            );
-            continue;
-        }
-        if drift.whole.len() != config.models.len()
-            && config
-                .drift_search
-                .as_ref()
-                .is_some_and(|search| search.whole_reference)
-            && let Err(err) = &score
-            && let Some(mismatch) = err.downcast_ref::<PredictionMismatch>()
-        {
-            println!(
-                "{}",
-                json!({"candidate":drift,"rejected":"prediction_mismatch",
-                "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
-            );
-            if let Some(candidate) = split_probes::retry(&config, &drift, mismatch.model, smaller) {
-                pending.push_back(candidate);
+        let score = match score {
+            Ok(score) => score,
+            Err(err) => {
+                if let Some(candidate) = rejected_candidate(&config, &drift, smaller, err)? {
+                    pending.push_back(candidate);
+                }
+                continue;
             }
-            continue;
-        }
-        let score = score?;
+        };
         if config.drift_search.is_none() {
             // with_workers already emitted the validated plan as the final line.
             return Ok(());
@@ -3130,7 +3177,47 @@ mod tests {
     }
 
     #[test]
-    fn reopen_in_cost_order_only_after_latency_rejection() {
+    fn capacity_rejection_needs_a_reference_and_respects_retry_slots() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":1024, "setup_us_per_region":0, "runs":1,
+            "models":[model(1), model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0,1],"max_sessions":2,
+                "whole_reference":true,"include_split":true,"require_drift_decode":true,
+                "split_probes":2,"split_retries":1,"joint_split_probes":1,"max_candidates":6}
+        }))?;
+        let whole = config.placements()?.remove(0);
+        let single = Placement {
+            whole: vec![0],
+            decode_only: vec![1],
+            ..Default::default()
+        };
+        let joint = Placement {
+            decode_only: vec![1, 0],
+            ..Default::default()
+        };
+        let pressure = || {
+            anyhow::anyhow!("native cause")
+                .context(ProgramPressure)
+                .context("forward")
+        };
+        let smaller = NonZeroUsize::new(3);
+        assert!(rejected_candidate(&config, &whole, smaller, pressure()).is_err());
+        assert!(rejected_candidate(&config, &joint, smaller, pressure())?.is_none());
+        let retry = rejected_candidate(&config, &single, smaller, pressure())?.unwrap();
+        assert_eq!(config.for_candidate(&retry).ane_max_regions, smaller);
+        assert!(
+            rejected_candidate(&config, &retry, NonZeroUsize::MIN.into(), pressure())?.is_none()
+        );
+        let other = anyhow::anyhow!("no ANE resources");
+        assert!(rejected_candidate(&config, &single, smaller, other).is_err());
+        config.drift_search.as_mut().unwrap().whole_reference = false;
+        let err = rejected_candidate(&config, &single, smaller, pressure()).unwrap_err();
+        assert!(format!("{err:#}").contains("native cause"));
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_in_cost_order_after_latency_or_capacity_rejection() {
         let ranked = || {
             ranked_placements(
                 vec![
@@ -3157,6 +3244,14 @@ mod tests {
         );
         validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), validate).unwrap();
         assert_eq!(attempts, [NonZeroUsize::new(1), NonZeroUsize::new(1), None]);
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |p, _| {
+            if p.cuts.is_empty() {
+                Ok(())
+            } else {
+                Err(ProgramPressure.into())
+            }
+        })
+        .unwrap();
         let mut count = 0;
         let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _| {
             count += 1;
