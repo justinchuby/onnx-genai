@@ -6912,11 +6912,16 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
+    check_sliced_permuted_gated_rms(true)?;
+    check_sliced_permuted_gated_rms(false)
+}
+
+fn check_sliced_permuted_gated_rms(flatten: bool) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
     let device = metal_device()?;
     let groups = 2usize;
-    let channels = 2usize;
+    let channels = 3usize;
     let heads = groups * channels;
     let width = 8usize;
     let total = heads * width;
@@ -6988,16 +6993,21 @@ fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
         .attributes
         .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
     graph.insert_node(tnode);
-    graph.insert_node(Node::new(
-        NodeId(3),
-        "Reshape",
-        vec![Some(tr), Some(sh_flat)],
-        vec![flat],
-    ));
+    let gate_input = if flatten {
+        graph.insert_node(Node::new(
+            NodeId(3),
+            "Reshape",
+            vec![Some(tr), Some(sh_flat)],
+            vec![flat],
+        ));
+        flat
+    } else {
+        tr
+    };
     graph.insert_node(Node::new(
         NodeId(4),
         "Reshape",
-        vec![Some(flat), Some(sh_4d)],
+        vec![Some(gate_input), Some(sh_4d)],
         vec![v4d],
     ));
     graph.insert_node(Node::new(NodeId(5), "Sigmoid", vec![Some(v4d)], vec![sig]));

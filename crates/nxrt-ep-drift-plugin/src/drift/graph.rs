@@ -103,6 +103,19 @@ static ROUTER_PROJECTION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
+// Consecutive Reshapes can be folded before the EP sees the graph.
+static DIRECT_SIGMOID_GATE_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(src, data, r2_shape) => {
+            permuted = Transpose(src)
+            view = Reshape(permuted, r2_shape)
+            gate = Sigmoid(view)
+            out = Mul(gate, data) | Mul(data, gate)
+            return out
+        }",
+    )
+});
+
 static PERMUTED_SIGMOID_GATE_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(src, data, r1_shape, r2_shape) => {
@@ -3181,9 +3194,8 @@ fn compile_graph(
     let mut topk_index_limits = HashMap::new();
     let mut permuted_gates = HashMap::new();
     for node in graph.nodes().values() {
-        if let Some(pattern @ (_, _, _, _, skipped)) = permuted_sigmoid_gate(graph, &matcher, node)
-        {
-            skipped_views.extend(skipped);
+        if let Some(pattern) = permuted_sigmoid_gate(graph, &matcher, node) {
+            skipped_views.extend(pattern.4.iter().copied());
             permuted_gates.insert(node.id(), pattern);
         }
     }
@@ -9694,33 +9706,35 @@ fn permuted_sigmoid_gate(
     graph: &Graph,
     matcher: &MatchSession<'_>,
     mul: &Node,
-) -> Option<(ValueId, ValueId, ValueId, [i32; 3], [NodeId; 4])> {
+) -> Option<(ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>)> {
     if !mul.is_default_domain() || mul.op_type != "Mul" || !mul.attributes.is_empty() {
         return None;
     }
-    let mut found = None;
-    let _ = matcher.visit_at(
-        &PERMUTED_SIGMOID_GATE_PATTERN,
-        mul.id(),
-        closed_options(),
-        |matched| {
+    for (pattern, layout) in [
+        (&*DIRECT_SIGMOID_GATE_PATTERN, HeadView::Grouped),
+        (&*PERMUTED_SIGMOID_GATE_PATTERN, HeadView::Flat),
+    ] {
+        let mut found = None;
+        let _ = matcher.visit_at(pattern, mul.id(), closed_options(), |matched| {
             if !no_artifacts_or_overload(graph, &matched) {
                 return Ok(true);
             }
             let transpose_id = capture_node(&matched, "permuted")?;
-            let flatten_id = capture_node(&matched, "flat")?;
             let reshape_id = capture_node(&matched, "view")?;
             let sigmoid_id = capture_node(&matched, "gate")?;
             let reshape = graph.node(reshape_id);
             let sigmoid = graph.node(sigmoid_id);
-            let flat = capture_value(&matched, "flat")?;
             let view = capture_value(&matched, "view")?;
             let gate = capture_value(&matched, "gate")?;
             let data = capture_value(&matched, "data")?;
             let output = capture_value(&matched, "out")?;
             let r2_shape = capture_value(&matched, "r2_shape")?;
+            let input = match layout {
+                HeadView::Flat => capture_value(&matched, "flat")?,
+                HeadView::Grouped => view,
+            };
             let Some((source, geometry @ [groups, channels, width])) =
-                packed_head_view(graph, flat)
+                head_view(graph, input, layout)
             else {
                 return Ok(true);
             };
@@ -9746,17 +9760,18 @@ fn permuted_sigmoid_gate(
             {
                 return Ok(true);
             }
-            found = Some((
-                source,
-                data,
-                output,
-                geometry,
-                [transpose_id, flatten_id, reshape_id, sigmoid_id],
-            ));
+            let mut skipped = vec![transpose_id, reshape_id, sigmoid_id];
+            if matches!(layout, HeadView::Flat) {
+                skipped.push(capture_node(&matched, "flat")?);
+            }
+            found = Some((source, data, output, geometry, skipped));
             Ok(false)
-        },
-    );
-    found
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 struct RouterProjection {
@@ -9874,7 +9889,17 @@ fn router_projection(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum HeadView {
+    Flat,
+    Grouped,
+}
+
 fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId, [i32; 3])> {
+    head_view(graph, input, HeadView::Flat)
+}
+
+fn head_view(graph: &Graph, input: ValueId, layout: HeadView) -> Option<(ValueId, [i32; 3])> {
     let producer = |value| {
         graph
             .value(value)
@@ -9913,25 +9938,26 @@ fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId, [i32; 3])
     let [1, 1, groups, channels, width] = source_shape.as_slice() else {
         return None;
     };
-    let hidden = groups.checked_mul(*channels)?.checked_mul(*width)?;
+    let heads = groups.checked_mul(*channels)?;
+    let permuted_shape = [1, 1, *channels, *groups, *width];
     if *groups < 2
         || *channels < 2
         || !width.is_multiple_of(4)
-        || logical_shape(graph, *permuted).ok()? != [1, 1, *channels, *groups, *width]
-        || logical_shape(graph, input).ok()? != [1, 1, hidden]
+        || logical_shape(graph, *permuted).ok()? != permuted_shape
     {
         return None;
     }
     let target = constant_i64(graph, reshape, 1).ok()?;
-    let [batch, rows, projected] = target.as_slice() else {
-        return None;
+    let actual = logical_shape(graph, input).ok()?;
+    let expected = match layout {
+        HeadView::Flat => vec![1, 1, heads.checked_mul(*width)?],
+        HeadView::Grouped => vec![1, 1, heads, *width],
     };
-    if !matches!(batch, 0 | 1)
-        || !matches!(rows, 0 | 1)
-        || usize::try_from(*projected).ok() != Some(hidden)
+    if actual != expected
+        || nxrt_ir::shape_transform::reshape(&permuted_shape, &target, false).ok()? != expected
     {
         return None;
-    };
+    }
     Some((
         *source,
         [
@@ -13871,6 +13897,60 @@ impl Kernel for GraphKernel {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn folded_gate_requires_private_views() {
+    use nxrt_ir::{Attribute, TensorData, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 29);
+    let src = graph.create_value(DataType::Float32, static_shape([1, 1, 2, 3, 8]));
+    let tr = graph.create_value(DataType::Float32, static_shape([1, 1, 3, 2, 8]));
+    let [view, sig, data, out] =
+        std::array::from_fn(|_| graph.create_value(DataType::Float32, static_shape([1, 1, 6, 8])));
+    graph.add_input(src);
+    graph.add_input(data);
+    graph.add_output(out);
+    let shape = graph.create_value(DataType::Int64, static_shape([4]));
+    graph.set_initializer(
+        shape,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![4],
+                [1_i64, 1, 6, 8]
+                    .into_iter()
+                    .flat_map(i64::to_le_bytes)
+                    .collect(),
+            )
+            .into(),
+        ),
+    );
+    let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(src)], vec![tr]);
+    transpose
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+    graph.insert_node(transpose);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Reshape",
+        vec![Some(tr), Some(shape)],
+        vec![view],
+    ));
+    graph.insert_node(Node::new(NodeId(2), "Sigmoid", vec![Some(view)], vec![sig]));
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "Mul",
+        vec![Some(sig), Some(data)],
+        vec![out],
+    ));
+    let matches = |g: &Graph| {
+        permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(NodeId(3))).is_some()
+    };
+    assert!(matches(&graph));
+    graph.add_output(tr);
+    assert!(!matches(&graph));
 }
 
 #[cfg(test)]
