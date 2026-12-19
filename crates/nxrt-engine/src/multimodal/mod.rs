@@ -14,6 +14,8 @@ use crate::PipelineGenerateRequest;
 mod audio;
 pub mod positions;
 #[cfg(feature = "native-backend")]
+pub(crate) mod windowed_embedding;
+#[cfg(feature = "native-backend")]
 pub mod windowed_image;
 
 pub use audio::{

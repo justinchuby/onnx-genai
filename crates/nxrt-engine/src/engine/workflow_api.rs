@@ -133,10 +133,24 @@ impl Engine {
     /// Runtime construction is the canonical admission boundary. This reads
     /// the same stored typed decision; it never reclassifies metadata.
     pub(crate) fn require_workflow_execution_admitted(&self) -> anyhow::Result<()> {
+        self.reject_unbound_windowed_image()?;
         self.workflow.require_execution_admitted()
     }
 
+    fn reject_unbound_windowed_image(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        anyhow::ensure!(
+            self._prepared_model
+                .as_ref()
+                .and_then(|model| model.import())
+                .is_none_or(|imported| imported.windowed_image.is_none()),
+            "windowed CPU worker does not accept application workflow inputs or ordinary generation; use generate_windowed_cpu for an Engine-bound request"
+        );
+        Ok(())
+    }
+
     fn reject_candidate_tree_raw_workflow_api(&self, operation: &str) -> anyhow::Result<()> {
+        self.reject_unbound_windowed_image()?;
         self.workflow.reject_candidate_tree_raw_execution(operation)
     }
 

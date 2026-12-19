@@ -132,11 +132,17 @@ activations, or workspace.
 This API is not a CLI or HTTP serving route and does not admit audio or mixed
 media.
 
-The Native worker carry fixture is test-only. Its graph assumes that the Engine
-has bound the tape and rotary seed from one admitted prefill, checked the actual
-splice and continuation extent, and rejected application overrides. It does not
-provide image request admission, retained KV accounting, or rollback of a
-previously committed Engine owner.
+For an explicit Native CPU Engine worker, prepare the original GGUF and its
+windowed `mmproj` with `GgufImportPolicy::windowed_image_max_peak_kv_bytes`.
+Call `Engine::generate_windowed_cpu` with an optional `WindowedImageInput`
+for a stateless image or text request. The Engine binds the prefill tape and
+rotary continuation together after checking the exact splice, context, and
+peak Host KV including retained rollback state. It acquires a scheduler slot
+and the existing Native rollback reservation before decoding pixels or running
+the projector. If projection fails, the prior decoder is not reset.
+The supplied byte slice is bounded before preprocessing;
+this cap is not process RSS accounting. Raw workflow inputs cannot enter this
+route, and HTTP, audio, mixed media, and CUDA are not enabled.
 
 ## Resources
 

@@ -236,6 +236,22 @@ fn build_mrope_task(
     options: BuildOptions,
     logits_indices_input: Option<&str>,
 ) -> Result<BuiltModel> {
+    resolve_mrope(group, options)?.build_with_logits_indices(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices_input,
+    )
+}
+
+/// Resolve the opt-in decoder over its original source. Consumers must supply
+/// the three-axis tape and retain physical and rotary progress separately.
+pub fn resolve_mrope(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+) -> Result<ResolvedDecoder> {
     let sections = modern_dense::mrope_sections(&group.index().index)?;
     let mut model = resolve(group, options, None)?;
     let ResolvedKind::Dense(dense) = &mut model.model else {
@@ -244,14 +260,7 @@ fn build_mrope_task(
         ));
     };
     dense.set_rotary_sections(sections)?;
-    model.build_with_logits_indices(
-        options.sequence_source,
-        crate::builder::Limits {
-            max_nodes: options.max_nodes,
-            max_inline_bytes: options.max_inline_bytes,
-        },
-        logits_indices_input,
-    )
+    Ok(model)
 }
 /// Structural graph inspection only, not executable source-value admission.
 /// The graph remains editable IR; canonical Engine execution uses resolve(group).

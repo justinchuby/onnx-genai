@@ -2005,6 +2005,248 @@ fn unpadded_image_admission_counts_only_real_features_and_row_separators() {
     );
 }
 
+#[allow(
+    dead_code,
+    reason = "The shared oracle fixture also covers other decoders."
+)]
+mod windowed_source {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../nxrt-mobius/tests/support/gguf_decoder_oracle.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_decoder_bare_source.rs"
+    ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_windowed_image.rs"
+    ));
+}
+
+#[test]
+fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow::Result<()> {
+    use crate::multimodal::windowed_image::WindowedImageInput;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_scheduler::{ByteBudget, Scheduler, SchedulerConfig};
+    use std::{
+        num::NonZeroUsize,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    let root = tempfile::tempdir()?;
+    let decoder = root.path().join("decoder.gguf");
+    let projector = root.path().join("mmproj.gguf");
+    let mut fixture = windowed_source::Fixture::with_vocab(24, vec![12, 12], 8);
+    fixture.rotary_split_half = true;
+    std::fs::write(&decoder, fixture.qwen2vl_container(Some(&[2, 1, 3, 0])))?;
+    std::fs::write(
+        &projector,
+        windowed_source::windowed_combined_projector(fixture.hidden),
+    )?;
+    let mut policy = config();
+    policy.native_device = Some(crate::NativeDecodeDevice::Cpu);
+    policy.mmproj = Some(GgufSourceSelection::Discover(projector));
+    policy.context_limit = NonZeroUsize::new(32);
+    let prepare = |policy: &EngineConfig| {
+        Engine::prepare_model_source(&decoder, policy, None, ModelLoadControl::uncancelled())
+    };
+    let Err(error) = prepare(&policy) else {
+        panic!("ordinary companion selection must not enable the Qwen2A audio role");
+    };
+    assert!(format!("{error:#}").contains("automatic companion admission does not yet bind"));
+    policy.gguf_import.windowed_image_max_peak_kv_bytes = NonZeroUsize::new(65536);
+    let image =
+        include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
+    let image_input = || WindowedImageInput {
+        encoded: image,
+        insert_at: 3,
+    };
+    let request = |media, max_new_tokens| crate::GenerateRequest {
+        prompt: crate::GeneratePrompt::TokenIds(if media {
+            vec![1, 2, 3, 4, 5]
+        } else {
+            vec![1, 2, 5]
+        }),
+        options: crate::GenerateOptions {
+            max_new_tokens,
+            greedy: true,
+            stop_on_eos: false,
+            ..Default::default()
+        },
+    };
+    let prepared = prepare(&policy)?;
+    assert!(
+        prepared.image_input_contract().is_none(),
+        "HTTP structured media must remain unadvertised"
+    );
+    let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy.clone())?;
+    let spoof = crate::PipelineGenerateRequest::new(request(true, 3)).with_input(
+        "image.initial_rotary",
+        nxrt_model_io::Value::from_slice_i64(&[i64::MAX], &[1])?,
+    );
+    let error = engine.generate_with_pipeline_request(spoof).unwrap_err();
+    assert!(format!("{error:#}").contains("does not accept application workflow inputs"));
+    let spoof = crate::PipelineGenerateRequest::new(request(true, 3)).with_input(
+        "image.positions",
+        nxrt_model_io::Value::from_slice_i64(&[0; 33], &[3, 1, 11])?,
+    );
+    let Err(error) = engine.run_pipeline_outputs(spoof) else {
+        panic!("raw workflow execution cannot supply a shape-correct false image tape");
+    };
+    assert!(format!("{error:#}").contains("does not accept application workflow inputs"));
+    let prior = engine.generate_windowed_cpu(request(false, 2), None, None)?;
+    assert_eq!(prior.timings.as_ref().unwrap().prompt_tokens, 3);
+    let owner = engine.native_active_session;
+    let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    let assert_restored = |engine: &mut Engine| -> anyhow::Result<()> {
+        assert_eq!(engine.native_active_session, owner);
+        let restored = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(restored.len(), baseline.len());
+        assert_eq!(restored.host_contents(), baseline.host_contents());
+        assert_eq!(restored.cpu_kv_snapshot(), baseline.cpu_kv_snapshot());
+        assert_eq!(restored.semantic_contents(), baseline.semantic_contents());
+        Ok(())
+    };
+    let truncated = || WindowedImageInput {
+        encoded: &image[..image.len() / 2],
+        ..image_input()
+    };
+    let budget = ByteBudget::new(16);
+    let scheduler = std::mem::replace(
+        &mut engine.scheduler,
+        Scheduler::with_byte_budget(
+            SchedulerConfig {
+                bytes_per_token: Some(2),
+                ..Default::default()
+            },
+            budget.clone(),
+        ),
+    );
+    let error = engine
+        .generate_windowed_cpu(request(true, 3), Some(truncated()), None)
+        .unwrap_err();
+    assert!(
+        error.chain().any(|cause| matches!(
+            cause.downcast_ref::<nxrt_scheduler::SchedulerAdmissionError>(),
+            Some(nxrt_scheduler::SchedulerAdmissionError::ByteBudget { .. })
+        )),
+        "{error:#}"
+    );
+    assert_eq!(budget.used(), 0);
+    engine.scheduler = scheduler;
+
+    let capture_bytes = engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .snapshot_reservation_bytes()?;
+    let memory = engine.governor.memory().clone();
+    let registry = memory
+        .pressure_registry(Tier::Host)
+        .context("windowed worker Host pressure registry")?;
+    registry.reclaim(u64::MAX)?;
+    let available = memory.available(Tier::Host);
+    assert!(available >= capture_bytes && capture_bytes > 0);
+    let pressure =
+        super::super::native_session_snapshot::reserve(&memory, available - capture_bytes / 2)?;
+    let error = engine
+        .generate_windowed_cpu(request(true, 3), Some(truncated()), None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("reserve host memory for atomic decoder prompt replacement"),
+        "{error:#}"
+    );
+    assert_eq!(engine.scheduler.running_count(), 0);
+    drop(pressure);
+    assert_restored(&mut engine)?;
+
+    let error = engine
+        .generate_windowed_cpu(request(true, 3), Some(truncated()), None)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("decode admitted image 0"),
+        "{error:#}"
+    );
+    assert_eq!(engine.scheduler.running_count(), 0);
+    assert_restored(&mut engine)?;
+    let retry = engine.generate_windowed_cpu(request(true, 3), Some(image_input()), None)?;
+    assert_eq!(retry.timings.as_ref().unwrap().prompt_tokens, 11);
+    assert_eq!(
+        engine
+            .generate_windowed_cpu(request(false, 2), None, None)?
+            .token_ids,
+        prior.token_ids
+    );
+    let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&forwards);
+    let abort = crate::GenerationControl::new().with_checkpoint(move |boundary| {
+        if boundary == crate::GenerationBoundary::AfterDecoderForward
+            && count.fetch_add(1, Ordering::SeqCst) == 2
+        {
+            anyhow::bail!("abort after the first advanced image rotary carry");
+        }
+        Ok(())
+    });
+    let error = engine
+        .generate_windowed_cpu(request(true, 3), Some(image_input()), Some(abort))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("abort after the first advanced image rotary carry"));
+    assert_eq!(forwards.load(Ordering::SeqCst), 3);
+    assert_eq!(engine.native_active_session, owner);
+    let restored = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(restored.len(), baseline.len());
+    assert_eq!(restored.host_contents(), baseline.host_contents());
+    assert_eq!(restored.cpu_kv_snapshot(), baseline.cpu_kv_snapshot());
+    assert_eq!(restored.semantic_contents(), baseline.semantic_contents());
+    let retry = engine.generate_windowed_cpu(request(true, 3), Some(image_input()), None)?;
+    let mut fresh = Engine::from_prepared(prepared, policy.clone())?;
+    let baseline_image =
+        fresh.generate_windowed_cpu(request(true, 3), Some(image_input()), None)?;
+    assert_eq!(retry.timings.as_ref().unwrap().prompt_tokens, 11);
+    assert_eq!(retry.token_ids, baseline_image.token_ids);
+    assert_eq!(retry.retained_cache_tokens, 0);
+    let text = engine.generate_windowed_cpu(request(false, 2), None, None)?;
+    assert_eq!(text.token_ids, prior.token_ids);
+
+    // This ceiling covers one 11-row replacement but not that replacement
+    // while the prior text owner's actual Host rollback payload is still live.
+    policy.gguf_import.windowed_image_max_peak_kv_bytes = NonZeroUsize::new(11 * 192);
+    let prepared = prepare(&policy)?;
+    let mut tight = Engine::from_prepared(Arc::clone(&prepared), policy.clone())?;
+    let mut no_prior = Engine::from_prepared(prepared, policy)?;
+    assert_eq!(
+        no_prior
+            .generate_windowed_cpu(request(true, 1), Some(image_input()), None)?
+            .timings
+            .as_ref()
+            .unwrap()
+            .prompt_tokens,
+        11
+    );
+    tight.generate_windowed_cpu(request(false, 2), None, None)?;
+    let before = tight.workflow.native_component_run_count().unwrap();
+    // The truncated PNG still has a readable header. A pixel decode would
+    // fail with a different error, so the byte cap must precede projection.
+    let error = tight
+        .generate_windowed_cpu(request(true, 1), Some(truncated()), None)
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("retained Host rollback bytes") && error.contains("2112-byte Host KV limit"),
+        "{error}"
+    );
+    assert_eq!(tight.workflow.native_component_run_count().unwrap(), before);
+    assert_eq!(
+        tight
+            .generate_windowed_cpu(request(false, 1), None, None)?
+            .token_ids,
+        prior.token_ids[..1]
+    );
+    Ok(())
+}
+
 #[test]
 fn paired_native_context_uses_model_authority_and_real_media_positions_at_length_boundary()
 -> anyhow::Result<()> {

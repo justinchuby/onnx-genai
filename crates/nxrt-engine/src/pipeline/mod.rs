@@ -51,6 +51,8 @@ pub(crate) mod generation;
 mod islands;
 #[cfg(feature = "native-backend")]
 mod native_component;
+#[cfg(feature = "native-backend")]
+pub(crate) use native_component::native_tensor_to_value;
 #[cfg(all(test, feature = "native-backend"))]
 pub(crate) use native_component::observe_host_allocations;
 #[cfg(feature = "native-backend")]
