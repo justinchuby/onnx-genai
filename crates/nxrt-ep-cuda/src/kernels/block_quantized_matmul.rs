@@ -1515,11 +1515,8 @@ impl BlockQuantizedMatMulKernel {
                 output_ptr,
                 bias_ptr,
             );
-            let main_plan = blas::GemmExPlan::plan_aligned_with_workspace(
-                cublas,
-                &main_desc,
-                layout.blas_ws_bytes,
-            )?;
+            let main_plan =
+                blas::GemmExPlan::plan_packed_prefill(cublas, &main_desc, layout.blas_ws_bytes)?;
             let tail = self.n % layout.n_chunk;
             let tail_plan = if tail != 0 {
                 let tail_offset = ((self.n - tail) * std::mem::size_of::<f32>()) as u64;
@@ -1531,7 +1528,7 @@ impl BlockQuantizedMatMulKernel {
                     output_ptr + tail_offset,
                     bias_ptr.map(|ptr| ptr + tail_offset),
                 );
-                Some(blas::GemmExPlan::plan_aligned_with_workspace(
+                Some(blas::GemmExPlan::plan_packed_prefill(
                     cublas,
                     &tail_desc,
                     layout.blas_ws_bytes,
@@ -1579,7 +1576,9 @@ impl BlockQuantizedMatMulKernel {
                 {
                     plan.launch(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
                 } else {
-                    blas::gemm_ex(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
+                    let mut replacement =
+                        blas::GemmExPlan::plan_packed_prefill(cublas, &gemm, layout.blas_ws_bytes)?;
+                    replacement.launch(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
                 }
             }
             n0 += chunk;
