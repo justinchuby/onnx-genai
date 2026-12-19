@@ -369,6 +369,12 @@ pub struct Executor {
     /// it is fully rewritten at the top of each `exec_kernel_node` call and only
     /// read within that same call — never aliased or carried across nodes.
     pub(super) scratch_input_shapes: Vec<Vec<usize>>,
+    /// Run-scoped physical shapes of capacity-bound Attention present outputs
+    /// that other nodes consume, keyed by value. Consumers read the bound
+    /// buffer, so their input shapes come from here instead of the inferred
+    /// `past + current` extent, which over-counts a capacity-bound past.
+    /// `resolved` itself keeps the inferred shape for memo replay.
+    pub(super) bound_present_input_shapes: FastMap<ValueId, Vec<usize>>,
     /// Bounded per-executor dispatch metadata reused by fixed-shape runs.
     pub(super) scratch_input_infos: Vec<InInfo>,
     pub(super) scratch_input_views: ParkedViewVec<TensorView<'static>>,

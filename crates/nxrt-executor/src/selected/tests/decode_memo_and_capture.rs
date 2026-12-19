@@ -3270,6 +3270,141 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
 }
 
 #[test]
+fn consumed_attention_present_resolves_to_bound_physical_capacity() {
+    use nxrt_ir::DeviceId;
+
+    // A shared-KV layer consumes present_k. Its eager input shape must be the
+    // bound physical capacity, as capture seeds it, so the eager warmup and
+    // the capture share one kernel instance.
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 23);
+    let sym = Dim::Symbolic;
+    let st = Dim::Static;
+    let batch = graph.create_symbol(Some("batch".into()));
+    let past_seq = graph.create_symbol(Some("past_seq".into()));
+    let total_seq = graph.create_symbol(Some("total_seq".into()));
+    let present_seq = graph.create_symbol(None);
+    let current = |graph: &mut Graph, name: &str| {
+        graph.create_named_value(name, DataType::Float32, vec![sym(batch), st(2), st(1), st(4)])
+    };
+    let (q, k, v) = (current(&mut graph, "q"), current(&mut graph, "k"), current(&mut graph, "v"));
+    let mask = graph.create_named_value(
+        "attn_mask",
+        DataType::Bool,
+        vec![sym(batch), st(1), st(1), sym(total_seq)],
+    );
+    let past = |graph: &mut Graph, name: &str| {
+        graph.create_named_value(name, DataType::Float32, vec![sym(batch), st(2), sym(past_seq), st(4)])
+    };
+    let (past_k, past_v) = (past(&mut graph, "past_k"), past(&mut graph, "past_v"));
+    for input in [q, k, v, mask, past_k, past_v] {
+        graph.add_input(input);
+    }
+    let y = current(&mut graph, "y");
+    let present = |graph: &mut Graph, name: &str| {
+        graph.create_named_value(name, DataType::Float32, vec![sym(batch), st(2), sym(present_seq), st(4)])
+    };
+    let (present_k, present_v) = (present(&mut graph, "present_k"), present(&mut graph, "present_v"));
+    let shared = present(&mut graph, "shared");
+    for output in [y, present_k, present_v, shared] {
+        graph.add_output(output);
+    }
+    let mut attn = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask), Some(past_k), Some(past_v)],
+        vec![y, present_k, present_v],
+    );
+    attn.attributes.insert("is_causal".into(), Attribute::Int(1));
+    graph.insert_node(attn);
+    graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(present_k)], vec![shared]));
+    let mut exec = crate::session_build::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+
+    let capacity = vec![1, 2, 16, 4];
+    let bound = |ptr, accepts_subshape| ExternalValue {
+        backing_source: None,
+        dtype: DataType::Float32,
+        shape: capacity.clone(),
+        accepts_subshape,
+        strides: None,
+        fixed_stride_shape: None,
+        ptr,
+        len: 16 * 2 * 4 * 4,
+        alignment: 64,
+        device: DeviceId::new(DeviceType::Cpu, 0),
+    };
+    let mut external = ExternalBindings::default();
+    external.inputs.insert(past_k, bound(0x1000, false));
+    external.inputs.insert(past_v, bound(0x2000, false));
+    external.outputs.insert(present_k, bound(0x1000, true));
+    external.outputs.insert(present_v, bound(0x2000, true));
+
+    let position = |op: &str| {
+        exec.plan
+            .iter()
+            .position(|step| exec.graph.node(step.node_id).op_type == op)
+            .unwrap()
+    };
+    let (attention, relu) = (position("Attention"), position("Relu"));
+    let input_shapes = vec![
+        vec![1, 2, 1, 4],
+        vec![1, 2, 1, 4],
+        vec![1, 2, 1, 4],
+        vec![1, 1, 1, 17],
+        capacity.clone(),
+        capacity.clone(),
+    ];
+    let record = |exec: &mut Executor, logical: &[usize]| {
+        let mut resolved = FastMap::default();
+        resolved.insert(y, vec![1, 2, 1, 4]);
+        resolved.insert(present_k, logical.to_vec());
+        resolved.insert(present_v, logical.to_vec());
+        let step = &exec.plan[attention];
+        let shapes = exec
+            .resolve_node_outputs(
+                Vec::new(),
+                step.node_id,
+                &step.inputs,
+                &step.outputs,
+                &step.input_dtypes,
+                &input_shapes,
+                &mut resolved,
+                &external,
+            )
+            .unwrap();
+        assert_eq!(shapes[1], capacity);
+        let mut bound = FastMap::default();
+        crate::selected::dispatch::record_bound_present_input_shapes(
+            &exec.graph,
+            exec.graph.node(step.node_id),
+            &step.outputs,
+            &shapes,
+            &resolved,
+            &mut bound,
+        );
+        assert_eq!(resolved[&present_k], logical, "memoized shapes stay inferred");
+        exec.bound_present_input_shapes = bound;
+        exec.refill_input_shapes(relu, &resolved);
+        exec.scratch_input_shapes[0].clone()
+    };
+    // `past + current` over a capacity-bound past over-counts by one row; the
+    // consumer reads the bound buffer and must see its physical extent.
+    assert_eq!(record(&mut exec, &[1, 2, 17, 4]), capacity);
+    assert!(!exec.bound_present_input_shapes.contains_key(&present_v), "terminal present is not recorded");
+    // A logical extent inside a larger bound buffer stays authoritative.
+    assert_eq!(record(&mut exec, &[1, 2, 3, 4]), vec![1, 2, 3, 4]);
+    assert!(exec.bound_present_input_shapes.is_empty());
+}
+
+#[test]
 fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
     use nxrt_ir::DeviceId;
 

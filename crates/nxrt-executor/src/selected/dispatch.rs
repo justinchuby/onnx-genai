@@ -728,10 +728,15 @@ impl Executor {
                         // for downstream eager seam nodes without re-running
                         // captured view ops.
                         seg.captured_views.clear();
+                        seg.captured_bound_present_shapes.clear();
                         for pi in seg.start..seg.end {
                             for &ovid in &self.plan[pi].outputs {
                                 if let Some(view) = self.views.get(&ovid) {
                                     seg.captured_views.push((ovid, view.clone()));
+                                }
+                                if let Some(shape) = self.bound_present_input_shapes.get(&ovid) {
+                                    seg.captured_bound_present_shapes
+                                        .push((ovid, shape.clone()));
                                 }
                             }
                         }
@@ -748,6 +753,9 @@ impl Executor {
                             self.pinned.insert(view.source);
                             resolved.insert(*vid, view.shape.clone());
                             self.views.insert(*vid, view.clone());
+                        }
+                        for (vid, shape) in &seg.captured_bound_present_shapes {
+                            self.bound_present_input_shapes.insert(*vid, shape.clone());
                         }
                     }
                     RunMode::Eager => {
@@ -804,13 +812,19 @@ impl Executor {
     ) -> usize {
         let inputs = &self.plan[pi].inputs;
         let scratch = &mut self.scratch_input_shapes;
+        let bound = &self.bound_present_input_shapes;
         if scratch.len() < inputs.len() {
             scratch.resize_with(inputs.len(), Vec::new);
         }
         for (dst, slot) in scratch.iter_mut().zip(inputs.iter()) {
             dst.clear();
             if let Some(vid) = slot {
-                dst.extend_from_slice(&resolved[vid]);
+                let shape = if bound.is_empty() {
+                    &resolved[vid]
+                } else {
+                    bound.get(vid).unwrap_or(&resolved[vid])
+                };
+                dst.extend_from_slice(shape);
             }
         }
         inputs.len()
@@ -877,6 +891,14 @@ impl Executor {
                 external,
             )?
         };
+        record_bound_present_input_shapes(
+            &self.graph,
+            node,
+            outputs,
+            &output_shapes,
+            resolved,
+            &mut self.bound_present_input_shapes,
+        );
 
         let capabilities = self.ep.capabilities();
 
@@ -1415,7 +1437,7 @@ impl Executor {
     /// Attention present-KV physical-capacity widening. Inserts each resolved
     /// shape into `resolved` and returns the per-output shapes in output order.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_node_outputs(
+    pub(super) fn resolve_node_outputs(
         &self,
         mut output_shapes: Vec<Vec<usize>>,
         node_id: NodeId,
@@ -3185,6 +3207,37 @@ pub(super) fn bound_kernel_output_shape<'a>(
                 .zip(logical.get(2))
                 .is_some_and(|(physical, logical)| physical >= logical)))
     .then_some(physical.as_slice())
+}
+
+/// Record the physical shape of each capacity-bound Attention present output
+/// that another node consumes, when the inferred `past + current` extent
+/// over-counts the bound capacity buffer. Such a consumer (a KV-shared layer)
+/// reads the bound buffer, so it must key and size on the physical extent.
+/// Capture seeds that same shape, so the eager warmup and the capture compile
+/// one kernel instance. A logical extent within the buffer stays authoritative.
+pub(super) fn record_bound_present_input_shapes(
+    graph: &Graph,
+    node: &Node,
+    outputs: &[ValueId],
+    output_shapes: &[Vec<usize>],
+    resolved: &FastMap<ValueId, Vec<usize>>,
+    bound: &mut FastMap<ValueId, Vec<usize>>,
+) {
+    if !node.is_default_domain() || node.op_type != "Attention" {
+        return;
+    }
+    for (&value, physical) in outputs.iter().zip(output_shapes).skip(1) {
+        let over_counted = resolved.get(&value).is_some_and(|logical| {
+            logical.len() == physical.len()
+                && logical
+                    .get(2)
+                    .zip(physical.get(2))
+                    .is_some_and(|(l, p)| l > p)
+        });
+        if over_counted && !graph.value(value).consumers().is_empty() {
+            bound.insert(value, physical.clone());
+        }
+    }
 }
 
 pub(super) fn unresolved_output_metadata(

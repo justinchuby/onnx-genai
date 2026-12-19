@@ -1336,6 +1336,7 @@ impl Executor {
             execution_provider_fallback_report,
             trace: TraceContext::noop(),
             scratch_input_shapes: Vec::new(),
+            bound_present_input_shapes: FastMap::default(),
             scratch_input_infos: Vec::new(),
             scratch_input_views: ParkedViewVec::default(),
             scratch_output_views: ParkedViewVec::default(),

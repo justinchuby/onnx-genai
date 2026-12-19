@@ -416,6 +416,10 @@ pub(super) struct ScheduledSegment {
     /// eager seam nodes read the aliased source buffers instead of stale or
     /// freshly-allocated uninitialized storage.
     pub(super) captured_views: Vec<(ValueId, ValueView)>,
+    /// Bound present shapes recorded by Attention nodes inside this captured
+    /// segment (see `Executor::bound_present_input_shapes`). Restored on replay
+    /// so a downstream eager seam keys and sizes on the physical extent.
+    pub(super) captured_bound_present_shapes: Vec<(ValueId, Vec<usize>)>,
 }
 
 /// The plan's partition into captured segments and eager seams, plus the
@@ -900,6 +904,7 @@ impl Executor {
                 captured,
                 graph_index,
                 captured_views: Vec::new(),
+                captured_bound_present_shapes: Vec::new(),
             });
         }
 
