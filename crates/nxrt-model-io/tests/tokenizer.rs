@@ -454,3 +454,87 @@ fn sparse_pair_truncation_matches_upstream() -> tokenizers::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn canonical_regex_budget_failures_leave_the_program_reusable() -> tokenizers::Result<()> {
+    use fancy_regex::budget::{BudgetError, ExecutionBudget};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for (stage, pattern, content) in [
+        ("normalizer", "H+", "h"),
+        ("pre_tokenizer", "-+", ""),
+        ("decoder", "h+", "H"),
+    ] {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/tiny-tokenizer.json"))?;
+        tokenizers::canonicalize_value(&mut doc)?;
+        let regex = serde_json::json!({"Regex":{"pattern":pattern,"syntax":"fancy_regex"}});
+        doc[stage] = if stage == "pre_tokenizer" {
+            serde_json::json!({"type":"Split","behavior":"Removed","invert":false,"pattern":regex})
+        } else {
+            serde_json::json!({"type":"Replace","pattern":regex,"content":content})
+        };
+        let tok = nxrt_model_io::TokenizerProgram::from_bytes(serde_json::to_vec(&doc)?)?;
+        let run = || -> tokenizers::Result<()> {
+            if stage == "decoder" {
+                assert_eq!(tok.decode(&[2], false)?, "Hello");
+            } else {
+                let input = if stage == "normalizer" {
+                    "HHello world"
+                } else {
+                    "hello---world"
+                };
+                assert_eq!(tok.encode(input, false)?.get_ids(), [2, 3]);
+            }
+            Ok(())
+        };
+        run()?;
+        for (cancelled, work, allocation) in [
+            (true, 1 << 20, 1 << 20),
+            (false, 0, 1 << 20),
+            (false, 1 << 20, 0),
+        ] {
+            let budget =
+                ExecutionBudget::accounting(work, allocation, Arc::new(AtomicBool::new(cancelled)));
+            let error = {
+                let _guard = budget.enter();
+                run().expect_err("bounded matcher must refuse")
+            };
+            let Some(fancy_regex::Error::Budget(reason)) =
+                error.downcast_ref::<fancy_regex::Error>()
+            else {
+                panic!("{stage}: lost budget cause: {error:?}")
+            };
+            assert!(
+                matches!(
+                    (cancelled, work, reason),
+                    (true, _, BudgetError::Cancelled)
+                        | (false, 0, BudgetError::WorkExceeded { .. })
+                        | (false, _, BudgetError::AllocationExceeded { .. })
+                ),
+                "{stage} {work} {allocation}: {reason:?}"
+            );
+            run()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_fixed_padding_rounds_the_target_before_comparing_input_length() -> tokenizers::Result<()>
+{
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/tiny-tokenizer.json"))?;
+    doc["model"]["vocab"]["[UNK]"] = 9.into();
+    for (multiple, expected) in [(0, 3), (1, 3), (2, 4)] {
+        doc["padding"] = serde_json::json!({"strategy":{"Fixed":3},"direction":"Left",
+            "pad_to_multiple_of":multiple,"pad_id":0,"pad_type_id":4,"pad_token":"[PAD]"});
+        let tok = nxrt_model_io::TokenizerProgram::from_bytes(serde_json::to_vec(&doc)?)?;
+        assert_eq!(tok.encode("hello", false)?.get_ids().len(), expected);
+        assert_eq!(
+            tok.encode("hello world hello world hello", false)?
+                .get_ids(),
+            [2, 3, 2, 3, 2]
+        );
+    }
+    Ok(())
+}

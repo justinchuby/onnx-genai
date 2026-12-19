@@ -2,7 +2,9 @@
 mod byte_bpe;
 pub(super) mod vocabulary;
 mod whitespace;
+mod wordpiece;
 pub(crate) use whitespace::Whitespace;
+pub(super) use wordpiece::WordPieceEvents;
 mod sentencepiece;
 pub use byte_bpe::GgufByteBpe;
 pub use sentencepiece::ScoredSentencePiece;

@@ -878,6 +878,27 @@ mod prepared_identity_tests {
         Ok(())
     }
     #[test]
+    fn only_extended_fixed_padding_with_rounding_revises_state_identity() -> anyhow::Result<()> {
+        for (id, strategy, multiple, changed) in [
+            (1, serde_json::json!({"Fixed":3}), 2, false),
+            (5, serde_json::json!("BatchLongest"), 2, false),
+            (5, serde_json::json!({"Fixed":3}), 1, false),
+            (5, serde_json::json!({"Fixed":3}), 2, true),
+        ] {
+            let doc = serde_json::json!({"version":"1.0","model":{"type":"WordLevel","unk_token":"?","vocab":{"?":0,"x":id}},
+                "padding":{"strategy":strategy,"direction":"Right","pad_to_multiple_of":multiple,
+                "pad_id":0,"pad_type_id":0,"pad_token":"?"}});
+            let tok = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc)?, "fixed padding")?;
+            let mut prior = Sha256::new();
+            canonical(&mut prior, &serde_json::to_value(tok.inner())?)?;
+            let mut current = Sha256::new();
+            hash_loaded_tokenizer(&mut current, &tok)?;
+            assert_eq!(prior.finalize() != current.finalize(), changed, "{doc}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_changed_partial_bpe_semantics_invalidate_saved_state() -> anyhow::Result<()> {
         for (ignore, has_bytes, changed) in [
             (false, true, false),
@@ -892,7 +913,6 @@ mod prepared_identity_tests {
             let tokenizer = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc)?, "partial BPE")?;
             let mut prior = Sha256::new();
             canonical(&mut prior, &serde_json::to_value(tokenizer.inner())?)?;
-            canonical(&mut prior, &serde_json::json!([]))?;
             let mut current = Sha256::new();
             hash_loaded_tokenizer(&mut current, &tokenizer)?;
             assert_eq!(prior.finalize() != current.finalize(), changed);

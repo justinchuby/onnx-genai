@@ -228,9 +228,12 @@ fn profile(name: &str) -> Result<Profile> {
             false,
             false,
         ),
+        // The GGUF reference tables for this split use Unicode 15.1.
+        // Newer assignments (e.g. U+13E80) otherwise change punctuation
+        // attachment and hence the byte pairs presented to the model.
         "qwen35" | "qwen4" => (
             &[
-                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n[\p{L}\p{N}&&\p{Age=15.1}]]?[\p{L}\p{M}&&\p{Age=15.1}]+|[\p{N}&&\p{Age=15.1}]| ?[^\s[\p{L}\p{M}\p{N}&&\p{Age=15.1}]]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             ],
             name == "qwen4",
             false,
@@ -897,6 +900,54 @@ pub(in crate::tokenizer) fn load(
     })
 }
 
+/// Match llm_tokenizer_wpm_session::preprocess. llama.cpp uses the first
+/// canonical scalar per character (including Hangul), simple lowercase,
+/// and recognizes whitespace before BERT's control-character cleanup.
+pub(in crate::tokenizer) fn normalize_wordpiece(
+    text: &mut String,
+    lowercase: bool,
+    strip_accents: bool,
+) {
+    use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+    // The GGUF reference classifies later assignments as undefined.
+    // Do not apply a newer Unicode table's newly defined mark or case map.
+    static ASSIGNED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\p{Age=15.1}").expect("valid Unicode 15.1 age class")
+    });
+    static CONTROL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Co}]").expect("valid Unicode control class")
+    });
+    *text = text
+        .chars()
+        .filter_map(|mut c| {
+            if c.is_whitespace() {
+                return Some(' ');
+            }
+            if !c.is_ascii() && !ASSIGNED.is_match(c.encode_utf8(&mut [0; 4])) {
+                return Some(c);
+            }
+            if c == '\u{fffd}'
+                || c.is_ascii_control()
+                || (!c.is_ascii() && CONTROL.is_match(c.encode_utf8(&mut [0; 4])))
+            {
+                return None;
+            }
+            if strip_accents && !c.is_ascii() {
+                let mut first = None;
+                decompose_canonical(c, |part| {
+                    first.get_or_insert(part);
+                });
+                c = first.filter(|&part| !is_combining_mark(part))?;
+            }
+            if lowercase {
+                c.to_lowercase().next()
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+}
+
 fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
     let tokens = vocabulary(facts)?;
     let count = tokens.len();
@@ -906,21 +957,19 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         )));
     }
     let declared = bpe_declared_types(facts, count, true)?;
-    let sep_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.seperator_token_id"))
-        .or_else(|| attributes::numeric_id_value(facts.get("tokenizer.ggml.eos_token_id")))
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|&id| id < count);
-    let cls_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.cls_token_id"))
-        .or_else(|| attributes::numeric_id_value(facts.get("tokenizer.ggml.bos_token_id")))
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|&id| id < count);
+    // Generation may fall back to SEP as a stopping condition. Only the
+    // actual EOS declaration authorizes removing a terminal token on decode.
+    let eos_id = attributes::optional_id(facts, "tokenizer.ggml.eos_token_id", count)?;
+    let sep_id =
+        attributes::optional_id(facts, "tokenizer.ggml.seperator_token_id", count)?.or(eos_id);
+    let cls_id = attributes::optional_id(facts, "tokenizer.ggml.bos_token_id", count)?.or(
+        attributes::optional_id(facts, "tokenizer.ggml.cls_token_id", count)?,
+    );
     let resolved = attributes::resolve(facts, &tokens, &declared, sep_id)?;
     let primary_eos_token_id = resolved.primary_eos_token_id;
     let types = resolved.kinds;
     let token_facts = resolved.facts;
-    let unk_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|&id| id < count)
+    let unk_id = attributes::optional_id(facts, "tokenizer.ggml.unknown_token_id", count)?
         .or_else(|| tokens.iter().position(|t| t.as_ref() == "[UNK]"))
         .ok_or_else(|| {
             error(
@@ -928,40 +977,25 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
                     .into(),
             )
         })?;
-    let unk_token = tokens[unk_id].as_ref();
-
-    // Upstream llama.cpp BERT conversion exports word-start pieces with leading
-    // `▁` (U+2581) and strips `##` from continuation pieces. Detect that layout
-    // and map back into Hugging Face WordPiece spellings while preserving exact
-    // token IDs (retaining the last ID for duplicate spellings per llama.cpp).
+    // Keep GGUF word starts and continuations in their original spelling.
+    // Translating them to HF keys loses the initial space, exposes "##" in
+    // standalone decodes and can map two distinct rows to the same key.
     let uses_gguf_phantom_space = tokens.iter().zip(types.iter().copied()).any(|(t, k)| {
         k == crate::TokenEventKind::Normal && t.starts_with('▁') && t.len() > '▁'.len_utf8()
     });
-    let mut vocab = BTreeMap::<String, usize>::new();
-    let mut has_uppercase_word = false;
-    for (id, (token, kind)) in tokens.iter().zip(types.iter().copied()).enumerate() {
-        let piece = if uses_gguf_phantom_space && kind == crate::TokenEventKind::Normal {
-            if let Some(stripped) = token.strip_prefix('▁') {
-                if !stripped.is_empty() {
-                    if stripped.chars().any(|c| c.is_uppercase()) {
-                        has_uppercase_word = true;
-                    }
-                    stripped.to_owned()
-                } else {
-                    token.as_ref().to_owned()
-                }
-            } else {
-                format!("##{token}")
-            }
-        } else {
-            if kind == crate::TokenEventKind::Normal && token.chars().any(|c| c.is_uppercase()) {
-                has_uppercase_word = true;
-            }
-            token.as_ref().to_owned()
-        };
-        vocab.insert(piece, id);
+    let unk_token = tokens[unk_id].as_ref();
+    let mut vocab = BTreeMap::new();
+    for (id, token) in tokens.iter().enumerate() {
+        if let Some(first) = vocab.insert(token.as_ref().to_owned(), id) {
+            return Err(error(format!(
+                "GGUF WordPiece token IDs {first} and {id} have the same spelling (unknown_token_id {unk_id}); provide a unique spelling for each vocabulary row"
+            )));
+        }
     }
-    let lowercase = !has_uppercase_word;
+    // GGUF WordPiece defaults to lowercasing. Accent stripping follows
+    // that setting unless the file supplies its own explicit policy.
+    let lowercase = flag(facts, "tokenizer.ggml.normalizer.lowercase", true)?;
+    let strip_accents = flag(facts, "tokenizer.ggml.normalizer.strip_accents", lowercase)?;
     let added: Vec<Value> = tokens
         .iter()
         .zip(types.iter().copied())
@@ -1034,7 +1068,7 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         kind: &'static str,
         unk_token: &'a str,
         continuing_subword_prefix: &'static str,
-        max_input_chars_per_word: usize,
+        max_input_chars_per_word: Option<usize>,
         vocab: BTreeMap<String, usize>,
     }
     #[derive(serde::Serialize)]
@@ -1047,28 +1081,64 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         pre_tokenizer: Value,
         post_processor: Value,
         decoder: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gguf_wordpiece: Option<crate::TokenEventDecodePolicy>,
         model: WordPieceModel<'a>,
     }
+    let normalizer = json!({
+        "type":"GgufWordPieceNormalizer", "strip_accents":strip_accents, "lowercase":lowercase
+    });
+    // Isolate the BERT CJK ranges in the split itself. BertNormalizer would
+    // insert spaces that the raw grammar could not distinguish from input.
+    // Match llama.cpp's is_chinese_char, including the gap before U+2B920.
+    const ISOLATED: &str = concat!(
+        r"[[:punct:][\p{P}&&\p{Age=15.1}]",
+        r"\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}\x{F900}-\x{FAFF}",
+        r"\x{20000}-\x{2A6DF}\x{2A700}-\x{2B81F}\x{2B920}-\x{2CEAF}\x{2F800}-\x{2FA1F}]",
+    );
+    let mut splits = vec![
+        json!({"type":"WhitespaceSplit"}),
+        json!({"type":"Split", "pattern":{"Regex":ISOLATED},
+            "behavior":"Isolated", "invert":false}),
+    ];
+    let clean_spaces = flag(facts, "tokenizer.ggml.clean_spaces", true)?;
+    let (decoder, gguf_wordpiece) = if uses_gguf_phantom_space {
+        splits.push(json!({"type": "GgufWordStart"}));
+        // Decode the original row kinds before filtering hidden tokens. A
+        // skipped BOS consumes the optional prefix even though it emits no bytes.
+        let policy = crate::TokenEventDecodePolicy {
+            token_types: types,
+            add_space_prefix: flag(facts, "tokenizer.ggml.add_space_prefix", false)?,
+            prepend_scheme: crate::TokenEventPrependScheme::Never,
+            add_bos: add_bos && cls_id.is_some(),
+            bos_token_id: cls_id.map(|id| id as u32),
+            add_eos: flag(facts, "tokenizer.ggml.add_eos_token", false)? && eos_id.is_some(),
+            eos_token_id: eos_id.map(|id| id as u32),
+            clean_spaces,
+        };
+        (Value::Null, Some(policy))
+    } else {
+        (
+            json!({"type":"WordPiece","prefix":"##","cleanup":clean_spaces}),
+            None,
+        )
+    };
     let document = WordPieceDocument {
         version: "1.0",
         truncation: (),
         padding: (),
         added_tokens: added,
-        normalizer: json!({
-            "type": "BertNormalizer",
-            "clean_text": true,
-            "handle_chinese_chars": true,
-            "strip_accents": Value::Null,
-            "lowercase": lowercase
-        }),
-        pre_tokenizer: json!({"type": "BertPreTokenizer"}),
+        normalizer,
+        pre_tokenizer: json!({"type":"Sequence","pretokenizers":splits}),
         post_processor,
-        decoder: json!({"type": "WordPiece", "prefix": "##", "cleanup": true}),
+        decoder,
+        gguf_wordpiece,
         model: WordPieceModel {
             kind: "WordPiece",
             unk_token,
-            continuing_subword_prefix: "##",
-            max_input_chars_per_word: 100,
+            continuing_subword_prefix: if uses_gguf_phantom_space { "" } else { "##" },
+            // llama.cpp bounds the candidate piece length, not the word length.
+            max_input_chars_per_word: (!uses_gguf_phantom_space).then_some(100),
             vocab,
         },
     };

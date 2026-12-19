@@ -18,9 +18,15 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path(__file__).with_name("tokenizer_test_fixtures.json")
 DATASET = "hf-internal-testing/tokenizers-test-data"
 REVISION = "80c7e5d33dc79f23b8afbda6211a0b878280fc26"
-NAMES = frozenset(("albert-base-v1-tokenizer.json", "llama-3-tokenizer.json",
+LLAMA_REVISION = "1e64a02f0e2f3d590e7a29b3e91c9b63a63e9ce4"
+LLAMA_NAMES = frozenset(
+    f"ggml-vocab-{model}.gguf{suffix}"
+    for model in ("gpt-2", "llama-spm", "bert-bge", "qwen35")
+    for suffix in ("", ".inp", ".out")
+)
+NAMES = LLAMA_NAMES | frozenset(("albert-base-v1-tokenizer.json", "llama-3-tokenizer.json",
                    "roberta.json", "tokenizer-wiki.json", "bert-wiki.json"))
-TOTAL_BYTES = 12_861_020
+TOTAL_BYTES = 21_926_445
 OUTPUT = ROOT / ".cache/tokenizer-test-fixtures"
 MAX_FILE_BYTES = 9_085_658
 
@@ -29,10 +35,12 @@ def load_manifest(path=MANIFEST):
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("dataset") != DATASET or data.get("revision") != REVISION:
         raise ValueError("fixture manifest must identify the reviewed immutable public test dataset")
+    if data.get("llama_cpp_revision") != LLAMA_REVISION:
+        raise ValueError("fixture manifest must identify the reviewed immutable llama.cpp revision")
     files = data.get("files", [])
     names = [entry.get("name") for entry in files]
     if len(files) != len(NAMES) or set(names) != NAMES:
-        raise ValueError("fixture manifest must contain exactly the five reviewed flat filenames")
+        raise ValueError("fixture manifest must contain exactly the reviewed flat filenames")
     for entry in files:
         size = entry.get("bytes")
         if type(size) is not int or not 0 < size <= MAX_FILE_BYTES:
@@ -81,7 +89,11 @@ class HttpsRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def download(destination, entry, opener):
-    url = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/{entry['name']}"
+    name = entry["name"]
+    if name in LLAMA_NAMES:
+        url = f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{LLAMA_REVISION}/models/{name}"
+    else:
+        url = f"https://huggingface.co/datasets/{DATASET}/resolve/{REVISION}/{name}"
     fd, name = tempfile.mkstemp(prefix=".fixture-", dir=destination.parent)
     temp = Path(name)
     try:

@@ -1342,10 +1342,8 @@ fn bare_gguf_portable_state_survives_relocation_and_rejects_changed_kv() -> anyh
     let root = tempfile::tempdir()?;
     let path = root.path().join("decoder.gguf");
     let moved = root.path().join("moved.gguf");
-    std::fs::write(
-        &path,
-        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
-    )?;
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    std::fs::write(&path, fixture.bare_container())?;
     let mut policy = config();
     policy.native_state_files = NativeStateFilePolicy::Required;
     policy.gguf_import.kv_storage = ImportedKvStorage::Float32;
@@ -1364,8 +1362,8 @@ fn bare_gguf_portable_state_survives_relocation_and_rejects_changed_kv() -> anyh
             .token_ids
     };
     std::fs::rename(path, &moved)?;
-    let restore = |policy| -> anyhow::Result<_> {
-        let mut engine = Engine::from_dir(&moved, policy)?;
+    let restore = |source: &std::path::Path, policy| -> anyhow::Result<_> {
+        let mut engine = Engine::from_dir(source, policy)?;
         let session = engine.create_session()?;
         let result = engine.restore_native_session_state(
             session,
@@ -1374,14 +1372,40 @@ fn bare_gguf_portable_state_survives_relocation_and_rejects_changed_kv() -> anyh
         );
         Ok((engine, session, result))
     };
-    let (mut engine, session, result) = restore(policy.clone())?;
+    let (mut engine, session, result) = restore(&moved, policy.clone())?;
     result?;
     assert_eq!(
         engine.generate_in_session(session, request)?.token_ids,
         expected
     );
+    // Keep weights, graph, model geometry and token IDs unchanged. Only
+    // the spelling of a vocabulary entry differs from the saved session.
+    let key = "tokenizer.huggingface.json";
+    let (_, _, encoded) = fixture
+        .bare_facts(128)
+        .into_iter()
+        .find(|row| row.0 == key)
+        .unwrap();
+    let mut doc: Value = serde_json::from_slice(&encoded[8..])?;
+    let vocab = doc["model"]["vocab"].as_object_mut().unwrap();
+    let id = vocab.remove("a").unwrap();
+    vocab.insert("A".into(), id);
+    let changed = serde_json::to_vec(&doc)?;
+    let mut encoded = (changed.len() as u64).to_le_bytes().to_vec();
+    encoded.extend(changed);
+    let alternate = root.path().join("alternate.gguf");
+    std::fs::write(
+        &alternate,
+        fixture.bare_container_overriding_fact(key, 8, encoded),
+    )?;
+    let (_, _, result) = restore(&alternate, policy.clone())?;
+    let reason = format!(
+        "{:#}",
+        result.expect_err("changed tokenizer must reject saved state")
+    );
+    assert!(reason.contains("model identity differs"), "{reason}");
     policy.gguf_import.kv_storage = ImportedKvStorage::Float16;
-    let (_, _, result) = restore(policy)?;
+    let (_, _, result) = restore(&moved, policy)?;
     assert!(
         result.is_err(),
         "changed KV storage must refuse the saved state"
@@ -3494,7 +3518,8 @@ fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinatio
         }
         if with_audio {
             facts.extend([
-                ("clip.audio.projector_type".into(), 8, gguf_str("qwen2a")),
+                // This fixture uses the Whisper conv1d.0/1 stem without Qwen2A pooling.
+                ("clip.audio.projector_type".into(), 8, gguf_str("whisper")),
                 (
                     "clip.audio.num_mel_bins".into(),
                     4,

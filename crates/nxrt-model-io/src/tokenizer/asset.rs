@@ -447,6 +447,13 @@ mod tests {
         ));
     }
     fn prepared_from_bytes(bytes: &[u8], format: TokenizerArtifactFormat) -> PreparedGgufTokenizer {
+        try_prepared_from_bytes(bytes, format).unwrap()
+    }
+
+    fn try_prepared_from_bytes(
+        bytes: &[u8],
+        format: TokenizerArtifactFormat,
+    ) -> crate::Result<PreparedGgufTokenizer> {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("source.gguf"), bytes).unwrap();
         let opened = nxrt_loader::OpenedWeightSource::open_confined(
@@ -471,7 +478,356 @@ mod tests {
             format,
         }
         .load_from_gguf_header(&header)
-        .unwrap()
+    }
+
+    fn wordpiece_fixture(tokens: &[&str], unknown: u32) -> crate::Result<PreparedGgufTokenizer> {
+        let mut vocab = 8u32.to_le_bytes().to_vec();
+        vocab.extend((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            vocab.extend(opened_wire::string(token));
+        }
+        let facts = [
+            (
+                "tokenizer.ggml.model".into(),
+                8,
+                opened_wire::string("bert"),
+            ),
+            ("tokenizer.ggml.tokens".into(), 9, vocab),
+            (
+                "tokenizer.ggml.unknown_token_id".into(),
+                4,
+                unknown.to_le_bytes().to_vec(),
+            ),
+        ];
+        try_prepared_from_bytes(
+            &opened_wire::container(&facts, &[]),
+            TokenizerArtifactFormat::GgufVocabulary,
+        )
+    }
+
+    #[test]
+    fn wordpiece_normalization_preserves_unknown_continuations() {
+        for (tokens, unknown) in [(["▁a", "a", "▁b"], 1u32), (["a", "▁a", "▁b"], 0)] {
+            let prepared = wordpiece_fixture(&tokens, unknown).unwrap();
+            let tokenizer = &prepared.tokenizer;
+            assert_eq!(tokenizer.encode("a").unwrap(), [1 - unknown]);
+            assert_eq!(tokenizer.encode("missing").unwrap(), [unknown]);
+            assert_eq!(tokenizer.encode("ba").unwrap(), [2, unknown]);
+            assert_eq!(tokenizer.decode(&[unknown]).unwrap(), "a");
+            assert_eq!(tokenizer.decode(&[2, unknown]).unwrap(), " ba");
+            let long = format!("b{}", "a".repeat(100));
+            let mut expected = vec![unknown; 101];
+            expected[0] = 2;
+            assert_eq!(tokenizer.encode(&long).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn wordpiece_normalization_bounds_candidate_work_and_recovers() {
+        use fancy_regex::budget::{BudgetError, ExecutionBudget};
+        let tokenizer = wordpiece_fixture(&["[UNK]", "▁a", "a", &"b".repeat(1024)], 0)
+            .unwrap()
+            .tokenizer;
+        let large_word = "a".repeat(65536);
+        let err = tokenizer.encode(&large_word).unwrap_err();
+        assert!(err.to_string().contains("candidate bytes"), "{err}");
+        let budget = ExecutionBudget::accounting(
+            1 << 20,
+            1 << 26,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let err = {
+            let _guard = budget.enter();
+            tokenizer
+                .inner()
+                .encode("a".repeat(8192), false)
+                .err()
+                .expect("candidate scans must obey the entered budget")
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<fancy_regex::Error>(),
+                Some(fancy_regex::Error::Budget(BudgetError::WorkExceeded { .. }))
+            ),
+            "{err}"
+        );
+        assert_eq!(tokenizer.encode("aaa").unwrap(), [1, 2, 2]);
+    }
+
+    #[test]
+    fn wordpiece_normalization_preserves_distinct_spellings() {
+        for tokens in [["▁##a", "a"], ["a", "▁##a"]] {
+            let prepared = wordpiece_fixture(&tokens, 0).unwrap();
+            for (id, token) in tokens.iter().enumerate() {
+                assert_eq!(
+                    prepared.tokenizer.decode(&[id as u32]).unwrap(),
+                    token.replace('▁', " ")
+                );
+            }
+        }
+        let err = wordpiece_fixture(&["[UNK]", "▁a", "▁a"], 0).unwrap_err();
+        assert!(err.to_string().contains("IDs 1 and 2"), "{err}");
+        let err = wordpiece_fixture(&["[UNK]", "▁a"], 9).unwrap_err();
+        assert!(err.to_string().contains("unknown_token_id"), "{err}");
+        let err = wordpiece_fixture(&["a", "a", "▁b"], 0).unwrap_err();
+        assert!(err.to_string().contains("unknown_token_id 0"), "{err}");
+    }
+
+    #[test]
+    fn wordpiece_normalization_preserves_literal_markers_in_non_normal_tokens() {
+        let tokens = ["<▁unk>", "▁a", "<▁x>", "<▁control>", "▁z", "[SEP]"];
+        let mut vocab = 8u32.to_le_bytes().to_vec();
+        vocab.extend((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            vocab.extend(opened_wire::string(token));
+        }
+        let mut kinds = 5u32.to_le_bytes().to_vec();
+        kinds.extend((tokens.len() as u64).to_le_bytes());
+        for kind in [2i32, 1, 4, 3, 1, 3] {
+            kinds.extend(kind.to_le_bytes());
+        }
+        let facts = [
+            (
+                "tokenizer.ggml.model".into(),
+                8,
+                opened_wire::string("bert"),
+            ),
+            ("tokenizer.ggml.tokens".into(), 9, vocab),
+            ("tokenizer.ggml.add_space_prefix".into(), 7, vec![1]),
+            (
+                "tokenizer.ggml.eos_token_id".into(),
+                4,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "tokenizer.ggml.seperator_token_id".into(),
+                4,
+                5u32.to_le_bytes().to_vec(),
+            ),
+            ("tokenizer.ggml.add_eos_token".into(), 7, vec![1]),
+            (
+                "tokenizer.ggml.bos_token_id".into(),
+                4,
+                3u32.to_le_bytes().to_vec(),
+            ),
+            ("tokenizer.ggml.token_type".into(), 9, kinds),
+            (
+                "tokenizer.ggml.unknown_token_id".into(),
+                4,
+                0u32.to_le_bytes().to_vec(),
+            ),
+        ];
+        let original = prepared_from_bytes(
+            &opened_wire::container(&facts, &[]),
+            TokenizerArtifactFormat::GgufVocabulary,
+        )
+        .tokenizer;
+        let json = serde_json::to_vec(original.inner()).unwrap();
+        let restored = Tokenizer::from_json_bytes(&json, "GGUF WordPiece").unwrap();
+        for tokenizer in [&original, &restored] {
+            assert_eq!(tokenizer.decode(&[1]).unwrap(), "a");
+            assert_eq!(tokenizer.decode(&[3, 1]).unwrap(), " a");
+            let codec = tokenizer.inner().token_event_decode_contract().unwrap();
+            assert_eq!(codec.eos_token_id(), Some(4));
+            assert_eq!(tokenizer.decode(&[1, 4]).unwrap(), "a");
+            assert_eq!(
+                tokenizer.decode_with_special_tokens(&[1, 4]).unwrap(),
+                "a z"
+            );
+            assert_eq!(tokenizer.decode(&[1, 4, 1]).unwrap(), "a z a");
+            let ids = [0, 1, 2, 3];
+            assert_eq!(tokenizer.decode(&ids).unwrap(), " a<▁x>");
+            assert_eq!(
+                tokenizer.decode_with_special_tokens(&ids).unwrap(),
+                "<▁unk> a<▁x><▁control>"
+            );
+        }
+        // SEP can be a normal word. It does not become a removable EOS.
+        let mut no_eos = facts.to_vec();
+        no_eos.retain(|(key, _, _)| key != "tokenizer.ggml.eos_token_id");
+        let sep = no_eos
+            .iter_mut()
+            .find(|(key, _, _)| key == "tokenizer.ggml.seperator_token_id")
+            .unwrap();
+        sep.2 = 4u32.to_le_bytes().to_vec();
+        let tokenizer = prepared_from_bytes(
+            &opened_wire::container(&no_eos, &[]),
+            TokenizerArtifactFormat::GgufVocabulary,
+        )
+        .tokenizer;
+        assert_eq!(
+            tokenizer
+                .inner()
+                .token_event_decode_contract()
+                .unwrap()
+                .eos_token_id(),
+            None
+        );
+        assert_eq!(tokenizer.decode(&[1, 4]).unwrap(), "a z");
+        let doc: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        for missing in ["gguf_wordpiece", "pre_tokenizer"] {
+            let mut bad = doc.clone();
+            bad.as_object_mut().unwrap().remove(missing);
+            let err = Tokenizer::from_json_bytes(
+                &serde_json::to_vec(&bad).unwrap(),
+                "incomplete WordPiece",
+            )
+            .err()
+            .expect("incomplete WordPiece metadata was accepted");
+            assert!(
+                err.to_string().contains("GgufWordStart"),
+                "{missing}: {err}"
+            );
+        }
+        for (key, value, field) in [
+            (
+                "/model/continuing_subword_prefix",
+                serde_json::json!("##"),
+                "continuing_subword_prefix",
+            ),
+            (
+                "/model/unk_token",
+                serde_json::json!("missing"),
+                "unk_token",
+            ),
+            (
+                "/gguf_wordpiece/prepend_scheme",
+                serde_json::json!("first"),
+                "prepend_scheme",
+            ),
+            (
+                "/post_processor/special_tokens/[SEP]/ids/0",
+                serde_json::json!(99),
+                "post_processor",
+            ),
+            (
+                "/padding",
+                serde_json::json!({"strategy":{"Fixed":2},"direction":"Right",
+                "pad_to_multiple_of":null,"pad_id":99,"pad_type_id":0,"pad_token":"[PAD]"}),
+                "pad_id",
+            ),
+            (
+                "/added_tokens/1/normalized",
+                serde_json::json!("false"),
+                "added_tokens",
+            ),
+            (
+                "/added_tokens/2/special",
+                serde_json::json!(false),
+                "added_tokens",
+            ),
+            ("/added_tokens/2/id", serde_json::json!(0), "added_tokens"),
+            (
+                "/added_tokens/2/content",
+                serde_json::json!("wrong"),
+                "added_tokens",
+            ),
+            ("/added_tokens", serde_json::json!([]), "added_tokens"),
+        ] {
+            let mut bad = doc.clone();
+            *bad.pointer_mut(key).unwrap() = value;
+            let err =
+                Tokenizer::from_json_bytes(&serde_json::to_vec(&bad).unwrap(), "conflicting rows")
+                    .err()
+                    .expect("invalid WordPiece metadata was accepted");
+            assert!(err.to_string().contains(field), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn wordpiece_normalization_uses_declared_flags_and_gguf_defaults() {
+        let tokens = ["[UNK]", "▁e", "▁É", "▁E", "▁é", "▁ᄒ", "▁한", "▁i"];
+        let mut vocab = 8u32.to_le_bytes().to_vec();
+        vocab.extend((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            vocab.extend(opened_wire::string(token));
+        }
+        for (lowercase, strip, expected) in [
+            (None, None, 1),
+            (Some(false), None, 2),
+            (Some(false), Some(true), 3),
+            (Some(true), Some(false), 4),
+            (None, Some(false), 4),
+        ] {
+            let mut facts = vec![
+                (
+                    "tokenizer.ggml.model".into(),
+                    8,
+                    opened_wire::string("bert"),
+                ),
+                ("tokenizer.ggml.tokens".into(), 9, vocab.clone()),
+                (
+                    "tokenizer.ggml.unknown_token_id".into(),
+                    4,
+                    0u32.to_le_bytes().to_vec(),
+                ),
+            ];
+            for (key, value) in [("lowercase", lowercase), ("strip_accents", strip)] {
+                if let Some(enabled) = value {
+                    facts.push((
+                        format!("tokenizer.ggml.normalizer.{key}"),
+                        7,
+                        vec![u8::from(enabled)],
+                    ));
+                }
+            }
+            let prepared = prepared_from_bytes(
+                &opened_wire::container(&facts, &[]),
+                TokenizerArtifactFormat::GgufVocabulary,
+            );
+            assert_eq!(prepared.tokenizer.encode("absent").unwrap(), [0]);
+            for whitespace in ['\u{b}', '\u{c}', '\u{85}'] {
+                assert_eq!(
+                    prepared
+                        .tokenizer
+                        .encode(&format!("e{whitespace}e"))
+                        .unwrap(),
+                    [1, 1]
+                );
+            }
+            if lowercase.unwrap_or(true) {
+                assert_eq!(prepared.tokenizer.encode("İ").unwrap(), [7]);
+            }
+            let strips = strip.unwrap_or(lowercase.unwrap_or(true));
+            for format in [
+                '\u{890}',
+                '\u{891}',
+                '\u{8e2}',
+                '\u{110cd}',
+                '\u{13430}',
+                '\u{13431}',
+                '\u{1343f}',
+            ] {
+                assert_eq!(
+                    prepared.tokenizer.encode(&format!("e{format}")).unwrap(),
+                    [1]
+                );
+            }
+            for undefined in ['\u{1b4e}', '\u{1b4f}', '\u{1b7f}', '\u{fdd0}', '\u{10ffff}'] {
+                assert_eq!(
+                    prepared
+                        .tokenizer
+                        .encode(&format!("e{undefined}e"))
+                        .unwrap(),
+                    [0]
+                );
+            }
+            // U+0897 was unassigned in 15.1. U+0898 was already a mark.
+            assert_eq!(prepared.tokenizer.encode("e\u{897}").unwrap(), [0]);
+            assert_eq!(
+                prepared.tokenizer.encode("e\u{898}").unwrap(),
+                [if strips { 1 } else { 0 }]
+            );
+            assert_eq!(
+                prepared.tokenizer.encode("한").unwrap(),
+                [if strips { 5 } else { 6 }]
+            );
+            assert_eq!(
+                prepared.tokenizer.encode("É").unwrap(),
+                [expected],
+                "{lowercase:?} {strip:?}"
+            );
+        }
     }
     #[test]
     fn prepared_raw_gguf_exports_all_eog_and_separate_primary_without_kind_changes() {

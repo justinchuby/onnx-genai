@@ -170,7 +170,7 @@ const EOG: &[&str] = &[
     "<|ifm|im_end|>",
 ];
 
-fn optional_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<Option<usize>> {
+pub(super) fn optional_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<Option<usize>> {
     if facts.contains_key(key) {
         token_id(facts, key, count).map(Some)
     } else {

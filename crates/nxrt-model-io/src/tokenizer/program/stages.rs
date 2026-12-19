@@ -13,9 +13,14 @@ pub(super) struct Stages(Arc<[Stage]>);
 enum Stage {
     Native(tokenizers::Tokenizer),
     Replace(Replace),
+    GgufWordPiece {
+        lowercase: bool,
+        strip_accents: bool,
+    },
     Prefix(String),
     Split(Arc<fancy_regex::Regex>, String, bool),
     PrefixSpace,
+    GgufWordStart,
     ByteLevel,
     Metaspace {
         symbol: char,
@@ -26,6 +31,22 @@ enum Stage {
 }
 
 impl Stages {
+    pub(super) fn validate_wordpiece(&self, has_policy: bool) -> Result<()> {
+        let mut starts = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| matches!(stage, Stage::GgufWordStart));
+        let valid = match starts.next() {
+            Some((index, _)) => has_policy && index + 1 == self.0.len(),
+            None => !has_policy,
+        };
+        if !valid {
+            return Err("GGUF WordPiece needs both a final GgufWordStart stage and its gguf_wordpiece decoding policy; restore the complete tokenizer document".into());
+        }
+        Ok(())
+    }
+
     pub fn normalizer(doc: &Value) -> Result<Self> {
         let mut steps = Vec::new();
         compile(doc, true, &mut steps)?;
@@ -53,6 +74,14 @@ impl Stages {
         for stage in self.0.iter() {
             match stage {
                 Stage::Native(t) => text = normalize_all(t.get_normalizers(), &text)?.into_owned(),
+                Stage::GgufWordPiece {
+                    lowercase,
+                    strip_accents,
+                } => crate::tokenizer::gguf::vocabulary::normalize_wordpiece(
+                    &mut text,
+                    *lowercase,
+                    *strip_accents,
+                ),
                 Stage::Replace(r) => text = r.apply(text)?,
                 Stage::Prefix(s) if !raw && !text.is_empty() => text.insert_str(0, s),
                 _ => {}
@@ -61,6 +90,29 @@ impl Stages {
         Ok(text)
     }
     pub fn split(&self, text: &str, first: bool, raw: bool) -> Result<Vec<String>> {
+        if raw && matches!(self.0.last(), Some(Stage::GgufWordStart)) {
+            // The grammar encoder must not invent a prefix. Remember explicit
+            // boundaries before WhitespaceSplit discards them. Only the first
+            // piece of a run follows the space, even when punctuation splits it.
+            let mut parts = Vec::new();
+            for (index, word) in text.split(char::is_whitespace).enumerate() {
+                if word.is_empty() {
+                    continue;
+                }
+                let mut pieces = self.split_stages(word, first && parts.is_empty(), raw)?;
+                if index != 0
+                    && let Some(start) = pieces.first_mut()
+                {
+                    start.insert(0, '▁');
+                }
+                parts.extend(pieces);
+            }
+            return Ok(parts);
+        }
+        self.split_stages(text, first, raw)
+    }
+
+    fn split_stages(&self, text: &str, first: bool, raw: bool) -> Result<Vec<String>> {
         let mut parts = vec![text.to_owned()];
         for stage in self.0.iter() {
             let mut next = Vec::new();
@@ -78,6 +130,13 @@ impl Stages {
                                 .into_iter()
                                 .map(|s| part[s.start as usize..s.end as usize].to_owned()),
                         );
+                    }
+                    Stage::GgufWordStart => {
+                        // A literal U+2581 in the input is still part of the word.
+                        if !raw {
+                            part.insert(0, '▁');
+                        }
+                        next.push(part);
                     }
                     Stage::PrefixSpace => {
                         if !raw && !part.starts_with(' ') {
@@ -153,11 +212,20 @@ fn compile(doc: &Value, normalizer: bool, out: &mut Vec<Stage>) -> Result<()> {
             }
             return Ok(());
         }
+        (true, Some("GgufWordPieceNormalizer")) => Stage::GgufWordPiece {
+            lowercase: doc["lowercase"]
+                .as_bool()
+                .ok_or("GgufWordPieceNormalizer requires a boolean lowercase setting")?,
+            strip_accents: doc["strip_accents"]
+                .as_bool()
+                .ok_or("GgufWordPieceNormalizer requires a boolean strip_accents setting")?,
+        },
         (true, Some("Prepend")) => Stage::Prefix(serde_json::from_value(doc["prepend"].clone())?),
         (true, Some("Replace")) => Stage::Replace(Replace::new(
             serde_json::from_value(doc["pattern"].clone())?,
             serde_json::from_value(doc["content"].clone())?,
         )?),
+        (false, Some("GgufWordStart")) => Stage::GgufWordStart,
         (false, Some("ByteLevel")) => {
             let prefix = doc["add_prefix_space"] != false;
             if prefix {
