@@ -1,5 +1,47 @@
-//! Propose bounded prefill trials from the optimized full guard graph.
+//! Propose bounded prefill trials from the optimized full prefill graph.
 use super::*;
+
+pub(super) fn proposals(
+    config: &Config,
+    placement: &Placement,
+    ready: &[Ready],
+    assigned: &Assigned,
+) -> Vec<Placement> {
+    let Some(search) = &config.drift_search else {
+        return vec![];
+    };
+    if !placement.cuts.is_empty() || placement.recovery.is_some() {
+        return vec![];
+    }
+    let (i, probes) = if let Some(i) = placement.decode_guard {
+        (i, search.guard_cut_probes)
+    } else if let [i] = placement.decode_only.as_slice() {
+        (*i, config.models[*i].split_cut_probes)
+    } else {
+        return vec![];
+    };
+    let Some(probes) = probes else { return vec![] };
+    let full = &ready[i];
+    // Only infer ordinary cuts when the fixed KV graph provides a
+    // dependency depth for every offer. A full handoff alone is weaker.
+    let cuts = if placement.decode_guard.is_none() && full.offer_depths.is_none() {
+        vec![]
+    } else {
+        suggest_cuts(full, &assigned[i], probes, &config.models[i].prefill_cuts)
+    };
+    let key = if placement.decode_guard.is_some() {
+        "guard_cut_model"
+    } else {
+        "split_cut_model"
+    };
+    println!(
+        "{}",
+        json!({(key):i,"residuals":full.residuals,"offer_depths":full.offer_depths,"suggested_cuts":cuts})
+    );
+    cuts.into_iter()
+        .map(|cut| placement.with_cut(i, cut, true))
+        .collect()
+}
 
 /// Estimate the earliest residual cut for each optimized region from the
 /// deepest state input it depends on. Arena order changes with fusion.
@@ -31,10 +73,10 @@ pub(super) fn offer_depths(
         return Ok(None);
     }
     let mut depths = HashMap::new();
-    for id in graph
+    let order = graph
         .topological_order()
-        .context("order the optimized guard graph to estimate prefix costs")?
-    {
+        .context("order the optimized prefill graph to estimate prefix costs")?;
+    for &id in &order {
         let node = graph.node(id);
         if let Some(depth) = node
             .input_values()
@@ -43,6 +85,21 @@ pub(super) fn offer_depths(
         {
             depths.insert(id, depth);
             values.extend(node.output_values().map(|v| (v, depth)));
+        }
+    }
+    // Input projections can feed the first state update without
+    // reading state themselves. Walk back from that first layer only.
+    // Unrelated stateless branches remain unknown.
+    if offers.iter().any(|r| !depths.contains_key(&r.node)) {
+        let mut needed = std::collections::HashSet::new();
+        for &id in order.iter().rev() {
+            let node = graph.node(id);
+            if depths.get(&id) == Some(&NonZeroUsize::MIN)
+                || node.output_values().any(|v| needed.contains(&v))
+            {
+                depths.entry(id).or_insert(NonZeroUsize::MIN);
+                needed.extend(node.input_values());
+            }
         }
     }
     Ok(offers
@@ -96,6 +153,34 @@ mod tests {
 
     fn n(v: usize) -> NonZeroUsize {
         NonZeroUsize::new(v).unwrap()
+    }
+
+    #[test]
+    fn first_layer_includes_only_stateless_ancestors_of_its_update() -> anyhow::Result<()> {
+        let mut g = Graph::new();
+        let [x, state, a, b, y, other] = ["x", "state", "a", "b", "y", "other"]
+            .map(|name| g.create_named_value(name, DataType::Float32, vec![]));
+        g.add_input(x);
+        g.add_input(state);
+        let mut add =
+            |a, b, c| g.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![c]));
+        let first = add(x, x, a);
+        add(a, x, b);
+        let update = add(state, b, y);
+        let unrelated = add(x, x, other);
+        let offers = [first, update, unrelated].map(|node| RegionEstimate {
+            node,
+            weight_bytes: n(10),
+            prefill_saved_us: 1.,
+            decode_saved_us: 0.,
+        });
+        let layers = std::collections::HashMap::from([("state".to_string(), 0)]);
+        assert_eq!(
+            offer_depths(&g, &layers, 3, &offers[..2])?,
+            Some(vec![n(1), n(1)])
+        );
+        assert!(offer_depths(&g, &layers, 3, &offers)?.is_none());
+        Ok(())
     }
 
     #[test]

@@ -99,6 +99,26 @@ savings. Admission runs again under the same byte budget. Inspect
 Fewer regions do not guarantee agreement. Every retry must pass the same
 checks, and the search stops retrying at one funded region or fewer.
 
+To compare shorter prefill prefixes on a shortlisted model, set
+`plan["models"][0]["split_cut_probes"] = 2` in an ANE probe build. This
+reserves up to two additional trials per full split variant, including
+any proposed tile. For one shortlisted model, one width, two prefix
+trials and one mismatch retry, reserve five candidates including whole
+Drift. Retries and prefix trials do not trigger one another.
+
+The probe estimates region depths from fixed state dependencies in the
+optimized graph and samples interior residual boundaries by cumulative
+estimated savings under the funded byte allowance. Inspect
+`split_cut_model`, `offer_depths` and `suggested_cuts`. Explicit
+`prefill_cuts` are excluded. A single token, no funded regions or
+incomplete depth information yields no inferred cuts. Full prefill
+handoff remains eligible even when the graph lacks a single aliasable
+state group with layer metadata.
+
+Each cut gets fresh admission. The prefix uses Host and ANE for prefill,
+while Drift runs the suffix and all decode steps. The normal prediction
+checks, latency limits and pipeline gain threshold apply before export.
+
 To probe one additional tile width per shortlisted split variant, set
 `plan["models"][0]["ane_tile_search_max"] = 256` and increase
 `max_candidates` by one per such variant. Use a positive multiple of 32
