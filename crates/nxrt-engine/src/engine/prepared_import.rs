@@ -687,7 +687,10 @@ impl PreparedModel {
                     imported.effective_context
                 );
                 ensure!(
-                    imported.kv_storage == config.gguf_import.kv_storage
+                    config
+                        .gguf_import
+                        .kv_storage
+                        .is_none_or(|storage| storage == imported.kv_storage)
                         && imported.fixed_attention == config.gguf_import.fixed_attention
                         && imported
                             .windowed_image
@@ -902,7 +905,7 @@ pub(crate) struct PreparedImport {
     pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
-    kv_storage: super::ImportedKvStorage,
+    pub(super) kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
@@ -980,7 +983,9 @@ impl PreparedImport {
         if windowed_peak_kv_bytes.is_some() {
             ensure!(
                 selection_mmproj.is_some()
-                    && policy.kv_storage == super::ImportedKvStorage::Float32
+                    && policy
+                        .kv_storage
+                        .is_none_or(|storage| storage == super::ImportedKvStorage::Float32)
                     && !policy.fixed_attention
                     && !policy.has_source_configs()
                     && config.native_decode_batch.unwrap_or(1) == 1
@@ -1220,7 +1225,19 @@ impl PreparedImport {
             config.kv_cache_dtype == KvDType::F32,
             "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
         );
-        let dtype = match policy.kv_storage {
+        let kv_storage = match policy.kv_storage {
+            Some(storage) => storage,
+            None if windowed_peak_kv_bytes.is_some() => super::ImportedKvStorage::Float32,
+            None => super::ImportedKvStorage::default_for_gguf_architecture(
+                match index.metadata.get("general.architecture") {
+                    Some(nxrt_loader::GgufMetadataValue::String(architecture)) => {
+                        Some(*architecture)
+                    }
+                    _ => None,
+                },
+            ),
+        };
+        let dtype = match kv_storage {
             super::ImportedKvStorage::Float32 => nxrt_ir::DataType::Float32,
             super::ImportedKvStorage::Float16 => nxrt_ir::DataType::Float16,
             super::ImportedKvStorage::Bfloat16 => nxrt_ir::DataType::BFloat16,
@@ -1306,7 +1323,7 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                        options.cache_dtype, kv_storage, options.context_limit, device
                     ),
                     &digests,
                 )?;
@@ -1341,7 +1358,7 @@ impl PreparedImport {
                 identity,
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
-                kv_storage: policy.kv_storage,
+                kv_storage,
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
@@ -1384,7 +1401,7 @@ impl PreparedImport {
                     source_bytes,
                     &format!(
                         "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
-                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                        options.cache_dtype, kv_storage, options.context_limit, device
                     ),
                     &digests,
                 )?;
@@ -1419,7 +1436,7 @@ impl PreparedImport {
                 identity,
                 fixed_attention: policy.fixed_attention,
                 residuals: Vec::new(),
-                kv_storage: policy.kv_storage,
+                kv_storage,
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
@@ -1712,7 +1729,7 @@ impl PreparedImport {
             identity,
             residuals,
             fixed_attention: policy.fixed_attention,
-            kv_storage: policy.kv_storage,
+            kv_storage,
             source_context,
             effective_context,
             exported_tap_layers: union_taps,

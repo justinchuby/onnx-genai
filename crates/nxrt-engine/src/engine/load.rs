@@ -2829,10 +2829,16 @@ impl Engine {
         } else {
             Vec::new()
         };
+        // Sidecars mirror the trunk's resolved graph KV storage.
+        let trunk_kv_storage = prepared
+            .import()
+            .map(|imported| imported.kv_storage)
+            .or(config.gguf_import.kv_storage)
+            .unwrap_or(super::ImportedKvStorage::Float32);
         let sidecar_load_context = Some(super::model::SidecarLoadContext {
             device: native_device.clone(),
             context_limit: config.context_limit,
-            kv_storage: config.gguf_import.kv_storage,
+            kv_storage: trunk_kv_storage,
             gguf_import: config.gguf_import.clone(),
             onnx_load_limits: config.onnx_load_limits,
             trunk_gguf_sources: trunk_gguf_sources.clone(),
@@ -2846,6 +2852,7 @@ impl Engine {
             &trunk_tap_layers,
             trunk_supports_mtp,
             trunk_supports_dflash2,
+            trunk_kv_storage,
             &governor,
         )?;
         let tiered_prefix_store = config.open_tiered_prefix_store()?;
@@ -2938,6 +2945,8 @@ impl Engine {
 
 #[cfg(feature = "native-backend")]
 #[inline(never)]
+// Each argument is an independent fact about the loaded trunk that a sidecar must match.
+#[allow(clippy::too_many_arguments)]
 fn build_sidecar_proposer_pool(
     config: &EngineConfig,
     native_device: &crate::native_decode::NativeDecodeDevice,
@@ -2945,6 +2954,7 @@ fn build_sidecar_proposer_pool(
     trunk_tap_layers: &[usize],
     trunk_supports_mtp: bool,
     trunk_supports_dflash2: bool,
+    trunk_kv_storage: super::ImportedKvStorage,
     governor: &Arc<EngineResourceGovernor>,
 ) -> anyhow::Result<Arc<std::sync::Mutex<crate::speculative::pool::ProposerPool>>> {
     let mut pool = crate::speculative::pool::ProposerPool::new();
@@ -2960,7 +2970,7 @@ fn build_sidecar_proposer_pool(
             trunk_gguf_sources,
             native_device.clone(),
             config.context_limit,
-            config.gguf_import.kv_storage,
+            trunk_kv_storage,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
@@ -2978,7 +2988,7 @@ fn build_sidecar_proposer_pool(
             dflash_path,
             trunk_gguf_sources,
             native_device.clone(),
-            config.gguf_import.kv_storage,
+            trunk_kv_storage,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,
@@ -3005,7 +3015,7 @@ fn build_sidecar_proposer_pool(
             trunk_tap_layers,
             native_device.clone(),
             config.context_limit,
-            config.gguf_import.kv_storage,
+            trunk_kv_storage,
             &config.gguf_import,
             &config.onnx_load_limits,
             governor,

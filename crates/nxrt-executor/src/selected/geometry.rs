@@ -482,12 +482,27 @@ impl KvCacheSlots {
     }
 }
 
+/// Standard ONNX `Attention`, or its private storage-precision lowering
+/// (`pkg.nxrt._private::StorageAttention`), which keeps the positional
+/// input/output contract and only separates query arithmetic from the
+/// retained K/V dtype. Both bind past/present KV at fixed capacity.
+pub(super) fn is_capacity_attention(node: &Node) -> bool {
+    (node.is_default_domain() && node.op_type == "Attention")
+        || (node.domain() == nxrt_ir::RUNTIME_DOMAIN
+            && node.op_type == nxrt_ir::storage_attention::OP)
+}
+
 pub(super) fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
+    if is_capacity_attention(node) {
+        return Some(KvCacheSlots {
+            past_inputs: &[4, 5],
+            present_outputs: &[1, 2],
+            last_axis_outputs: &[],
+            length: ValidPastLength::AttentionMask(3),
+        });
+    }
     let (past_inputs, length) = match (node.domain(), node.op_type.as_str()) {
         ("com.microsoft", "GroupQueryAttention") => (&[3, 4], ValidPastLength::ExplicitLength),
-        (_, "Attention") if node.is_default_domain() => {
-            (&[4, 5], ValidPastLength::AttentionMask(3))
-        }
         (nxrt_ir::RUNTIME_DOMAIN, "IndexShare") => (&[3, 4], ValidPastLength::IndexShareBias(6)),
         ("com.microsoft" | nxrt_ir::RUNTIME_DOMAIN, "CompressedSparseAttention") => {
             return Some(KvCacheSlots {

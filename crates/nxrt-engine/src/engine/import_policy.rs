@@ -11,6 +11,21 @@ pub enum ImportedKvStorage {
     Bfloat16,
     Float8E4M3Fn,
 }
+
+impl ImportedKvStorage {
+    /// Attention KV storage when none is requested: Float16, as llama.cpp
+    /// stores its KV cache by default. Convolution and recurrent state stay
+    /// Float32. Architectures listed here keep Float32 until their narrow-KV
+    /// graph supports fixed-capacity, graph-captured decode on every Native
+    /// device (Gemma 4 KV-shared layers read the source layer's present cache;
+    /// NemoChonk implements only Float32 state).
+    pub fn default_for_gguf_architecture(architecture: Option<&str>) -> Self {
+        match architecture {
+            Some("gemma4" | "nemochonk") => Self::Float32,
+            _ => Self::Float16,
+        }
+    }
+}
 /// Bare GGUF in-memory construction limits. These bound major scratch and logical
 /// third-party constructor inputs; they do not claim aggregate Host/RSS coverage.
 #[derive(Clone, Debug)]
@@ -23,7 +38,10 @@ pub struct GgufImportPolicy {
     pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
     /// Request a fixed-capacity unpadded dense attention graph.
     pub fixed_attention: bool,
-    pub kv_storage: ImportedKvStorage,
+    /// Requested attention KV storage. `None` selects
+    /// [`ImportedKvStorage::default_for_gguf_architecture`] (Float32 for the
+    /// windowed image worker); an explicit value is honored or rejected.
+    pub kv_storage: Option<ImportedKvStorage>,
     /// Opt in to a Native CPU windowed-image worker with this combined Host KV
     /// payload ceiling. The ordinary GGUF workflows do not select this mode.
     pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
@@ -43,7 +61,7 @@ impl Default for GgufImportPolicy {
             hf_config: None,
             auxiliary_configs: Default::default(),
             fixed_attention: false,
-            kv_storage: ImportedKvStorage::Float32,
+            kv_storage: None,
             windowed_image_max_peak_kv_bytes: None,
             windowed_cuda_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),

@@ -206,16 +206,21 @@ For LFM3, the selected graph KV storage applies to attention keys and values,
 not short-convolution history. Keys are rounded after normalization/RoPE and
 values after projection, before attention; attention accumulation remains
 Float32. Short-convolution history and audio-component state remain Float32.
-Float32 is still the default; select `ImportedKvStorage::Float16` explicitly
-(`--gguf-kv-storage f16` on `nxrt serve` and the other model-loading commands, or
-`ONNX_GENAI_GGUF_KV_STORAGE`) to use half-precision backbone KV. That flag sets
+When no storage is requested, attention KV defaults to Float16, matching
+llama.cpp's default KV cache type; convolution and recurrent state remain
+Float32. Gemma 4 and NemoChonk keep Float32 until their narrow-KV graphs support
+fixed-capacity, graph-captured decode on every Native device, and the windowed
+image worker keeps Float32. Select the storage explicitly with
+`--gguf-kv-storage f32|f16|bf16|fp8` on `nxrt serve` and the other model-loading
+commands, `ONNX_GENAI_GGUF_KV_STORAGE`, or `GgufImportPolicy::kv_storage`; an
+explicit choice is honored or rejected, never replaced. That flag sets
 the authored graph cache storage for every bare-GGUF model in the invocation;
 `models-preset` rejects it per model. It is distinct from `--kv-cache-dtype`,
-which selects the paged logical mirror codec and must remain `f32` for bare
-GGUF. The native CPU EP can lower compatible attention subgraphs to
-storage-aware kernels that read retained Float16/Bfloat16 KV directly and
-accumulate in Float32 with bounded tiled scratch. Other paths retain the
-canonical graph casts. Half-sized retained state alone is not a speedup claim.
+which selects the paged logical mirror codec and must remain `f32` for bare GGUF. The
+Native CPU and CUDA EPs lower compatible attention subgraphs to storage-aware
+kernels that read retained Float16/Bfloat16 KV directly and accumulate in
+Float32; on CUDA this keeps fixed-capacity KV and CUDA graph capture. Other
+paths retain the canonical graph casts.
 
 Native packed projections default to Float32 activation arithmetic.
 Set `NXRT_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the

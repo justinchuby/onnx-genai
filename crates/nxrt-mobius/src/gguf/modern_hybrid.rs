@@ -613,5 +613,6 @@ pub(super) fn resolve(
         options.max_layers,
         options.max_tensors,
         options.max_inline_bytes,
-    )
+    )?
+    .with_kv_dtype(options.cache_dtype)
 }

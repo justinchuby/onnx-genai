@@ -253,7 +253,7 @@ fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
         let original = fixture.bare_container();
         std::fs::write(&path, &original).unwrap();
         let mut policy = config();
-        policy.gguf_import.kv_storage = storage;
+        policy.gguf_import.kv_storage = Some(storage);
         let mut engine = Engine::from_dir(&path, policy).unwrap();
         assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
             &engine,
@@ -636,7 +636,7 @@ fn bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv() 
         let path = source.path().join("packed.gguf");
         std::fs::write(&path, fixture.bare_container()).unwrap();
         let mut policy = config();
-        policy.gguf_import.kv_storage = storage;
+        policy.gguf_import.kv_storage = Some(storage);
         let mut engine = Engine::from_dir(&path, policy).unwrap();
         let expected = fixture.reference(&[1, 3, 2], 1.0, dtype.to_onnx());
         let logits = engine
@@ -1346,7 +1346,7 @@ fn bare_gguf_portable_state_survives_relocation_and_rejects_changed_kv() -> anyh
     std::fs::write(&path, fixture.bare_container())?;
     let mut policy = config();
     policy.native_state_files = NativeStateFilePolicy::Required;
-    policy.gguf_import.kv_storage = ImportedKvStorage::Float32;
+    policy.gguf_import.kv_storage = Some(ImportedKvStorage::Float32);
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 3]));
     request.options.greedy = true;
     request.options.stop_on_eos = false;
@@ -1404,7 +1404,7 @@ fn bare_gguf_portable_state_survives_relocation_and_rejects_changed_kv() -> anyh
         result.expect_err("changed tokenizer must reject saved state")
     );
     assert!(reason.contains("model identity differs"), "{reason}");
-    policy.gguf_import.kv_storage = ImportedKvStorage::Float16;
+    policy.gguf_import.kv_storage = Some(ImportedKvStorage::Float16);
     let (_, _, result) = restore(&moved, policy)?;
     assert!(
         result.is_err(),

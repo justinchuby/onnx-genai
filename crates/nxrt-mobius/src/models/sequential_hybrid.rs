@@ -413,6 +413,7 @@ impl Attention {
         positions: &Value,
         cache: KvValues,
         attention_mask: Option<&Value>,
+        cache_dtype: DataType,
     ) -> Result<(Value, KvValues)> {
         let (mut query, mut key, value, gate) = match &self.projection {
             Projection::Qkv {
@@ -459,7 +460,7 @@ impl Attention {
             dense::CausalAttentionOptions {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
-                cache_dtype: DataType::Float32,
+                cache_dtype,
                 scale: self.scale,
                 softcap: self.softcap,
                 sinks: self.sinks.as_ref(),
@@ -523,6 +524,7 @@ impl Mla {
         positions: &Value,
         cache: KvValues,
         attention_mask: Option<&Value>,
+        cache_dtype: DataType,
     ) -> Result<(Value, KvValues)> {
         let q_raw = match &self.query {
             MlaQuery::Direct(proj) => proj.forward(op, hidden.clone())?,
@@ -632,7 +634,7 @@ impl Mla {
                     dense::CausalAttentionOptions {
                         query_heads: self.heads,
                         kv_heads: 1,
-                        cache_dtype: DataType::Float32,
+                        cache_dtype,
                         scale: Some(scale),
                         softcap: None,
                         sinks: None,
@@ -708,7 +710,7 @@ impl Mla {
                     dense::CausalAttentionOptions {
                         query_heads: self.heads,
                         kv_heads: self.heads,
-                        cache_dtype: DataType::Float32,
+                        cache_dtype,
                         scale: self.attention_scale,
                         softcap: None,
                         sinks: None,
@@ -819,10 +821,27 @@ pub struct SequentialHybrid {
     output: Linear,
     layers: Vec<Layer>,
     sources: Vec<TensorBinding>,
+    kv_dtype: DataType,
 }
 impl SequentialHybrid {
     pub fn source_context(&self) -> usize {
         self.context
+    }
+
+    /// Store attention K/V in `dtype` (Float32, Float16 or BFloat16).
+    /// Convolution and recurrent state remain Float32; attention arithmetic
+    /// widens the stored K/V to Float32.
+    pub fn with_kv_dtype(mut self, dtype: DataType) -> Result<Self> {
+        if !matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Err(bad(format!(
+                "attention KV storage {dtype:?} is not implemented by the sequential decoder; select Float32, Float16 or BFloat16 (convolution and recurrent state stay Float32)"
+            )));
+        }
+        self.kv_dtype = dtype;
+        Ok(self)
     }
     pub fn resolve(
         def: Definition,
@@ -1636,6 +1655,7 @@ impl SequentialHybrid {
             output,
             layers,
             sources: def.tensors.values().cloned().collect(),
+            kv_dtype: DataType::Float32,
         })
     }
 }
@@ -1860,6 +1880,7 @@ impl SequentialHybrid {
                                                 &input.positions,
                                                 kv,
                                                 attn_mask_4d.as_ref(),
+                                                self.kv_dtype,
                                             )
                                         })?;
                                         (b, Carry::Kv(kv))
@@ -1872,6 +1893,7 @@ impl SequentialHybrid {
                                                 &input.positions,
                                                 kv,
                                                 attn_mask_4d.as_ref(),
+                                                self.kv_dtype,
                                             )
                                         })?;
                                         (b, Carry::Kv(kv))
@@ -1978,6 +2000,7 @@ impl SequentialHybrid {
                                                     &input.positions,
                                                     kv,
                                                     attn_mask_4d.as_ref(),
+                                                    self.kv_dtype,
                                                 )
                                             })?;
                                         if *attention_scale_out != 1. {
@@ -2172,7 +2195,7 @@ impl SequentialHybrid {
                         i,
                         "key",
                         &[1, heads as i64, 0, key_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -2183,7 +2206,7 @@ impl SequentialHybrid {
                         i,
                         "value",
                         &[1, heads as i64, 0, value_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,
@@ -2247,7 +2270,7 @@ impl SequentialHybrid {
                         i,
                         "key",
                         &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Key,
@@ -2258,7 +2281,7 @@ impl SequentialHybrid {
                         i,
                         "value",
                         &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                         PortMode::Append {
                             max: context,
                             role: StatePortRole::Value,
@@ -2426,12 +2449,12 @@ impl SequentialHybrid {
                     let key = super::decision::zero_tensor(
                         &mut op,
                         &[1, heads as i64, 0, key_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                     )?;
                     let value = super::decision::zero_tensor(
                         &mut op,
                         &[1, heads as i64, 0, value_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                     )?;
                     carries.push(Carry::Kv(KvValues { key, value }));
                 }
@@ -2477,12 +2500,12 @@ impl SequentialHybrid {
                     let key = super::decision::zero_tensor(
                         &mut op,
                         &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                     )?;
                     let value = super::decision::zero_tensor(
                         &mut op,
                         &[1, kv_heads as i64, 0, kv_width as i64],
-                        DataType::Float32,
+                        self.kv_dtype,
                     )?;
                     let convolution = super::decision::zero_tensor(
                         &mut op,

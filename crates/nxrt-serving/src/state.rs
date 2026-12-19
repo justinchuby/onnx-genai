@@ -1759,11 +1759,11 @@ fn explicit_gguf_source_configs_reach_every_cold_loader_without_discovery() {
         .gguf_import
         .auxiliary_configs
         .insert("processor".into(), "explicit processor.json".into());
-    global.engine_config.gguf_import.kv_storage = nxrt_engine::ImportedKvStorage::Float16;
+    global.engine_config.gguf_import.kv_storage = Some(nxrt_engine::ImportedKvStorage::Float16);
     let selected = selected_model_config(&spec, &global).unwrap();
     assert_eq!(
         selected.engine_config.gguf_import.kv_storage,
-        nxrt_engine::ImportedKvStorage::Float16,
+        Some(nxrt_engine::ImportedKvStorage::Float16),
         "invocation-wide graph KV storage survives per-model and cold-load placement selection"
     );
     assert_eq!(

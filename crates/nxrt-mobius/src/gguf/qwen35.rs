@@ -217,12 +217,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         }
     }
     let key = |s: &str| format!("{prefix}.{s}");
-    if options.cache_dtype != DataType::Float32 {
-        return Err(bad(
-            "cache_dtype",
-            "this mixed-state profile explicitly uses F32 KV/convolution/recurrent state; select Float32",
-        ));
-    }
     if !matches!(
         index.metadata.get(key("attention.causal").as_str()),
         None | Some(M::Bool(true))
@@ -718,5 +712,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         options.max_layers,
         options.max_tensors,
         options.max_inline_bytes,
-    )
+    )?
+    .with_kv_dtype(options.cache_dtype)
 }

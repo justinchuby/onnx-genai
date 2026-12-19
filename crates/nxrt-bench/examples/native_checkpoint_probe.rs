@@ -734,14 +734,13 @@ fn run_probe() -> anyhow::Result<()> {
     };
     config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(host_bytes);
     config.gguf_import.fixed_attention = fixed_attention;
-    if let Some(storage) = kv_storage {
-        config.gguf_import.kv_storage = storage;
-    }
+    config.gguf_import.kv_storage = kv_storage;
     let gguf_kv_storage = match config.gguf_import.kv_storage {
-        ImportedKvStorage::Float32 => "float32",
-        ImportedKvStorage::Float16 => "float16",
-        ImportedKvStorage::Bfloat16 => "bfloat16",
-        ImportedKvStorage::Float8E4M3Fn => "float8e4m3fn",
+        None => "default",
+        Some(ImportedKvStorage::Float32) => "float32",
+        Some(ImportedKvStorage::Float16) => "float16",
+        Some(ImportedKvStorage::Bfloat16) => "bfloat16",
+        Some(ImportedKvStorage::Float8E4M3Fn) => "float8e4m3fn",
     };
     let load_begin = std::time::Instant::now();
     let model = std::path::Path::new(&args[0]);

@@ -130,9 +130,10 @@ pub struct EngineArgs {
     /// Explicit semantic JSON source used by the selected GGUF frontend. May be repeated by role.
     #[arg(long, value_name = "ROLE=PATH", value_parser = parse_gguf_source_config)]
     pub gguf_source_config: Vec<(String, std::path::PathBuf)>,
-    /// Attention KV storage dtype in the graph built from a bare GGUF: f32 (default), f16 or bf16.
+    /// Attention KV storage dtype in the graph built from a bare GGUF (`f32`, `f16`, `bf16`,
+    /// `f8`/`fp8`). Default: f16, as in llama.cpp, except architectures whose f16 path is not
+    /// yet fixed-capacity on every device (Gemma 4, NemoChonk), which keep f32.
     /// Distinct from --kv-cache-dtype (paged mirror codec), which must stay f32 for bare GGUF.
-    /// KV cache storage dtype for bare GGUF import (`f32`, `f16`, `bf16`, `f8`/`fp8`).
     #[arg(long, value_name = "f32|f16|bf16|fp8", env = "ONNX_GENAI_GGUF_KV_STORAGE", value_parser = parse_gguf_kv_storage)]
     pub gguf_kv_storage: Option<ImportedKvStorage>,
     /// Original GGUF multimodal companion for the selected decoder.
@@ -327,7 +328,7 @@ pub fn parse_gguf_kv_storage(input: &str) -> Result<ImportedKvStorage, String> {
         _ => Err(format!(
             "What: {input:?} is not a bare-GGUF graph KV storage dtype. \
              Why: the imported attention cache supports only f32, f16, bf16, or fp8 (float8e4m3fn) storage. \
-             How: pass --gguf-kv-storage f32 (default), f16, bf16, or fp8; quantized codecs such as int8 \
+             How: pass --gguf-kv-storage f32, f16 (the default for most architectures), bf16, or fp8; quantized codecs such as int8 \
              belong to --kv-cache-dtype, which bare GGUF requires to stay f32."
         )),
     }
@@ -367,7 +368,7 @@ impl EngineArgs {
                 self.gguf_windowed_image_max_peak_kv_bytes;
         }
         if let Some(storage) = self.gguf_kv_storage {
-            config.gguf_import.kv_storage = storage;
+            config.gguf_import.kv_storage = Some(storage);
         }
         for (role, path) in &self.gguf_source_config {
             anyhow::ensure!(
@@ -1222,14 +1223,14 @@ mod model_config_cli_tests {
     }
 
     #[test]
-    fn gguf_kv_storage_selects_graph_storage_and_defaults_to_f32() {
+    fn gguf_kv_storage_selects_graph_storage_and_defaults_to_architecture_choice() {
         let parse = |arguments: &[&str]| {
             let matches = EngineArgs::augment_args(clap::Command::new("nxrt"))
                 .try_get_matches_from(arguments)?;
             <EngineArgs as clap::FromArgMatches>::from_arg_matches(&matches)
         };
         let default = EngineArgs::default().to_config().unwrap();
-        assert_eq!(default.gguf_import.kv_storage, ImportedKvStorage::Float32);
+        assert_eq!(default.gguf_import.kv_storage, None);
         assert_eq!(
             default.kv_cache_dtype,
             nxrt_engine::KvDType::F32,
@@ -1246,7 +1247,7 @@ mod model_config_cli_tests {
                 .unwrap()
                 .to_config()
                 .unwrap();
-            assert_eq!(config.gguf_import.kv_storage, expected, "{value}");
+            assert_eq!(config.gguf_import.kv_storage, Some(expected), "{value}");
             assert_eq!(config.kv_cache_dtype, nxrt_engine::KvDType::F32);
         }
         for bad in ["int8", "float16", "q8_0"] {

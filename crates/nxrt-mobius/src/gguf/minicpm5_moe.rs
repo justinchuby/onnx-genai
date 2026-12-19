@@ -16,7 +16,6 @@ use crate::{
     },
     nn::{Activation, RouterScore, Routing, SelectedNormalization},
 };
-use nxrt_ir::DataType;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 
 const ARCH: &str = "minicpm5_moe";
@@ -68,12 +67,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         return Err(bad(
             "general.type",
             "expected a decoder, not an adapter or projector",
-        ));
-    }
-    if options.cache_dtype != DataType::Float32 {
-        return Err(bad(
-            "cache_dtype",
-            "select Float32 for the sequential decoder's KV state",
         ));
     }
     for field in index.metadata.keys() {
@@ -319,5 +312,6 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         options.max_layers,
         options.max_tensors,
         options.max_inline_bytes,
-    )
+    )?
+    .with_kv_dtype(options.cache_dtype)
 }

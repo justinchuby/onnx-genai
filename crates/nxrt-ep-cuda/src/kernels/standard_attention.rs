@@ -2661,7 +2661,7 @@ struct MaskMeta {
 
 impl StandardAttentionKernel {
     fn mask_can_supply_length(&self) -> bool {
-        !self.narrow_kv_storage && self.window.allows_capacity_mask_frontier(self.is_causal)
+        self.window.allows_capacity_mask_frontier(self.is_causal)
     }
 
     /// Launch `build_kv` to gather a K/V input (plus an optional past cache)
@@ -3135,11 +3135,6 @@ impl StandardAttentionKernel {
             };
             (key_cap, value_cap, total_seq, value_total_seq)
         };
-        if self.narrow_kv_storage && (key_cap != total_seq || value_cap != value_total_seq) {
-            return Err(EpError::KernelFailed(
-                "CUDA StorageAttention requires logical present K/V extents; bind dense past plus current rows rather than a fixed-capacity shape".into(),
-            ));
-        }
         if key_cap != value_cap {
             return Err(EpError::KernelFailed(format!(
                 "Attention: key/value physical capacities {key_cap}/{value_cap} differ; use the same per-head sequence capacity for both caches"
@@ -3266,8 +3261,8 @@ impl StandardAttentionKernel {
             && !has_past_value
             && !want_present_key
             && !want_present_value;
-        let capture_workspace_eligible = !self.narrow_kv_storage
-            && (dev_length_eligible || staged_decode_eligible || external_kv_capture_eligible);
+        let capture_workspace_eligible =
+            dev_length_eligible || staged_decode_eligible || external_kv_capture_eligible;
         let mut capture_signature = capture_workspace_eligible.then(|| StdAttnCaptureSignature {
             dtype,
             inputs: inputs
@@ -3852,11 +3847,6 @@ impl Kernel for StandardAttentionKernel {
     }
 
     fn capture_support(&self) -> nxrt_ep_api::CaptureSupport {
-        if self.narrow_kv_storage {
-            return nxrt_ep_api::CaptureSupport::unsupported(
-                "CUDA StorageAttention requires logical-length K/V bindings and runs eagerly",
-            );
-        }
         // Eligible once a single-token decode step has been warmed with all
         // scratch borrowed from the persistent caller lane. Uniform controls
         // are launch arguments; device length is regenerated on every replay.

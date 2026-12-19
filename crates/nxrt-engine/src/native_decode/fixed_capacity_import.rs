@@ -533,7 +533,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     };
     // The normal CPU prepare path admits the original mappings with a growing cache.
     // Both executors under test are built below with the same fixed F16 profile.
-    config.gguf_import.kv_storage = ImportedKvStorage::Float32;
+    config.gguf_import.kv_storage = Some(ImportedKvStorage::Float32);
     config.limits.host_ram_limit = crate::ResourceLimit::Bytes(bytes);
     let pins: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../docs/validation/2026-12-05-qwen4-full-native/validation.json"
