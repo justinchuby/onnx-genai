@@ -457,6 +457,10 @@ pub struct ProcessorArray<T: ProcessorElement> {
     scope: ProcessorAllocationScope,
     role: ProcessorAllocationRole,
 }
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the governed Host owner inline; boxing it adds a separate ungoverned allocation to processor payload creation"
+)]
 enum ArrayStorage<T: ProcessorElement> {
     Empty,
     Reference(Box<[T]>),
