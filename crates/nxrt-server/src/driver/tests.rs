@@ -1234,7 +1234,7 @@ mod admission_tests {
             &mut engine,
             &mut None,
             None,
-            Some(input),
+            Some(GenerationMedia::Tensors(input)),
             PendingGeneration {
                 delivery_mode: GenerationDelivery::Buffered,
                 request,

@@ -2170,7 +2170,42 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
     );
     assert_eq!(engine.scheduler.running_count(), 0);
     assert_restored(&mut engine)?;
-    let retry = engine.generate_windowed_cpu(request(true, 3), Some(image_input()), None)?;
+
+    // The same header is admissible, but a disconnected caller must not
+    // reach the pixel decode that failed above.
+    let chat_image = |bytes: &[u8]| {
+        prepared.prepare_windowed_chat_image("a b c<image>d e", "a b e", bytes.to_vec(), 29)
+    };
+    let pending = chat_image(truncated().encoded)?;
+    assert_eq!(pending.prompt_rows(), 11);
+    assert_eq!(pending.token_ids(), &[1, 2, 3, 4, 5]);
+    let disconnected = crate::GenerationControl::from_cancellation_probe(|| true);
+    let error = engine
+        .generate_prepared_windowed_cpu(
+            pending,
+            request(true, 3).options,
+            Some(disconnected),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::GenerationCancelled>()
+            .is_some_and(|cancelled| {
+                cancelled.boundary == crate::GenerationBoundary::BeforeImageProjection
+            }),
+        "{error:#}"
+    );
+    assert_eq!(engine.scheduler.running_count(), 0);
+    assert_restored(&mut engine)?;
+    let retry = engine.generate_prepared_windowed_cpu(
+        chat_image(image)?,
+        request(true, 3).options,
+        None,
+        None,
+        None,
+    )?;
     assert_eq!(retry.timings.as_ref().unwrap().prompt_tokens, 11);
     assert_eq!(
         engine
@@ -2201,6 +2236,7 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
     assert_eq!(restored.cpu_kv_snapshot(), baseline.cpu_kv_snapshot());
     assert_eq!(restored.semantic_contents(), baseline.semantic_contents());
     let retry = engine.generate_windowed_cpu(request(true, 3), Some(image_input()), None)?;
+    let foreign_image = chat_image(image)?;
     let mut fresh = Engine::from_prepared(prepared, policy.clone())?;
     let baseline_image =
         fresh.generate_windowed_cpu(request(true, 3), Some(image_input()), None)?;
@@ -2216,6 +2252,13 @@ fn prepared_windowed_cpu_worker_bounds_and_restores_prior_text_owner() -> anyhow
     let prepared = prepare(&policy)?;
     let mut tight = Engine::from_prepared(Arc::clone(&prepared), policy.clone())?;
     let mut no_prior = Engine::from_prepared(prepared, policy)?;
+    let error = tight
+        .generate_prepared_windowed_cpu(foreign_image, request(true, 1).options, None, None, None)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("different loaded model"),
+        "{error:#}"
+    );
     assert_eq!(
         no_prior
             .generate_windowed_cpu(request(true, 1), Some(image_input()), None)?

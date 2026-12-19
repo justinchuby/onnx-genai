@@ -20,7 +20,6 @@ use crate::metrics::GenerationMetrics;
 #[cfg(feature = "native-backend")]
 use crate::worker::SessionPlacement;
 use crate::world_model::{ProducedTensor, ProducedWorldOutput};
-use nxrt_engine::multimodal::MultimodalInput;
 
 use super::*;
 
@@ -1561,7 +1560,7 @@ pub(super) fn run_generation(
     engine: &mut Engine,
     completion: &mut Option<crate::slots::SlotExecution>,
     session_id: Option<SessionId>,
-    input: Option<MultimodalInput>,
+    input: Option<GenerationMedia>,
     pending: PendingGeneration,
 ) {
     let PendingGeneration {
@@ -1574,7 +1573,15 @@ pub(super) fn run_generation(
         permit,
     } = pending;
     let metrics = GenerationMetrics::start();
-    let bound = match input
+    #[cfg(feature = "native-backend")]
+    let (tensors, windowed) = match input {
+        Some(GenerationMedia::Tensors(input)) => (Some(input), None),
+        Some(GenerationMedia::WindowedCpu(input)) => (None, Some(input)),
+        None => (None, None),
+    };
+    #[cfg(not(feature = "native-backend"))]
+    let tensors = input.map(|GenerationMedia::Tensors(input)| input);
+    let bound = match tensors
         .map(|input| {
             input.bind(
                 PipelineGenerateRequest::new(request.clone())
@@ -1607,13 +1614,29 @@ pub(super) fn run_generation(
             .token();
         deliver_event(&events, DriverEvent::Token(token))
     };
-    let result = {
+    let result = 'execute: {
         let mut admitted = || {
             if let Some(sender) = admission.take() {
                 let _ = sender.send(Ok(()));
             }
         };
-        match (bound, session_id) {
+        #[cfg(feature = "native-backend")]
+        if let Some(image) = windowed {
+            break 'execute if session_id.is_some() || tool_call_policy.observes_output() {
+                Err(anyhow::anyhow!(
+                    "windowed CPU image generation is stateless and has no tool-call execution contract; remove the session and tool options"
+                ))
+            } else {
+                engine.generate_prepared_windowed_cpu(
+                    *image,
+                    request.options,
+                    Some(generation_control),
+                    Some(&mut admitted),
+                    Some(&mut callback),
+                )
+            };
+        }
+        break 'execute match (bound, session_id) {
             // A request carrying tensors is still a request in a conversation.
             // Dropping the session here would lose every `scope: session` cell
             // the package declares — silently, since the generation still
@@ -1694,7 +1717,7 @@ pub(super) fn run_generation(
                 Some(&mut admitted),
                 Some(&mut callback),
             ),
-        }
+        };
     };
     // Commit the readable owner state before any terminal channel can wake a client.
     publish_slot_completion(engine, completion);

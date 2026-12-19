@@ -27,6 +27,7 @@ use nxrt_model_io::{
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
+    borrow::Cow,
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
@@ -222,13 +223,25 @@ impl ImagePromptTokens {
     }
 }
 
-/// A checked request borrows the exact prompt and bytes used to size its cache,
-/// positions, and projector. Nothing in this plan mutates a decoder.
-struct PreparedWindowedImage<'tokens, 'image> {
-    ids: &'tokens [i64],
-    insert_at: usize,
-    image: PlannedEncodedImage<'image>,
-    positions: MropePositions,
+/// An image and its delimiter-checked lexical prompt bound to a prepared CPU
+/// worker. The worker alone derives positions and admits retained decoder state.
+pub struct PreparedWindowedChatImage {
+    pub(crate) model: Arc<crate::PreparedModel>,
+    pub(crate) tokens: Vec<crate::TokenId>,
+    pub(crate) input: (usize, PlannedEncodedImage<'static>),
+    prompt_rows: usize,
+}
+
+impl PreparedWindowedChatImage {
+    /// Lexical IDs with the image placeholder removed, retaining both flanks.
+    pub fn token_ids(&self) -> &[crate::TokenId] {
+        &self.tokens
+    }
+
+    /// Exact prefill length including all projected image features.
+    pub fn prompt_rows(&self) -> usize {
+        self.prompt_rows
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -539,11 +552,75 @@ impl WindowedImageWorker {
         })
     }
 
+    pub(crate) fn prepare_chat_image(
+        &self,
+        model: Arc<crate::PreparedModel>,
+        mut tokens: Vec<crate::TokenId>,
+        control_tokens: &[crate::TokenId],
+        bytes: Vec<u8>,
+        max_prompt_rows: usize,
+    ) -> anyhow::Result<PreparedWindowedChatImage> {
+        let roles = self.preparation.delimiters;
+        ensure!(
+            control_tokens
+                .iter()
+                .all(|&id| !roles.contains(i64::from(id))),
+            "windowed chat text control contains reserved image tokens; remove literal image markers from the conversation"
+        );
+        let mut reserved = tokens
+            .iter()
+            .copied()
+            .map(i64::from)
+            .enumerate()
+            .filter(|&(_, id)| roles.contains(id));
+        let Some((start, _)) = reserved.next().filter(|&(_, id)| id == roles.start) else {
+            anyhow::bail!(
+                "windowed chat template did not emit the decoder's image opener; render one typed image with the original chat template"
+            );
+        };
+        let insert_at = start + 1;
+        ensure!(
+            reserved.next() == Some((insert_at, roles.placeholder))
+                && reserved.next() == Some((insert_at + 1, roles.end))
+                && reserved.next().is_none(),
+            "windowed chat template must emit exactly one contiguous image opener, placeholder and closer; remove literal image markers and use one typed image"
+        );
+        tokens.remove(insert_at);
+        let image = self.preparation.plan_image(Cow::Owned(bytes))?;
+        let prompt_rows = tokens
+            .len()
+            .checked_add(image.grid().merged_feature_count())
+            .context(
+                "windowed chat image prompt exceeds the addressable row count; shorten the prompt",
+            )?;
+        let limit = max_prompt_rows.min(self.preparation.budget.get());
+        ensure!(
+            prompt_rows <= limit,
+            "windowed chat image needs {prompt_rows} prompt positions including image features, above its {limit}-position budget; shorten the prompt or use a smaller image"
+        );
+        Ok(PreparedWindowedChatImage {
+            model,
+            tokens,
+            input: (insert_at, image),
+            prompt_rows,
+        })
+    }
+
+    pub(crate) fn plan_image<'a>(
+        &self,
+        input: WindowedImageInput<'a>,
+    ) -> anyhow::Result<(usize, PlannedEncodedImage<'a>)> {
+        Ok((
+            input.insert_at,
+            self.preparation.plan_image(Cow::Borrowed(input.encoded))?,
+        ))
+    }
+
     pub(crate) fn plan<'a>(
         &self,
         tokens: Vec<crate::TokenId>,
         mut options: crate::GenerateOptions,
-        image: Option<WindowedImageInput<'a>>,
+        image: Option<(usize, PlannedEncodedImage<'a>)>,
         retained_host_bytes: u64,
         control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<BoundWindowedTurn<'a>> {
@@ -592,11 +669,11 @@ impl WindowedImageWorker {
             );
             Ok(())
         };
-        let (positions, image, insertion) = if let Some(input) = image {
-            let plan =
-                self.preparation
-                    .plan(&ids, input.insert_at, input.encoded, context, admit)?;
-            (plan.positions, Some(plan.image), plan.insert_at)
+        let (positions, image, insertion) = if let Some((insert_at, image)) = image {
+            let positions = self
+                .preparation
+                .plan_positions(&ids, insert_at, &image, context, admit)?;
+            (positions, Some(image), insert_at)
         } else {
             self.preparation.validate_ids(&ids, 0)?;
             ensure!(
@@ -690,16 +767,14 @@ impl WindowedImageSession {
             retained_rows == 0,
             "windowed image prefill is only allowed on a new sequence; continue with text or start a new session"
         );
-        let PreparedWindowedImage {
+        let image = self.preparation.plan_image(Cow::Borrowed(encoded))?;
+        let positions = self.preparation.plan_positions(
             ids,
             insert_at,
-            image,
-            positions,
-        } = self
-            .preparation
-            .plan(ids, insert_at, encoded, self.preparation.budget, |rows| {
-                self.preparation.admit_kv_peak(retained_rows, rows)
-            })?;
+            &image,
+            self.preparation.budget,
+            |rows| self.preparation.admit_kv_peak(retained_rows, rows),
+        )?;
         let features = WindowedImagePreparation::project_windowed_image(
             &self.preparation.vision,
             &self.vision_weights,
@@ -832,14 +907,30 @@ impl WindowedImageSession {
 }
 
 impl WindowedImagePreparation {
-    fn plan<'tokens, 'image>(
+    fn plan_image<'a>(&self, encoded: Cow<'a, [u8]>) -> anyhow::Result<PlannedEncodedImage<'a>> {
+        let byte_budget = self
+            .max_encoded_bytes
+            .min(NonZeroUsize::new(MAX_ENCODED_MEDIA_BYTES).expect("positive media byte ceiling"));
+        let (min, max) = self.vision.pixel_area();
+        PlannedEncodedImage::for_pixel_area_resize_with_bytes(
+            encoded,
+            byte_budget,
+            self.vision.patch_size(),
+            self.vision.spatial_merge(),
+            min,
+            max,
+        )
+        .context("plan the encoded still image before decoding")
+    }
+
+    fn plan_positions(
         &self,
-        ids: &'tokens [i64],
+        ids: &[i64],
         insert_at: usize,
-        encoded: &'image [u8],
+        image: &PlannedEncodedImage<'_>,
         budget: NonZeroUsize,
         admit: impl FnOnce(usize) -> anyhow::Result<()>,
-    ) -> anyhow::Result<PreparedWindowedImage<'tokens, 'image>> {
+    ) -> anyhow::Result<MropePositions> {
         ensure!(
             (1..ids.len()).contains(&insert_at),
             "image insertion boundary {insert_at} must leave text before and after the image within {} lexical rows; include the model's actual media delimiters",
@@ -848,20 +939,7 @@ impl WindowedImagePreparation {
         self.validate_ids(ids, 0)?;
         let (before, after) = ids.split_at(insert_at);
         self.delimiters.check_span(before, after)?;
-        let byte_budget = self
-            .max_encoded_bytes
-            .min(NonZeroUsize::new(MAX_ENCODED_MEDIA_BYTES).expect("positive media byte ceiling"));
-        let (min, max) = self.vision.pixel_area();
-        let image = PlannedEncodedImage::for_pixel_area_resize(
-            encoded,
-            byte_budget,
-            self.vision.patch_size(),
-            self.vision.spatial_merge(),
-            min,
-            max,
-        )
-        .context("plan the encoded still image before decoding")?;
-        let positions = MropeCursor::default().append_with_admission(
+        MropeCursor::default().append_with_admission(
             &[
                 MropeSpan::Text(NonZeroUsize::new(before.len()).expect("checked nonempty prefix")),
                 MropeSpan::StillImage(image.grid()),
@@ -869,13 +947,7 @@ impl WindowedImagePreparation {
             ],
             budget,
             admit,
-        )?;
-        Ok(PreparedWindowedImage {
-            ids,
-            insert_at,
-            image,
-            positions,
-        })
+        )
     }
 
     fn project_windowed_image(

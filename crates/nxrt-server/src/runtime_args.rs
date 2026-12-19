@@ -61,6 +61,10 @@ pub enum AnePhase {
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
     #[cfg(feature = "native-backend")]
+    /// Opt in to stateless Native CPU still-image chat with this Host KV peak limit in bytes.
+    #[arg(long, value_name = "BYTES", requires = "mmproj")]
+    pub gguf_windowed_image_max_peak_kv_bytes: Option<std::num::NonZeroUsize>,
+    #[cfg(feature = "native-backend")]
     /// Build a single-sequence unpadded fixed KV graph for dense GGUF attention.
     #[arg(long)]
     pub fixed_attention: bool,
@@ -401,6 +405,11 @@ impl EngineArgs {
             ..EngineConfig::default()
         };
         config.gguf_import.hf_config = self.hf_config.clone();
+        #[cfg(feature = "native-backend")]
+        {
+            config.gguf_import.windowed_image_max_peak_kv_bytes =
+                self.gguf_windowed_image_max_peak_kv_bytes;
+        }
         if let Some(storage) = self.gguf_kv_storage {
             config.gguf_import.kv_storage = storage;
         }

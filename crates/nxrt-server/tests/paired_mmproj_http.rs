@@ -22,6 +22,10 @@ mod oracle {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/gguf_decoder_bare_source.rs"
     ));
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_windowed_image.rs"
+    ));
 }
 async fn post_path(router: axum::Router, uri: &str, body: Value) -> (StatusCode, String) {
     let response = router
@@ -49,6 +53,110 @@ fn body(png: &[u8], stream: bool) -> Value {
     );
     json!({"model":"paired","messages":[{"role":"user","content":[{"type":"text","text":"a "},{"type":"image_url","image_url":{"url":image}},{"type":"text","text":" b"}]}],"max_tokens":3,"temperature":0,"ignore_eos":true,"logprobs":true,"top_logprobs":7,"stream":stream,"stream_options":{"include_usage":true}})
 }
+
+#[tokio::test]
+async fn native_windowed_image_http_counts_positions_and_commits_buffered_and_sse() {
+    use std::num::NonZeroUsize;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("decoder.gguf");
+    let mmproj = root.path().join("mmproj.gguf");
+    let mut fixture = oracle::Fixture::with_vocab(24, vec![12, 12], 8);
+    fixture.rotary_split_half = true;
+    std::fs::write(&path, fixture.qwen2vl_container(Some(&[2, 1, 3, 0]))).unwrap();
+    std::fs::write(&mmproj, oracle::windowed_combined_projector(fixture.hidden)).unwrap();
+    let router = app(AppState::load_with_config(
+        &path,
+        Some("paired".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::new(1).unwrap(),
+            engine_config: EngineConfig {
+                mmproj: Some(GgufSourceSelection::Discover(mmproj)),
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                context_limit: NonZeroUsize::new(32),
+                gguf_import: nxrt_engine::GgufImportPolicy {
+                    windowed_image_max_peak_kv_bytes: NonZeroUsize::new(65536),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap());
+    let png = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
+    let request = |image: &[u8], stream| {
+        let mut request = body(image, stream);
+        request["messages"][0]["content"][0]["text"] = json!("a b ");
+        request["messages"][0]["content"][2]["text"] = json!(" e");
+        request
+    };
+    let (status, wire) = post_path(
+        router.clone(),
+        "/v1/chat/completions/input_tokens",
+        request(png, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let count: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(count["input_tokens"], 11);
+
+    let (status, wire) = post(router.clone(), request(png, false)).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    let buffered: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(buffered["usage"]["prompt_tokens"], 11);
+    assert_eq!(buffered["usage"]["completion_tokens"], 3);
+
+    let (status, wire) = post(router.clone(), request(&png[..png.len() / 2], true)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("decode admitted image"), "{wire}");
+
+    let mut literal = request(png, false);
+    literal["messages"][0]["content"][0]["text"] = json!("abc<image>d");
+    let (status, wire) = post(router.clone(), literal).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("reserved image tokens"), "{wire}");
+
+    let mut multiple = request(png, false);
+    let parts = multiple["messages"][0]["content"].as_array_mut().unwrap();
+    parts.push(parts[1].clone());
+    let (status, wire) = post(router.clone(), multiple).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("one still image"), "{wire}");
+
+    let mut over_context = request(png, false);
+    over_context["max_tokens"] = json!(22);
+    let (status, wire) = post(router.clone(), over_context).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+    assert!(wire.contains("11 prompt positions"), "{wire}");
+
+    let (status, wire) = post(router, request(png, true)).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    assert_eq!(wire.matches("data: [DONE]").count(), 1);
+    let events = wire
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .collect::<Vec<_>>();
+    assert!(events.iter().all(|event| event.get("error").is_none()));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["usage"] == buffered["usage"])
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect::<String>(),
+        buffered["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn native_paired_image_http_uses_real_chunks_without_vocab_marker_and_streams_once() {
     for workers in [1, 2] {
