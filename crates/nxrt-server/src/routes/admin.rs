@@ -2,15 +2,30 @@ use super::*;
 
 pub(crate) async fn health(
     State(state): State<AppState>,
-) -> Result<Json<HealthResponse>, ApiError> {
-    Ok(Json(HealthResponse {
-        status: "ok",
-        model: state
-            .registry
-            .default_id()
-            .map_err(map_registry_error)?
-            .unwrap_or_default(),
-    }))
+) -> Result<(StatusCode, Json<HealthResponse>), ApiError> {
+    let report = state.runtime.health().map_err(map_registry_error)?;
+    let unavailable = matches!(
+        report.state,
+        nxrt_serving::RuntimeHealth::Unhealthy | nxrt_serving::RuntimeHealth::Recovering
+    );
+    let code = if unavailable {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        code,
+        Json(HealthResponse {
+            status: if unavailable {
+                report.state.as_str()
+            } else {
+                "ok"
+            },
+            model: report.default_model.unwrap_or_default(),
+            runtime_health: report.state.as_str(),
+            ready: report.ready,
+        }),
+    ))
 }
 
 pub(crate) async fn models(
@@ -125,22 +140,13 @@ pub(crate) async fn models(
 /// because the underlying getter does not exist yet — see per-field comments.
 pub(crate) async fn status(State(state): State<AppState>) -> Result<Json<NodeStatus>, ApiError> {
     let snapshot = crate::metrics::snapshot();
-    let workers = state
-        .registry
-        .worker_statuses()
-        .map_err(map_registry_error)?
-        .into_iter()
-        .map(worker_status_info)
-        .collect();
+    let report = state.runtime.health().map_err(map_registry_error)?;
+    let workers = report.workers.into_iter().map(worker_status_info).collect();
     Ok(Json(NodeStatus {
         // Node-level id from server config; independent of any loaded model.
         node_id: state.config.node_id.clone(),
-        // Healthy while the node has a default model registered to serve.
-        healthy: state
-            .registry
-            .default_id()
-            .map_err(map_registry_error)?
-            .is_some(),
+        healthy: report.ready,
+        runtime_health: report.state.as_str(),
         // KV page statistics: the engine does not yet expose paged-KV
         // introspection (see /v1/debug/kv), so these stay 0 until a getter exists.
         kv_usage: 0.0,      // not yet tracked
@@ -609,16 +615,14 @@ pub(crate) async fn prometheus_metrics(
         });
     }
     let mut output = crate::metrics::encode_prometheus();
+    let report = state.runtime.health().map_err(map_registry_error)?;
+    output.push_str(&crate::metrics::encode_health(&report));
     output.push_str(&crate::metrics::encode_llama_execution(
         &state.runtime.config.execution_metrics.scrape(),
     ));
     let handle = state.registry.any_loaded().map_err(map_registry_error)?;
 
-    // Read the KV mirror before awaiting the governor snapshot. The mirror is a
-    // handful of relaxed loads and never touches the driver thread, so it
-    // answers even while a generation is inline -- which is exactly when the
-    // pool is worth reading, and exactly when the governor command below may
-    // have to wait.
+    // Both KV and resource snapshots use mirrors while the owner is busy.
     if let Some(handle) = handle.as_ref() {
         let telemetry = handle.engine.kv_telemetry();
         output.push_str(&crate::metrics::encode_kv_telemetry(

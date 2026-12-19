@@ -292,6 +292,11 @@ fn run_worker_thread<State, Ready, Error, Initialize, Run>(
     Run: FnOnce(State),
 {
     let _exit = WorkerExitGuard(thread_state.clone());
+    OWNER.with(|owner| {
+        owner
+            .set(Arc::downgrade(&thread_state))
+            .expect("one owner per thread")
+    });
     run_owned_worker(thread_state, thread_id, ready_tx, initialize, run);
 }
 fn run_owned_worker<State, Ready, Error, Initialize, Run>(
@@ -351,7 +356,37 @@ fn run_owned_worker<State, Ready, Error, Initialize, Run>(
     }
 }
 
+thread_local! {
+    static OWNER: std::cell::OnceCell<std::sync::Weak<WorkerState>> = const { std::cell::OnceCell::new() };
+}
+
+/// Time delivery backpressure as part of the callback, including error exits.
+/// A worker delivers synchronously on its owner thread. No device fence or
+/// lifecycle lock is needed to sample progress.
+pub(crate) fn event_callback<T>(deliver: impl FnOnce() -> T) -> T {
+    let Some(owner) = OWNER.with(|cell| cell.get().and_then(std::sync::Weak::upgrade)) else {
+        return deliver();
+    };
+    struct Exit<'a>(&'a WorkerState);
+    impl Drop for Exit<'_> {
+        fn drop(&mut self) {
+            self.0.progress();
+            self.0
+                .callbacks
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    owner
+        .callbacks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _exit = Exit(&owner);
+    deliver()
+}
+
 struct WorkerState {
+    epoch: std::time::Instant,
+    last_progress_ms: std::sync::atomic::AtomicU64,
+    callbacks: std::sync::atomic::AtomicUsize,
     lifecycle: Mutex<WorkerLifecycle>,
     shutdown: tokio::sync::watch::Sender<bool>,
     exited: tokio::sync::watch::Sender<bool>,
@@ -369,8 +404,18 @@ struct WorkerLifecycle {
 }
 
 impl WorkerState {
+    fn progress(&self) {
+        self.last_progress_ms.fetch_max(
+            self.epoch.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     fn new() -> Self {
         Self {
+            epoch: std::time::Instant::now(),
+            last_progress_ms: Default::default(),
+            callbacks: Default::default(),
             lifecycle: Mutex::new(WorkerLifecycle {
                 health: WorkerHealth::Starting,
                 live_sessions: 0,
@@ -503,6 +548,9 @@ impl WorkerState {
                 if lifecycle.realtime_reserved {
                     return Err(WorkerUnavailable::Busy(worker));
                 }
+                if lifecycle.active_turns == 0 {
+                    self.progress();
+                }
                 lifecycle.active_turns += 1;
                 Ok(WorkerTurnGuard {
                     worker,
@@ -541,6 +589,7 @@ impl WorkerState {
             return Err(WorkerUnavailable::Busy(worker));
         }
         lifecycle.realtime_reserved = true;
+        self.progress();
         lifecycle.active_turns = 1;
         Ok(WorkerRealtimeGuard {
             worker,
@@ -549,6 +598,7 @@ impl WorkerState {
     }
 
     fn release_turn(&self, worker: WorkerId) {
+        self.progress();
         checked_decrement(
             &mut lock(&self.lifecycle).active_turns,
             worker,
@@ -571,6 +621,14 @@ impl WorkerState {
             active_turns: lifecycle.active_turns,
             live_sessions: lifecycle.live_sessions,
             health: lifecycle.health,
+            active_callbacks: self.callbacks.load(std::sync::atomic::Ordering::Relaxed),
+            progress_age: self
+                .epoch
+                .elapsed()
+                .saturating_sub(std::time::Duration::from_millis(
+                    self.last_progress_ms
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )),
         }
     }
 }
@@ -614,6 +672,8 @@ pub struct WorkerStatusSnapshot {
     pub active_turns: usize,
     pub live_sessions: usize,
     pub health: WorkerHealth,
+    pub active_callbacks: usize,
+    pub progress_age: std::time::Duration,
 }
 
 /// One queued or active turn charged to a worker.
@@ -780,6 +840,9 @@ impl WorkerHandle {
             commands: Mutex::new(Some(commands)),
             join: Mutex::new(None),
             state: Arc::new(WorkerState {
+                epoch: std::time::Instant::now(),
+                last_progress_ms: Default::default(),
+                callbacks: Default::default(),
                 lifecycle: Mutex::new(WorkerLifecycle {
                     health: WorkerHealth::Healthy,
                     live_sessions: 0,
@@ -1296,6 +1359,39 @@ mod tests {
         )
         .expect("spawn counting worker");
         (worker, commands)
+    }
+
+    #[test]
+    fn callback_occupancy_is_visible_and_clears_after_unwind() {
+        let (commands, _rx) = mpsc::channel(1);
+        let (enter, entered) = std_mpsc::sync_channel(0);
+        let (resume, wait) = std_mpsc::sync_channel(0);
+        let (worker, ()) = WorkerHandle::spawn(
+            WorkerId::PRIMARY,
+            "callback-test".to_owned(),
+            commands,
+            || Ok::<_, Infallible>(((), ())),
+            move |()| {
+                let result = panic::catch_unwind(|| {
+                    event_callback(|| {
+                        enter.send(()).unwrap();
+                        wait.recv_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        panic!("injected delivery failure");
+                    })
+                });
+                assert!(result.is_err());
+            },
+        )
+        .unwrap();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(worker.status().active_callbacks, 1);
+        resume.send(()).unwrap();
+        worker.shutdown();
+        assert_eq!(worker.status().active_callbacks, 0);
+        assert_eq!(worker.status().health, WorkerHealth::Stopped);
     }
 
     #[test]

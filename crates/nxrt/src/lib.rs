@@ -14,6 +14,7 @@ pub mod serving {
     pub use nxrt_serving::{
         self as runtime, Chat, ChatCompletionRequest, ChatMessage, ChatMessageContent,
         ChatResponse, ChatStream, Generation, Runtime, RuntimeBuilder, RuntimeConfig,
+        RuntimeHealth, RuntimeHealthSnapshot,
     };
 
     pub use nxrt_engine::multimodal::MultimodalInput;

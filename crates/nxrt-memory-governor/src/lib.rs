@@ -121,7 +121,7 @@ pub use manager::{
     ManagedAllocationSnapshot, ManagedAllocationState, ManagedPreparedRelease, ManagedReleaseError,
     MemoryContextOperation, MemoryContextScope, ProcessAuthorityId, ProcessMemoryLimits,
     ProcessMemoryManager, ProcessMemorySnapshot, RegisteredMemoryAuthority,
-    RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
+    RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism, ReleaseHealth,
     ScopedAllocationContext, ScopedMemoryBinding, ScopedVirtualBacking, SharedPhysicalIdentity,
     WeakProcessMemoryManager,
 };

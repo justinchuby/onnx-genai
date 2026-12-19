@@ -116,3 +116,44 @@ batch support can fuse those forwards. Extra slots consume additional KV memory.
 [Parallel serving](PARALLEL_SERVING.md) covers separate engine owners.
 For throughput comparisons, match backend, model, owner count, queue policy,
 prompt distribution and output delivery mode.
+
+## Runtime health and release telemetry
+
+Use `runtime.health()?` to read a `RuntimeHealthSnapshot` without sending a
+worker command or synchronizing a device. Worker and memory observations can
+advance independently. Check `ready` for the default model. The built-in
+server reports the same decision as `/health.ready` and `/v1/status.healthy`.
+Both responses include `runtime_health`. The health aliases retain
+`status: "ok"` on HTTP 200, including an empty live catalog with no default
+(`ready=false`). A configured lazy default can serve on demand.
+
+| State | Health HTTP | Meaning |
+| --- | --- | --- |
+| healthy | 200 | Normal operation |
+| degraded | 200 | A worker is failed or stopping, or allocations are quarantined |
+| recovering | 503 | The default is loading or starting without a healthy owner |
+| unhealthy | 503 | Stopping, unresolved device loss, or no viable owner for the loaded default |
+
+Shutdown and unresolved device loss take precedence. The snapshot reports
+availability, without reserving a slot or automatically restarting workers.
+An unrelated device loss conservatively marks this runtime unhealthy until
+the lost mechanism is retired through confirmed context termination.
+
+With `--metrics`, use the following `onnx_genai_` series at `/metrics`.
+All are gauges except the two cumulative counters ending in `_total`.
+No model, request, or pointer labels are exported by these series.
+
+| Suffix | Interpretation |
+| --- | --- |
+| `runtime_ready`, `runtime_{healthy,degraded,recovering,unhealthy}` | Readiness and one active health state |
+| `worker_failed`, `worker_inflight_requests`, `worker_active_callbacks` | Registered failed owners, queued or active turns, and in-progress owner event deliveries |
+| `worker_last_progress_seconds` | Maximum busy owner age since first turn reservation, event delivery completion or turn release. Idle reports zero |
+| `memory_pending_release_bytes`, `memory_oldest_pending_release_seconds` | Original allocation sizes and oldest age from release preparation to settlement |
+| `memory_quarantined_bytes`, `memory_quarantined_allocations` | Current retained ownership in the binding registry |
+| `device_lost_mechanisms`, `device_lost_total` | Outstanding lost mechanisms and cumulative manager invalidations |
+| `memory_completion_unknown_total` | Managed releases with unproven stream or DMA completion |
+
+Alert on an increase in either counter or sustained growth in quarantined
+bytes. Interpret progress age with workload-specific prefill, decode and
+delivery budgets. Long prompts can be healthy without a token callback.
+See the [conformance and sanitizer runs](../scripts/conformance/README.md).

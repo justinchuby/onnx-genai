@@ -205,6 +205,10 @@ pub struct MechanismSnapshot {
     /// Allocations whose live record was retired into a prepared release that
     /// has not settled yet. These are [`AllocationReleaseState::Queued`].
     pub queued_releases: usize,
+    /// Original allocation bytes awaiting release settlement.
+    pub queued_release_bytes: u64,
+    /// Age since release preparation, zero when idle.
+    pub oldest_queued_release: std::time::Duration,
     /// Allocations whose ownership was retained instead of released.
     pub quarantined_allocations: usize,
     /// Bytes still owned by quarantined ownership.
@@ -372,7 +376,7 @@ struct MechanismState {
     loss_reason: Option<Arc<str>>,
     allocations: HashMap<AllocationGeneration, AllocationRecord>,
     /// Prepared releases that have left the live map but have not settled.
-    queued_releases: usize,
+    queued_releases: HashMap<AllocationGeneration, (usize, std::time::Instant)>,
     /// Ownership retained instead of released, keyed by the generation it was
     /// prepared from so a settled request can never be recorded twice.
     quarantined: HashMap<AllocationGeneration, QuarantinedAllocation>,
@@ -505,7 +509,10 @@ impl MechanismEntry {
             return Err(BindingError::StaleAllocation(allocation.identity));
         }
         state.allocations.remove(&allocation.identity.generation);
-        state.queued_releases += 1;
+        state.queued_releases.insert(
+            allocation.identity.generation,
+            (allocation.bytes, std::time::Instant::now()),
+        );
         self.active_operations.fetch_add(1, Ordering::AcqRel);
         drop(state);
         Ok(MechanismOperation {
@@ -530,7 +537,7 @@ impl MechanismEntry {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.queued_releases = state.queued_releases.saturating_sub(1);
+        state.queued_releases.remove(&identity.generation);
         debug_assert!(
             !state.allocations.contains_key(&identity.generation),
             "a settled release must not leave a live record behind"
@@ -542,7 +549,7 @@ impl MechanismEntry {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.queued_releases = state.queued_releases.saturating_sub(1);
+        state.queued_releases.remove(&record.identity.generation);
         state.quarantined.insert(record.identity.generation, record);
     }
 
@@ -616,7 +623,18 @@ impl MechanismEntry {
             lifecycle: state.lifecycle,
             live_allocations: state.allocations.len(),
             active_operations: self.active_operations.load(Ordering::Acquire),
-            queued_releases: state.queued_releases,
+            queued_releases: state.queued_releases.len(),
+            queued_release_bytes: state
+                .queued_releases
+                .values()
+                .fold(0u64, |n, (bytes, _)| n.saturating_add(*bytes as u64)),
+            oldest_queued_release: state
+                .queued_releases
+                .values()
+                .map(|(_, start)| start)
+                .min()
+                .map(std::time::Instant::elapsed)
+                .unwrap_or_default(),
             quarantined_allocations: state.quarantined.len(),
             quarantined_bytes: state
                 .quarantined
@@ -873,7 +891,7 @@ impl BindingRegistry {
                 lifecycle: MechanismLifecycle::Active,
                 loss_reason: None,
                 allocations: HashMap::new(),
-                queued_releases: 0,
+                queued_releases: HashMap::new(),
                 quarantined: HashMap::new(),
             }),
             active_operations: AtomicUsize::new(0),

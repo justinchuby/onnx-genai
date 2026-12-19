@@ -4,6 +4,8 @@
 pub mod audio_input;
 pub mod completion_control;
 pub mod driver;
+mod health;
+pub use health::{RuntimeHealth, RuntimeHealthSnapshot};
 pub mod image_generation;
 pub mod lease;
 pub mod lora;

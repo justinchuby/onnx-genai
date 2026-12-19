@@ -35,6 +35,9 @@ fn request(ids: &[u32]) -> GenerateRequest {
 #[tokio::test]
 async fn native_public_runtime_backfills_and_shuts_down() -> anyhow::Result<()> {
     let runtime = runtime().await?;
+    let health = runtime.health()?;
+    assert_eq!(health.state, nxrt_serving::RuntimeHealth::Healthy);
+    assert!(health.ready);
     let model = runtime.registry.resolve("")?.unwrap();
     assert_eq!(model.engine.worker_count(), 1);
     assert_eq!(model.engine.batching().effective_max_batch, 2);
@@ -66,6 +69,9 @@ async fn native_public_runtime_backfills_and_shuts_down() -> anyhow::Result<()> 
     over.options.max_new_tokens = 17;
     assert!(runtime.generate(over).await.is_err());
     runtime.shutdown().await?;
+    let health = runtime.health()?;
+    assert_eq!(health.state, nxrt_serving::RuntimeHealth::Unhealthy);
+    assert!(!health.ready);
     assert!(runtime.generate(first).await.is_err());
     Ok(())
 }

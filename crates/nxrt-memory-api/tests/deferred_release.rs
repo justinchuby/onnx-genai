@@ -526,6 +526,8 @@ fn queued_release_defers_the_allocator_until_the_queue_executes_it() {
         "the live record is already gone"
     );
     assert_eq!(queued.queued_releases, 1);
+    assert_eq!(queued.queued_release_bytes, 8192);
+    assert!(fixture.snapshot().oldest_queued_release >= queued.oldest_queued_release);
     assert_eq!(
         queued.active_operations, 1,
         "a queued request pins its mechanism"
@@ -587,6 +589,8 @@ fn enqueue_failure_quarantines_the_exact_request() {
     assert_eq!(snapshot.quarantined_allocations, 1);
     assert_eq!(snapshot.quarantined_bytes, 1024);
     assert_eq!(snapshot.queued_releases, 0);
+    assert_eq!(snapshot.queued_release_bytes, 0);
+    assert!(snapshot.oldest_queued_release.is_zero());
 
     let quarantined = fixture.binding.quarantined().expect("quarantine list");
     assert_eq!(quarantined.len(), 1);

@@ -1462,6 +1462,25 @@ impl ProcessMemoryManager {
             .map_err(AllocationTransactionError::Binding)
     }
 
+    /// Registry ownership and cumulative device loss / unproven completion
+    /// counts. Never requests a worker command or enumerates live charges.
+    pub fn release_health(&self) -> Result<ReleaseHealth, BindingError> {
+        let mechanisms = self.inner.registry.snapshots()?;
+        let losses = self
+            .inner
+            .lock_state()
+            .device_loss_generation
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let uncertain = self.inner.book.lock().completion_unknown;
+        Ok(ReleaseHealth {
+            mechanisms,
+            device_losses: losses,
+            completion_unknown: uncertain,
+        })
+    }
+
     pub fn snapshot(&self) -> Result<ProcessMemorySnapshot, AllocationTransactionError> {
         let authorities = {
             let state = self.inner.lock_state();
@@ -3416,6 +3435,7 @@ impl Drop for ChargeCell {
 
 #[derive(Default)]
 struct AllocationBookState {
+    completion_unknown: u64,
     live: HashMap<AllocationIdentity, Weak<ChargeCell>>,
     quarantined: HashMap<AllocationIdentity, Arc<ChargeCell>>,
 }
@@ -3583,6 +3603,12 @@ impl SettlementBook {
         let retained = charge.settle(outcome, terminal);
         let mut state = self.lock();
         state.live.remove(&identity);
+        if outcome
+            .residual()
+            .is_some_and(|r| r.reason == QuarantineReason::CompletionUnknown)
+        {
+            state.completion_unknown = state.completion_unknown.saturating_add(1);
+        }
         if retained {
             state.quarantined.insert(identity, Arc::clone(charge));
         } else {
@@ -4209,6 +4235,14 @@ impl Drop for ExternalCapacityReservation {
             .external_capacities
             .remove(&self.id);
     }
+}
+
+/// Low-cost release telemetry. The counters are cumulative for this manager.
+#[derive(Debug)]
+pub struct ReleaseHealth {
+    pub mechanisms: Vec<MechanismSnapshot>,
+    pub device_losses: u64,
+    pub completion_unknown: u64,
 }
 
 /// Process snapshot. `charged`, `physical`, and `mapped` are separate axes.
