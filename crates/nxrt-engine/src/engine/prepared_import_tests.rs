@@ -2633,6 +2633,94 @@ fn original_windowed_cuda_checks_loaded_capacity_before_projection() -> anyhow::
 }
 
 #[test]
+#[cfg(feature = "native-cuda")]
+#[ignore = "requires pinned Omni originals, an isolated Native CUDA device, and ONNX_GENAI_CUDA_KV_MAX_LEN=50"]
+fn original_windowed_cuda_loaded_limit_caps_generation() -> anyhow::Result<()> {
+    let (policy, decoder, _) = original_windowed_cuda_fixture()?;
+    assert!(policy.context_limit.is_some_and(|limit| limit.get() > 51));
+    let prepared =
+        Engine::prepare_model_source(&decoder, &policy, None, ModelLoadControl::uncancelled())?;
+    let mut engine = Engine::from_prepared(Arc::clone(&prepared), policy)?;
+    let native = engine
+        .native_session
+        .as_ref()
+        .context("missing governed CUDA decoder")?;
+    assert!(native.commits_on_demand());
+    assert!(!native.supports_past_snapshots());
+    assert_eq!(
+        native.inference_session().device_id(),
+        nxrt_ir::DeviceId::cuda(0)
+    );
+    assert!(
+        native
+            .inference_session()
+            .heterogeneous_placement_report()
+            .is_none()
+    );
+    let before = engine
+        .native_cuda_debug_stats()
+        .context("missing loaded CUDA capacity")?;
+    assert_eq!(
+        before.hard_max_len, 50,
+        "run with ONNX_GENAI_CUDA_KV_MAX_LEN=50"
+    );
+    assert!(!before.graph.enabled);
+
+    let image =
+        include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
+    let frame = original_windowed_image_frame(&prepared, image)?;
+    assert_eq!(frame.prompt_rows(), 49);
+    let result = engine.generate_prepared_windowed_cuda(
+        frame,
+        GenerateOptions {
+            max_context: None,
+            max_new_tokens: 2,
+            greedy: true,
+            stop_on_eos: false,
+            ..Default::default()
+        },
+        None,
+    )?;
+    let prompt_rows = result
+        .timings
+        .as_ref()
+        .context("missing native generation timings")?
+        .prompt_tokens;
+    let after = engine
+        .native_cuda_debug_stats()
+        .context("missing final CUDA state")?;
+    eprintln!(
+        "Omni loaded generation limit: hard_rows={} prompt_rows={prompt_rows} requested_new=2 tokens={:?} finish={:?} scheduler_cap={:?} prefix_hit={} retained={} logical_rows={} owners={}",
+        before.hard_max_len,
+        result.token_ids,
+        result.finish_reason,
+        result.budget_cap,
+        result.prefix_cache_hit_len,
+        result.retained_cache_tokens,
+        after.logical_len,
+        engine.native_sessions.len(),
+    );
+    assert_eq!(prompt_rows, 49);
+    assert_eq!(result.token_ids.len(), 1);
+    assert!(
+        result.budget_cap.is_none(),
+        "scheduler byte pressure must not cap the request"
+    );
+    assert_eq!(result.prefix_cache_hit_len, 0);
+    assert_eq!(result.retained_cache_tokens, 0);
+    assert!(engine.native_sessions.is_empty());
+    assert!(engine.native_active_session.is_none());
+    assert!(engine.native_default_session.is_none());
+    assert_eq!(after.logical_len, 0);
+    assert_eq!(after.graph.captures, 0);
+    assert_eq!(after.graph.replays, 0);
+    assert_eq!(after.graph.fallbacks, 0);
+    assert_eq!(after.kv_transfers.host_download_bytes, 0);
+    assert_eq!(result.finish_reason, crate::FinishReason::Length);
+    Ok(())
+}
+
+#[test]
 fn paired_native_context_uses_model_authority_and_real_media_positions_at_length_boundary()
 -> anyhow::Result<()> {
     let image = include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
