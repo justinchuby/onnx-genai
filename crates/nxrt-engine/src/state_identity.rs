@@ -891,7 +891,6 @@ mod prepared_identity_tests {
             let tok = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc)?, "fixed padding")?;
             let mut prior = Sha256::new();
             canonical(&mut prior, &serde_json::to_value(tok.inner())?)?;
-            canonical(&mut prior, &serde_json::json!([]))?;
             let mut current = Sha256::new();
             hash_loaded_tokenizer(&mut current, &tok)?;
             assert_eq!(prior.finalize() != current.finalize(), changed, "{doc}");
@@ -914,7 +913,6 @@ mod prepared_identity_tests {
             let tokenizer = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc)?, "partial BPE")?;
             let mut prior = Sha256::new();
             canonical(&mut prior, &serde_json::to_value(tokenizer.inner())?)?;
-            canonical(&mut prior, &serde_json::json!([]))?;
             let mut current = Sha256::new();
             hash_loaded_tokenizer(&mut current, &tokenizer)?;
             assert_eq!(prior.finalize() != current.finalize(), changed);
