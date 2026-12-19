@@ -1,7 +1,7 @@
 # Bare GGUF in-memory construction
 
-The Native CPU model front door opens a regular immutable GGUF source and builds
-an executable typed graph with canonical inference metadata in memory. Shared
+Native GGUF import opens an immutable GGUF source and builds an executable
+typed graph with canonical inference metadata in memory. Shared
 Rust builders live in `nxrt-mobius`; GGUF is an input frontend. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
@@ -13,11 +13,14 @@ require complete typed implementations. Unsupported source semantics
 fail with their actual field. The former bounded graph recipes remain regression
 oracles, rather than the production architecture expansion mechanism.
 
-Native placement resolves once from actual session options and explicit device
-overrides. An unset device is admitted when the canonical resolver selects CPU;
-the prepared capability retains that placement for loading and worker reuse.
-A resolved/explicit accelerator remains outside the current direct-import CPU integration and refuses
-before source admission, without silently selecting CPU.
+The loader resolves the native device from session options and explicit
+overrides before admitting the source, then retains that choice for worker
+reuse. Direct import supports CPU, built-in CUDA in `native-cuda` builds,
+hybrid expert placement, and compatible native plugin placement. The selected
+route must be available and admit the model's graph and weight bindings. An
+unsupported or unavailable device does not silently select CPU. ONNX Runtime
+reference execution uses a compatible model package or exported graph rather
+than the admitted bare GGUF source.
 
 For legacy GGUF companions declaring `clip.has_llava_projector`, the
 `clip.vision.projection_dim` field describes CLIP's own head. The separate

@@ -1,0 +1,13 @@
+# Documentation archive
+
+These pages preserve superseded proposals and implementation plans. The
+[documentation index](../README.md) points to current guides and contracts.
+Dated benchmark reports and validation receipts stay with their evidence under
+[`benchmarks/`](../benchmarks/) and [`validation/`](../validation/).
+
+| Archived document | Where to start today |
+|---|---|
+| [ORT 2.0 Phase 1 Implementation Plan](architecture/ORT2-IMPL-PLAN.md) | [Crate boundaries](../architecture/CRATE_BOUNDARIES.md) |
+| [ORT and ORT GenAI transition proposal](architecture/TRANSITION_PLAN.md) | [nxrt inference architecture](../architecture/DESIGN.md) |
+| [Original native CUDA decode proposal](execution/NATIVE_CUDA_DECODE.md) | [Native CUDA decode](../execution/NATIVE_CUDA_DECODE.md) |
+| [Partial CUDA graph capture proposal](execution/design-ep-partial-cuda-graph.md) | [CUDA graph capture](../execution/CUDA_GRAPH_CAPTURE.md) |

@@ -1,89 +1,58 @@
 # Build features
 
-This repository has two entirely different CUDA execution providers. Which one a
-binary contains is decided at build time, by a Cargo feature, and the two produce
-indistinguishable command lines and wildly different performance. Getting it
-wrong reads as a 22x regression in your own code rather than as a wrong build
-(see Trap 7 in `.github/skills/cuda-perf-measurement/SKILL.md`).
+The CLI and server use the native backend by default. The default build
+includes native CPU execution. For GPU execution, build or install the
+provider the selected backend will use.
 
-## The two CUDA paths
+## Choose a CUDA path
 
-| Feature | Execution provider | Needs a CUDA toolkit to build? | Ships in |
-| --- | --- | --- | --- |
-| `ort-cuda` | ONNX Runtime's built-in `CUDAExecutionProvider` | No. GPU ONNX Runtime arrives at runtime from the `onnxruntime-gpu` wheel. | The Python wheels |
-| `native-cuda` | This repo's hand-written EP, `nxrt-ep-cuda` | Yes | The standalone binaries |
+| Path | How to enable it | Who executes the graph? |
+| --- | --- | --- |
+| Native CUDA built into the CLI or server | Build with `native-cuda` and select a CUDA device with `--device cuda`. | nxrt's `nxrt-ep-cuda`. |
+| Native CUDA plugin | Load the `nxrt-ep-cuda-plugin` library through a supported native host interface. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | The same nxrt CUDA provider, delivered as a separate library. |
+| ONNX Runtime CUDA reference | Use a build with `ort-cuda`, install the GPU ONNX Runtime, and select the ORT backend and a CUDA device. | ONNX Runtime's CUDA execution provider. |
 
-`native-cuda` is a **strict superset** of `ort-cuda`: it enables everything
-`ort-cuda` does and adds our kernels plus the `native-backend` needed to reach
-them. There is no configuration in which you want both spelled out.
+On the CLI and server, `native-cuda` enables the native backend, the built-in
+CUDA EP, and the reference `ort-cuda` feature. That build can run either backend;
+the run configuration still decides which one executes. Native CUDA loads the
+driver and device libraries at runtime and uses NVRTC for kernels that need
+runtime compilation.
 
-They are deliberately **not merged into one `cuda` feature**. The CUDA wheels are
-built from the same crates with `--features ort-cuda` precisely so that no CUDA
-code is bundled and no CUDA toolkit is required on the wheel builders
-(`.github/workflows/wheels.yml`, `.github/workflows/publish.yml`). Merging would
-force every wheel build to compile our kernels.
+The `ort-cuda` package extra installs the reference runtime dependencies; it
+does not install the nxrt CUDA EP. The Windows and Linux server wheels include
+the reference CUDA feature for explicit ORT use. Native CPU inference does not
+require ORT.
 
-## Checking what you actually built
+## Check what is running
 
-Feature names are a claim; the binary is the evidence. The two differ by ~13 MB
-and by every kernel symbol:
+Use `cargo tree -p nxrt-cli --features native-cuda -i nxrt-ep-cuda` to check the
+built-in provider's dependency path. A dynamically loaded plugin does not appear
+there. At runtime, check the selected backend, device, and placement or fallback
+report. Ask for the same backend and precision when comparing two builds.
 
-```console
-$ strings -a target/release/nxrt | grep -c matmul_nbits_gemv
-129     # native-cuda
-0       # ort-cuda
+## Crate-specific features
+
+`nxrt-cli`, `nxrt-server`, `nxrt-engine`, and `nxrt-bench` expose `native-cuda`
+and `ort-cuda`. For Python, the `cuda` feature does not link the native CUDA EP;
+see the [Python runtime guide](../crates/nxrt-python/README.md) for its explicit
+native plugin interface and optional reference backends.
+
+The `cuda-12060`, `cuda-12080`, `cuda-12090`, and `cuda-13000` features select the
+CUDA API binding set separately from the inference backend. The default CLI and
+server builds use `cuda-13000`. To select another version, use
+`--no-default-features`, add exactly one CUDA version, and restore the backend
+and other features needed by the application.
+
+## Examples
+
+```sh
+# Built-in CUDA EP, with native CPU and reference backends available.
+cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
+
+# Native CPU and optional ORT CUDA, without the built-in nxrt CUDA EP.
+cargo build --locked --release -p nxrt-cli --no-default-features \
+  --features native-backend,cuda-13000,ort-cuda,nxrt-server/metrics --bin nxrt
 ```
 
-`cargo tree -p nxrt-cli -i nxrt-ep-cuda` printing "nothing to
-print" is the other tell.
-
-## Which crates offer a choice
-
-A crate that offers a choice must name the choice. A crate with only one CUDA
-path keeps the plain `cuda` name, because there is nothing there to confuse it
-with.
-
-| Crate | CUDA features |
-| --- | --- |
-| `nxrt-cli` | `ort-cuda`, `native-cuda` |
-| `nxrt-server` | `ort-cuda`, `native-cuda` |
-| `nxrt-engine` | `ort-cuda`, `native-cuda` |
-| `nxrt-bench` | `ort-cuda`, `native-cuda` |
-| `nxrt-genai-capi` | `ort-cuda` only — the C ABI has no native path |
-| `nxrt` (Rust) | `cuda` — ONNX Runtime reference support |
-| `nxrt-python` (`nxrt.genai`) | Default `genai` uses Native CPU; `cuda` enables Native CUDA, `ort-cuda` enables explicit ORT CUDA reference support |
-| `nxrt-ort` | `cuda` — it *is* the ONNX Runtime binding |
-| `nxrt-session`, `nxrt-ep-cuda`, `nxrt-python` | `cuda` — native only, no alternative |
-
-## `native-cuda` implies `native-backend`
-
-Enabling our CUDA EP without `native-backend` compiles the whole EP and then
-cannot reach it, because the native session that dispatches to it is absent. The
-build looks like it should be fast and behaves exactly like `ort-cuda`. Every
-`native-cuda` feature therefore enables `native-backend` itself rather than
-leaving it to the caller.
-
-`native-backend` on its own (without `native-cuda`) remains valid and means the
-native CPU backend.
-
-## CUDA API version
-
-Orthogonal to the above, and unambiguous. Exactly one of `cuda-12060`,
-`cuda-12080`, `cuda-12090`, `cuda-13000` selects the driver API binding set;
-`cuda-13000` is the default. Use `--no-default-features` when overriding. These
-never build-depend on a toolkit — the driver is `dlopen`ed at runtime.
-
-## Common invocations
-
-```bash
-# Measure our kernels.
-cargo build --release -p nxrt-cli --features native-cuda --bin nxrt
-
-# The wheel-compatible path.
-cargo build --release -p nxrt-cli --no-default-features \
-  --features cuda-13000,ort-cuda,nxrt-server/metrics --bin nxrt
-
-# A/B the two providers in one bench binary.
-cargo build --release -p nxrt-bench --features native-cuda,ort-cuda \
-  --bin profile_native
-```
+See [Native CUDA decode](execution/NATIVE_CUDA_DECODE.md) for an example of
+selecting the native device when running a model.

@@ -1,8 +1,8 @@
 # Documentation index
 
-Topic directories, most-used first. Each entry says what the document is
-**authoritative for**, because several of these overlap and the wrong one will
-give you a stale answer.
+Start here to find a current guide or contract. Follow the [archive](archive/README.md)
+for superseded proposals, or the [benchmark index](benchmarks/README.md) for
+dated performance evidence.
 
 ## Start here
 
@@ -11,17 +11,21 @@ give you a stale answer.
 | What the project is and how it is put together | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | What sessions promise about threads, and why | [`architecture/SESSION_CONCURRENCY.md`](architecture/SESSION_CONCURRENCY.md) |
-| Which CUDA feature to build with, and why there are two | [`build-features.md`](build-features.md) |
+| How to choose native CUDA, a plugin, or ORT CUDA | [Build features](build-features.md) |
 | Why memory is arranged the way it is | [`memory/MEMORY_ARCHITECTURE.md`](memory/MEMORY_ARCHITECTURE.md) |
 | The proposed cross-stack memory contracts | [`memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md) |
 
 ## Directories
 
 ### `architecture/`
-Project-level structure and the ORT2 direction: [`DESIGN.md`](architecture/DESIGN.md),
-[`ORT2.md`](architecture/ORT2.md), [`ORT2-IMPL-PLAN.md`](architecture/ORT2-IMPL-PLAN.md),
-[`TRANSITION_PLAN.md`](architecture/TRANSITION_PLAN.md),
-[`CPP_VS_RUST.md`](architecture/CPP_VS_RUST.md), the `onnx-rs` IR
+Project structure: [inference architecture](architecture/DESIGN.md),
+[crate boundaries](architecture/CRATE_BOUNDARIES.md), and
+[control flow across execution providers](architecture/EP_CONTROL_FLOW.md).
+The [ORT 2.0 design notebook](architecture/ORT2.md) describes the original
+runtime design and its later extensions. For the original implementation
+and transition plans, see the [archive](archive/README.md).
+
+IR and graph representation:
 ([`ONNX_RS.md`](architecture/ONNX_RS.md),
 [`ONNX_RS_SPEC_COVERAGE.md`](architecture/ONNX_RS_SPEC_COVERAGE.md),
 [`IR_CONTAINER_REFACTOR.md`](architecture/IR_CONTAINER_REFACTOR.md),
@@ -62,7 +66,7 @@ Supporting investigations: [`KV_INSERTION_DESIGN.md`](memory/KV_INSERTION_DESIGN
 
 ### `execution/`
 Execution providers, kernels, graph capture and placement:
-[`NATIVE_CUDA_DECODE.md`](execution/NATIVE_CUDA_DECODE.md),
+[Native CUDA decode](execution/NATIVE_CUDA_DECODE.md),
 [`CUDA_STRATEGY.md`](execution/CUDA_STRATEGY.md),
 [`CUDA_COVERAGE.md`](execution/CUDA_COVERAGE.md),
 [`CUDA_GRAPH_CAPTURE.md`](execution/CUDA_GRAPH_CAPTURE.md),
@@ -70,7 +74,6 @@ Execution providers, kernels, graph capture and placement:
 [`CUDA_CSA_PHASE_B_PLAN.md`](execution/CUDA_CSA_PHASE_B_PLAN.md),
 [`CUDA_EP_STATUS.md`](execution/CUDA_EP_STATUS.md),
 [`GQA_DECODE_PARALLEL.md`](execution/GQA_DECODE_PARALLEL.md),
-[`design-ep-partial-cuda-graph.md`](execution/design-ep-partial-cuda-graph.md),
 [`HETEROGENEOUS_PLACEMENT.md`](execution/HETEROGENEOUS_PLACEMENT.md),
 [`GRAPH_PARTITION_PERF.md`](execution/GRAPH_PARTITION_PERF.md),
 [`EAGER.md`](execution/EAGER.md),
@@ -160,21 +163,9 @@ Dated benchmark runs, including
 [`2026-08-21-mobius-workflow-conformance.md`](benchmarks/2026-08-21-mobius-workflow-conformance.md),
 plus portability notes and research write-ups.
 
-## Two standing rules
+## Reading evidence
 
-1. **A number without its conditions is not a result.** State the model, the
-   hardware, whether the run was solo, and what was held fixed. Wall-clock on a
-   WDDM consumer GPU has been observed to range 3.9–28 tok/s across *identical*
-   configurations, so a single unqualified figure is not evidence.
-2. **When a document and a measurement disagree, the measurement wins and the
-   document gets fixed in the same change.** `MEMORY_ARCHITECTURE.md` has been
-   wrong at least three times; being the authoritative document does not exempt
-   it from verification.
-
-See [`.github/skills/measurement-discipline/SKILL.md`](../.github/skills/measurement-discipline/SKILL.md)
-for the failure modes behind these rules, and
-[`.github/skills/cuda-perf-measurement/SKILL.md`](../.github/skills/cuda-perf-measurement/SKILL.md)
-for which instrument to reach for on the CUDA backend — including the three
-device-specific traps (nsys hiding CUDA-graph internals, load cost read as
-per-token cost, wall clock that cannot resolve 10%) that have each produced a
-confidently backwards answer here.
+Benchmarks and validation receipts describe a specific model, device, build,
+and revision. Compare results with those conditions in view. When new evidence
+changes a current guide or contract, update that page and keep the original
+dated record alongside it.

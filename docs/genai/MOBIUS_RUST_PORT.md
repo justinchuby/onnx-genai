@@ -1,7 +1,10 @@
 # Rust Mobius: direct GGUF compilation
 
-Status: implementation in progress. This document defines the requested end state;
-it does not assert that the existing importer already provides it.
+Direct GGUF import now builds and executes a model in memory. This page
+describes the import boundary and records the original migration milestones.
+For usage and the profiles that have been validated, see
+[bare GGUF import](../BARE_GGUF_IMPORT.md) and the
+[architecture coverage inventory](MOBIUS_ARCHITECTURE_COVERAGE.md).
 
 ## Product contract
 
@@ -14,10 +17,11 @@ The current port prioritizes architectures and companion components represented
 by GGUF, including mmproj integration; additional input frontends can reuse the
 same builders without duplicating model topology.
 
-The previous importer rendered a dense decoder recipe and published generated
-ONNX and metadata into a disk cache. The direct path replaces that publication
-with a sealed in-memory graph/source product. One dense profile is a milestone;
-the full architecture and companion-component port remains open.
+The previous importer rendered a dense decoder recipe and wrote ONNX and
+metadata into a disk cache. The direct path prepares the graph and its retained
+weight sources in memory. Coverage is tracked per architecture and companion
+profile, so an imported graph and a validated inference workload are recorded
+separately.
 
 ## Boundaries
 
@@ -39,7 +43,7 @@ the full architecture and companion-component port remains open.
   capability error; no implicit Python/ORT fallback, lossy conversion, or dense
   whole-model materialization.
 
-## Implementation order
+## Original migration milestones
 
 1. Establish the independent crate and typed conversion contracts. Move reusable
    conversion logic out of the ORT facade with all callers updated; do not leave

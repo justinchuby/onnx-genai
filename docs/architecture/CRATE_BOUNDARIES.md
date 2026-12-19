@@ -93,6 +93,7 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 | IR, Loader, Shape inference, Optimizer, Quantization | Representation, file loading, inference and rewriting have distinct consumers and dependencies. |
 | `onnx-std`, `onnx-std-python`, `onnx-model-package` | Model tooling, Python serialization and package resolution are independent entry points. |
 | Session and Eager | Graph execution and explicit single-operation dispatch have different APIs. |
+| Cost model and Session | `nxrt-cost-model` describes measured rates and calibration. Native Session can feed a caller-supplied cost model into its explicit placement planner; ordinary provider ordering does not require calibration. |
 | CPU and CUDA EPs | Hardware/build boundaries; portable CPU execution remains independent of CUDA. |
 | EP API, ORT plugin adapter, CPU/CUDA plugin exports, native plugin ABI/adapters | Capability contracts and independently loadable deployment artifacts serve different consumers. |
 | Memory planner, memory API, governor, virtual memory, CUDA memory, memory ABI/host | Activation layout, mechanisms, policy, backing implementations and dynamic ABI are separate concerns. Do not merge them into a universal resource context. |
@@ -118,8 +119,6 @@ type identities and packaged source evidence must remain inspectable.
   workspace dependency. CPU kernels currently use their own lightweight ISA or
   topology detection. Keeping the library does not mean it controls dispatch;
   adding it to the CPU EP would add CMake/bindgen/submodule build requirements.
-- `nxrt-cost-model` implements explicit measured-rate models, calibration
-  and serialization, but is not currently consumed by Session/EP placement.
 - `nxrt-comm` provides a communicator abstraction, in-process oracle and
   ordering/ownership conformance. This is not evidence that distributed model
   execution is integrated.

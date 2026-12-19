@@ -1,12 +1,17 @@
 # Partial CUDA-Graph Capture within EP Subgraph Claiming
 
+> **Archived proposal.** This records the original design and measurement
+> that motivated partial capture. See the [CUDA graph capture guide](../../execution/CUDA_GRAPH_CAPTURE.md)
+> and [EP claim diagnostics](../../execution/EP_CLAIM_DIAGNOSTICS.md) for the
+> current execution and reporting model.
+
 **Author:** Keaton (architecture) — via Copilot
 **Date:** 2026-07-22
 **Status:** Design (no implementation)
 **Scope:** pure-Rust CUDA EP (`nxrt-ep-cuda`) + session executor (`nxrt-session`)
-**Related:** [`RULES.md` §2 / §2.1](../../RULES.md), [`docs/execution/CUDA_GRAPH_CAPTURE.md`](CUDA_GRAPH_CAPTURE.md),
-[`docs/execution/EP_CLAIM_DIAGNOSTICS.md`](EP_CLAIM_DIAGNOSTICS.md), [`docs/execution/NATIVE_CUDA_DECODE.md`](NATIVE_CUDA_DECODE.md),
-[`docs/architecture/ORT2.md` §15.1 / §55.6](../architecture/ORT2.md)
+**Related:** [repository rules](../../../RULES.md),
+[original native CUDA decode proposal](NATIVE_CUDA_DECODE.md),
+[`docs/architecture/ORT2.md` §15.1 / §55.6](../../architecture/ORT2.md)
 
 ---
 
@@ -447,7 +452,7 @@ gate — worst case it degrades to the exact eager path already shipping.
 - The partition/policy types (`CaptureRegion`, seam kinds, path-kind enum) are pure
   Rust with no CUDA dependency and live behind the same feature gating as the rest of
   the CUDA EP. On targets without CUDA (notably **Windows arm64**, which has no CUDA —
-  see [`docs/architecture/CROSS_PLATFORM.md`](../architecture/CROSS_PLATFORM.md)), the CUDA EP is not compiled and
+  see [`docs/architecture/CROSS_PLATFORM.md`](../../architecture/CROSS_PLATFORM.md)), the CUDA EP is not compiled and
   the design contributes **no** new code to the non-CUDA build. The session executor's
   device-graph lifecycle already no-ops through the EP trait's default
   `Err("... not supported")` implementations for non-graph EPs, so the CPU/eager path

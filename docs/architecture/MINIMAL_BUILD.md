@@ -13,16 +13,13 @@ deployable binary, especially for CPU and edge deployments where binary size is
 a product metric. CUDA should use the same selection model later.
 
 This is compile-time selection, not a change to ONNX semantics or execution
-provider placement. Binary size becomes a tracked metric alongside the runtime
-metrics in [DESIGN §33.6](DESIGN.md#336-tracking-metrics), but optimization is
-explicitly deferred: this document records the design and implementation
-sequence.
+provider placement. Binary size is a separate deployment metric; this document
+records the design and implementation sequence for operator selection.
 
 ## 2. Current state
 
-- [DESIGN §25.4](DESIGN.md#254-feature-flags-compile-time-selection) describes
-  coarse Cargo features for KV-cache implementations, constraint engines,
-  samplers, and model formats. It does **not** define per-operator selection.
+- [Build features](../build-features.md) select broad capabilities such as the
+  execution backend. Per-operator selection is a separate mechanism.
 - The native CPU EP declares its kernel modules and builds one
   [`OpRegistry`](../../crates/nxrt-ep-cpu/src/kernels/mod.rs) in
   `build_cpu_registry()`. It currently covers approximately 113 operators (112
@@ -37,7 +34,7 @@ sequence.
   `(domain, op_type, opset)` schemas; the
   [checker](../../crates/onnx-std/src/check/mod.rs) walks models and its schema rule
   recursively walks graph nodes and subgraphs
-  ([`check_graph_schemas`](../../crates/onnx-std/src/check/rules.rs)); and
+  ([schema and type rules](../../crates/onnx-std/src/check/rules/schema_types.rs)); and
   [`shape::infer_shapes`](../../crates/onnx-std/src/shape.rs) validates/informs the
   graph pipeline. A required-op collector is therefore a small addition, not a
   new model parser.
@@ -233,8 +230,8 @@ Keep tracking lightweight and reproducible:
 | CPU `full` default | TBD | TBD | TBD | Not measured |
 | CPU minimal fixture | TBD | TBD | TBD | Not measured |
 
-This extends [DESIGN §33.6](DESIGN.md#336-tracking-metrics) from ORT deployment
-size to native-EP full-versus-minimal artifacts.
+Compare the two native artifacts from the same commit, toolchain, and build
+profile so the size difference reflects operator selection.
 
 ## 7. Developer experience and maintainability
 
