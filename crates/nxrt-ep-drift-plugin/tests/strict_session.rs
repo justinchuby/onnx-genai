@@ -19262,6 +19262,49 @@ fn strict_scalar_shape_replay() -> anyhow::Result<()> {
 }
 
 #[test]
+#[ignore = "requires a Drift backend with subgroup support and built plugin libraries"]
+fn strict_symbolic_transposed_rhs_matmul() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+    let shape = |m, n| vec![batch, Dim::Static(m), Dim::Static(n)];
+    let dtype = DataType::Float32;
+    let left = graph.create_named_value("left", dtype, shape(1, 3));
+    let right = graph.create_named_value("right", dtype, shape(2, 3));
+    let transposed = graph.create_value(dtype, shape(3, 2));
+    let output = graph.create_named_value("output", dtype, shape(1, 2));
+    graph.set_inputs(vec![left, right]);
+    graph.set_outputs(vec![output]);
+    let mut transpose = Node::new(NodeId(0), "Transpose", vec![Some(right)], vec![transposed]);
+    transpose
+        .attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    graph.insert_node(transpose);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(left), Some(transposed)],
+        vec![output],
+    ));
+
+    let mut session = strict_test_builder()?(graph)?;
+    let nodes = session.graph().nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes.values().next().unwrap().op_type, "NativePluginFused");
+    let left_values = [1., 2., 3., 4., 5., 6.];
+    let right_values = [1., 2., 3., 4., 5., 6., 6., 5., 4., 3., 2., 1.];
+    let expected = [14., 32., 73., 28.];
+    for batch in [1, 2] {
+        let left = Tensor::from_f32(&[batch, 1, 3], &left_values[..batch * 3])?;
+        let right = Tensor::from_f32(&[batch, 2, 3], &right_values[..batch * 6])?;
+        let actual = session.run(&[("left", &left), ("right", &right)])?;
+        assert_eq!(actual[0].shape, [batch, 1, 2]);
+        assert_eq!(actual[0].to_vec_f32(), expected[..batch * 2]);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_matrix_admission() -> anyhow::Result<()> {
     let build = strict_test_builder()?;

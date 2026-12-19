@@ -162,6 +162,11 @@ jobs:
               strict_projection_accounting --exact --ignored \
               | tee "drift-artifacts/projection-accounting-$mode.log"
             grep -F '1 passed; 0 failed' "drift-artifacts/projection-accounting-$mode.log"
+            NXRT_DRIFT_COMPILE_PARTITION="$mode" cargo test --locked --release \
+              -p nxrt-ep-drift-plugin --test strict_session -- \
+              strict_symbolic_transposed_rhs_matmul --exact --ignored \
+              | tee "drift-artifacts/transposed-rhs-$mode.log"
+            grep -F '1 passed; 0 failed' "drift-artifacts/transposed-rhs-$mode.log"
           done
           cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- \
             metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv --ignored \

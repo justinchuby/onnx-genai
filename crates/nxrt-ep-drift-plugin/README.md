@@ -39,6 +39,11 @@ its packed bank and routes fit the GPU layout, and the backend supports
 host-visible buffers and thread transfer. A larger source graph does not
 become a whole-graph candidate just because it contains this pair.
 
+On backends with subgroup support, Drift can fold a private trailing-axis
+`Transpose` on the right operand of FP32 `MatMul` into its internal
+`pkg.nxrt._private.drift::FusedMatMul`. It leaves shared transposes and packed
+projection candidates intact; direct `com.microsoft::FusedMatMul` ingress is unchanged.
+
 Standard ONNX `Add` accepts FP16 and BF16 operands with matching dtypes
 and checked broadcasting. Arithmetic is performed in FP32, then rounded to
 the original dtype at each `Add` output in both partition and per-node

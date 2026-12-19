@@ -727,19 +727,17 @@ impl ParallelPackedMatMulFusion {
                 };
                 (members, packed.inputs().to_vec(), width, depth, dtype)
             } else {
-                let Some(proposal) = crate::transpose_matmul::recognize(graph, source) else {
+                let Some(matched) = crate::transpose_matmul::recognize(graph, source) else {
                     continue;
                 };
-                let [Some(activation), Some(weight)] = proposal.replacement.inputs() else {
-                    continue;
-                };
+                let (activation, weight) = (matched.left, matched.right);
                 let Some([Dim::Static(width), Dim::Static(depth)]) =
-                    graph.value(*weight).tensor_shape().map(Vec::as_slice)
+                    graph.value(weight).tensor_shape().map(Vec::as_slice)
                 else {
                     continue;
                 };
                 if graph
-                    .value(*activation)
+                    .value(activation)
                     .tensor_shape()
                     .and_then(|shape| shape.last())
                     != Some(&Dim::Static(*depth))
@@ -747,8 +745,8 @@ impl ParallelPackedMatMulFusion {
                     continue;
                 }
                 (
-                    vec![proposal.source_nodes[0]],
-                    proposal.replacement.inputs().to_vec(),
+                    vec![matched.transpose],
+                    vec![Some(activation), Some(weight)],
                     *width,
                     *depth,
                     DataType::Float32,
@@ -1015,6 +1013,85 @@ mod tests {
             vec![output],
         ));
         graph
+    }
+
+    #[test]
+    fn parallel_projection_keeps_the_transpose_that_supplies_its_activation() {
+        use nxrt_ir::static_shape;
+        let mut graph = projection(None, false);
+        let [activation, packed] = graph.inputs().try_into().unwrap();
+        let packed_output = graph.outputs()[0];
+        let square = static_shape([32, 32]);
+        let dense = graph.create_named_value("dense", DataType::Float32, square.clone());
+        graph.set_inputs(vec![dense, packed]);
+        graph.value_mut(activation).set_shape(square.clone());
+        graph
+            .value_mut(packed_output)
+            .set_shape(static_shape([32, 2]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(dense)],
+            vec![activation],
+        ));
+        let output = graph.create_named_value("dense_y", DataType::Float32, square);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(activation), Some(activation)],
+            vec![output],
+        ));
+        graph.validate().unwrap();
+
+        // Both siblings read the transpose. Removing it would leave the
+        // parallel projection with an input whose producer no longer exists.
+        let pass = ParallelPackedMatMulFusion::selecting(|_| true);
+        assert!(pass.closed_replacements(&graph).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parallel_projection_pairs_packed_and_dense_transposed_weights() {
+        use nxrt_ir::static_shape;
+        let mut graph = projection(None, false);
+        let [activation, packed] = graph.inputs().try_into().unwrap();
+        let packed_output = graph.outputs()[0];
+
+        let dense = graph.create_named_value("dense", DataType::Float32, static_shape([3, 32]));
+        graph.add_input(dense);
+        let transposed = graph.create_value(DataType::Float32, static_shape([32, 3]));
+        let output = graph.create_named_value("dense_y", DataType::Float32, static_shape([1, 3]));
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(dense)],
+            vec![transposed],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(activation), Some(transposed)],
+            vec![output],
+        ));
+
+        let pass = ParallelPackedMatMulFusion::selecting(|_| true);
+        let proposals = pass.closed_replacements(&graph).unwrap();
+        let [proposal] = proposals.as_slice() else {
+            panic!("expected one mixed packed/dense projection");
+        };
+        assert_eq!(proposal.source_nodes.len(), 5);
+        let fused = &proposal.replacement;
+        assert_eq!(
+            fused.inputs(),
+            [Some(activation), Some(packed), Some(dense)]
+        );
+        assert_eq!(fused.outputs(), [Some(packed_output), Some(output)]);
+        let metadata = packed_matmul::parallel_metadata(fused).unwrap();
+        assert_eq!(metadata.output_widths().collect::<Vec<_>>(), [2, 3]);
+
+        graph.add_output(transposed);
+        assert!(pass.closed_replacements(&graph).unwrap().is_empty());
     }
 
     #[test]
