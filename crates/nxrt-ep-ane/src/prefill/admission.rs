@@ -28,7 +28,7 @@ impl Profile {
 /// Within an interval of equal launch counts, minimize executed rows,
 /// breaking ties toward smaller surfaces. Widths are in aligned groups.
 fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> usize {
-    if first == last || full_tiles == 0 {
+    if first == last {
         return first;
     }
     // Each descending procedure slot grows monotonically with the cap.
@@ -92,8 +92,8 @@ impl Profile {
             .unwrap_or(self.tile_rows))
     }
 
-    /// Return aligned prefill widths that trade fewer launches against less
-    /// padding. The caller re-estimates graph offers at each width before
+    /// Use the exact prompt length for a single launch and aligned widths
+    /// for multiple launches. The caller re-estimates graph offers before
     /// choosing which placements to measure under its residency budget.
     /// Keep distinct launch counts until at least `probes` alternatives
     /// dominate every remaining schedule in both dispatches and padding.
@@ -127,11 +127,17 @@ impl Profile {
         let floor = groups * TILE_GROUP;
         while last > 0 {
             let full_tiles = (groups - 1) / last;
-            if full_tiles + 1 >= launches && padded <= floor {
+            if full_tiles > 0 && full_tiles + 1 >= launches && padded <= floor {
                 break;
             }
             let first = (groups - 1) / (full_tiles + 1) + 1;
-            let tile = best_width(groups, first, last, full_tiles) * TILE_GROUP;
+            // A single launch needs no tail procedure. Its full width can
+            // match the prompt exactly. Admission checks dense output layouts.
+            let tile = if full_tiles == 0 {
+                rows
+            } else {
+                best_width(groups, first, last, full_tiles) * TILE_GROUP
+            };
             let executed = executed_rows(rows, tile, false);
             if (full_tiles + 1 < launches || executed < padded)
                 && (best.len() < probes.get() || best.peek().is_some_and(|&worst| executed < worst))
@@ -141,7 +147,7 @@ impl Profile {
                 if best.len() > probes.get() {
                     best.pop();
                 }
-                if best.len() == probes.get() && best.peek() == Some(&floor) {
+                if best.len() == probes.get() && best.peek().is_some_and(|&worst| worst <= floor) {
                     break;
                 }
             }
@@ -318,8 +324,10 @@ mod tests {
             p.prefill_tile_candidates(nz(449), nz(256), nz(1))?,
             [nz(160), nz(256)]
         );
+        // Even if the baseline already fits, its tail may be padded.
+        assert_eq!(p.prefill_tile_candidates(nz(84), nz(256), nz(1))?, [nz(84)]);
         assert!(
-            p.prefill_tile_candidates(nz(84), nz(256), nz(1))?
+            p.prefill_tile_candidates(nz(96), nz(256), nz(1))?
                 .is_empty()
         );
         assert!(p.prefill_tile_candidates(nz(84), nz(255), nz(1)).is_err());
@@ -333,7 +341,7 @@ mod tests {
         p.tile_rows = nz(128);
         assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(128));
         p.min_rows = nz(2);
-        assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(160));
+        assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(150));
         // Two launches at 256 would process 512 rows. Three at 160
         // cover the same 480 rows as four launches at the baseline.
         assert_eq!(p.preferred_prefill_tile(nz(449), nz(256))?, nz(160));
@@ -349,6 +357,7 @@ mod tests {
                 for cap in [96, 192, 288, 480] {
                     let expected = (TILE_GROUP..=cap)
                         .step_by(TILE_GROUP)
+                        .map(|tile| tile.min(rows))
                         .filter(|&tile| {
                             let (n, padded) = cost(tile);
                             n <= calls && padded <= work && (n, padded) != (calls, work)
@@ -367,14 +376,14 @@ mod tests {
     }
 
     #[test]
-    fn tile_shortlist_keeps_alternative_launch_counts_with_equal_padding() -> Result<()> {
+    fn tile_shortlist_keeps_exact_and_aligned_launch_options() -> Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut p = super::super::tests::profile();
         p.min_rows = nz(2);
         let widths = |k| p.prefill_tile_candidates(nz(460), nz(480), nz(k));
-        assert_eq!(widths(1)?, [nz(480)]);
-        assert_eq!(widths(2)?, [nz(288), nz(480)]);
-        assert_eq!(widths(usize::MAX)?, [nz(160), nz(288), nz(480)]);
+        assert_eq!(widths(1)?, [nz(460)]);
+        assert_eq!(widths(2)?, [nz(288), nz(460)]);
+        assert_eq!(widths(usize::MAX)?, [nz(160), nz(288), nz(460)]);
         Ok(())
     }
 
@@ -393,7 +402,10 @@ mod tests {
                         };
                         let baseline = cost(p.tile_rows.get());
                         let mut all = std::collections::BTreeMap::new();
-                        for tile in (TILE_GROUP..=cap).step_by(TILE_GROUP) {
+                        for tile in (TILE_GROUP..=cap)
+                            .step_by(TILE_GROUP)
+                            .map(|tile| tile.min(rows))
+                        {
                             let best = all.entry(rows.div_ceil(tile)).or_insert(baseline);
                             *best = (*best).min(cost(tile));
                         }
@@ -430,7 +442,7 @@ mod tests {
         // The wider cap can still eliminate a launch.
         assert_eq!(
             p.prefill_tile_candidates(nz(247), nz(256), nz(1))?,
-            [nz(256)]
+            [nz(247)]
         );
         Ok(())
     }
@@ -473,7 +485,7 @@ mod tests {
                         .fold(baseline, f64::min);
                     let exhaustive = (TILE_GROUP..=cap)
                         .step_by(TILE_GROUP)
-                        .map(cost)
+                        .map(|tile| cost(tile.min(rows)))
                         .fold(baseline, f64::min);
                     assert_eq!(best, exhaustive, "rows={rows}, cap={cap}, bytes={bytes}");
                 }

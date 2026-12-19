@@ -3468,7 +3468,7 @@ mod tests {
             }
             probes.propose(&whole, &inputs)
         };
-        for (tokens, expected) in [(150, 160), (84, 128)] {
+        for (tokens, expected) in [(150, 150), (84, 84), (96, 128)] {
             let plans = propose(tokens)?;
             assert_eq!(plans.len(), 2);
             assert_eq!(plans[1].staged, [1]);

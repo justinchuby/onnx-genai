@@ -195,12 +195,16 @@ before opening the split. It only replaces the baseline when neither
 launch count nor padded work increases and at least one decreases.
 It prefers fewer launches and keeps the same width for all variants
 of the split. For example, 150 tokens at a baseline of 128 rows can use
-one 160-row launch instead of two launches totaling 160 rows. Inspect
+one 150-row launch instead of two launches totaling 160 rows. Inspect
 `tile_choice_model` for the decision. Admission and replay still apply,
 but the baseline width is not separately measured in this mode.
 
-The ANE provider finds aligned widths that trade fewer launches against
-less padding, preferring smaller widths on ties. For example, a 480-token
+When the prompt fits under the cap, the provider considers its exact
+length for a single launch. This width is fixed for the calibrated plan.
+A new width can incur cold compilation cost. Admission still requires
+each selected projection to fit a dense output surface at that width.
+For multiple launches the provider searches multiples of 32 and prefers
+smaller widths on ties. For example, a 480-token
 prompt takes two launches at both 256 and 288 rows. The former executes
 256 + 256 rows and the latter executes 288 + 192. The configured baseline
 remains eligible even above the cap.
@@ -215,8 +219,9 @@ on ties. Each shortlisted width gets a new session, fresh admission,
 workload measurement and prediction checks.
 
 For example, 460 tokens with a 128-row baseline, a 480-row cap and
-three probes can try 480, 288 and 160 rows. All three execute 480 rows,
-in one, two and three launches respectively. The provider keeps one
+three probes can try 460, 288 and 160 rows. The first executes 460 rows
+in one launch. The others execute 480 rows in two and three launches
+respectively. The provider keeps one
 minimum-padding width per launch count and skips a width when enough
 alternatives already cover the prompt with fewer launches and no more
 padding. Calibration selects by measured workload cost. The exported
