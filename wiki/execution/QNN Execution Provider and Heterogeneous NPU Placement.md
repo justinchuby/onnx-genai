@@ -89,6 +89,7 @@ flowchart TB
 `crates/nxrt-ep-qnn/src/lowering/` 明确拒绝依赖 `com.microsoft::MatMulNBits` 或 `com.microsoft::GroupQueryAttention`，完全以标准 ONNX opset 21–29 算子作为输入契约，在 EP 内部降级至 `qti.aisw` 算子包:
 
 - **QDQ 与 LPBQ 融合（`lowering/qdq_fusion.rs`）**:识别标准 `DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul` 及其全 QDQ `uint16` 残差路径。在符合条件的 HTP 配置下会尝试映射为 QNN 低比特块量化（LPBQ，`QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION`）并通过 `backendValidateOpConfig` 校验；当后端或配置不支持 LPBQ 时，会回退到其他支持的量化编码或显式反量化路径。
+- **运行时 A16/W8 权重**:对逐张量全 QDQ，若 `[N,K]` 有符号 INT8 权重是无初始化值的图输入，且 `DQ -> Transpose(perm=[1,0]) -> MatMul -> Q` 的转置结果和浮点乘积均不对外可见，则可用一个经过后端校验的 `qti.aisw::MatMul(transpose_in1=true)`。权重保留为 `APP_WRITE` 输入，不做主机转置或静态缓存；此路径不启用运行时 INT4。
 - **HTP 的有符号分块权重与 FP16 运算**:仅在显式选择 `HtpPrecision::Float16` 时，对图中已声明为 FP16 的静态 MatMul 尝试 `BW_FLOAT_BLOCK`。输入和输出须已有逐张量 INT16/UINT16 QDQ、FP16 scale 和有限的 FP16 反量化范围。权重必须沿收缩轴 K 整块量化，保留每个 INT8 或 INT4 系数、分块 scale 和 `offset = -zero_point`。INT4 优先使用通过验证的精确 LPBQ；否则按 ONNX 的低半字节优先顺序解包到有符号字节，不重新量化。HTP 将激活反量化后执行 FP16 MatMul，再按图中原有编码量化输出；不是 W4A16 或 W8A16 整数运算。只有 QAIRT 校验通过才使用该路径；默认精度、Adreno 和未通过验证时的回退路径不变。
 - **Attention 与多模态降级（`lowering/attention.rs`、`lowering/multimodal.rs`）**:将标准 opset 23–29 `Attention` 与多模态视觉/音频子图分解为 QNN HTP/GPU 原生算子微计划（`LoweredTensor::OnnxValue` / `Internal` / `StaticConstant`）。
 - **标量广播**:对于输出不是标量的逐元素运算，QNN 可将不可覆盖的标量常量绑定为单元素向量。ONNX 图中的原始形状和其他消费者不变。
