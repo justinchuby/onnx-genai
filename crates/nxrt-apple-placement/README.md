@@ -88,6 +88,17 @@ Explicit layer cuts and guards keep their own candidate slots. Use the
 default exhaustive mode for weighted guard prompts or to test multiple
 full splits together. A shortlist can miss a faster combination.
 
+Set `drift_search.split_retries` to a positive count to retry a shortlisted
+split when its own predictions differ from whole Drift. Reserve that many
+extra candidates per split variant, including proposed tiles. For example,
+one whole reference and one split with two retries need `max_candidates=4`,
+or 7 with an additional tile. Each retry targets half the funded region
+count, preferring the nearest boundary between distinct estimated net
+savings. Admission runs again under the same byte budget. Inspect
+`recovery.region_limit` and `recovery.attempt` in the calibration log.
+Fewer regions do not guarantee agreement. Every retry must pass the same
+checks, and the search stops retrying at one funded region or fewer.
+
 To probe one additional tile width per shortlisted split variant, set
 `plan["models"][0]["ane_tile_search_max"] = 256` and increase
 `max_candidates` by one per such variant. Use a positive multiple of 32

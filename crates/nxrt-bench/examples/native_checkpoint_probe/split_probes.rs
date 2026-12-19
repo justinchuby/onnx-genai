@@ -34,6 +34,10 @@ pub(super) fn reserve(
     plans: &[Placement],
 ) -> anyhow::Result<usize> {
     let Some(limit) = search.split_probes else {
+        ensure!(
+            search.split_retries.is_none(),
+            "split_retries requires split_probes. Set a shortlist size or omit split_retries"
+        );
         return Ok(0);
     };
     ensure!(
@@ -71,7 +75,44 @@ pub(super) fn reserve(
     Ok(sizes
         .into_iter()
         .take(limit.get())
-        .fold(0, usize::saturating_add))
+        .fold(0, usize::saturating_add)
+        .saturating_mul(
+            search
+                .split_retries
+                .map_or(0, NonZeroUsize::get)
+                .saturating_add(1),
+        ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Recovery {
+    pub(super) region_limit: NonZeroUsize,
+    attempt: usize,
+}
+
+pub(super) fn retry(
+    config: &Config,
+    placement: &Placement,
+    model: usize,
+    region_limit: Option<NonZeroUsize>,
+) -> Option<Placement> {
+    let limit = config.drift_search.as_ref()?.split_retries?;
+    let previous = placement.recovery.map_or(0, |r| r.attempt);
+    if previous >= limit.get()
+        || placement.decode_only != [model]
+        || placement.whole.len() + 1 != config.models.len()
+        || placement.decode_guard.is_some()
+        || !placement.cuts.is_empty()
+        || !placement.prefill_only.is_empty()
+    {
+        return None;
+    }
+    let mut candidate = placement.clone();
+    candidate.recovery = Some(Recovery {
+        region_limit: region_limit?,
+        attempt: previous + 1,
+    });
+    Some(candidate)
 }
 
 pub(super) fn tile_candidate(
@@ -83,7 +124,8 @@ pub(super) fn tile_candidate(
     let &[i] = placement.decode_only.as_slice() else {
         return Ok(None);
     };
-    if placement.decode_guard.is_some()
+    if placement.recovery.is_some()
+        || placement.decode_guard.is_some()
         || !placement.tile_rows.is_empty()
         || !placement.cuts.is_empty()
     {
