@@ -8,6 +8,8 @@ mod guard_cuts;
 #[cfg(feature = "ane")]
 #[path = "guard_prompts.rs"]
 mod guard_prompts;
+#[path = "split_probes.rs"]
+mod split_probes;
 #[cfg(feature = "ane")]
 #[path = "weighted_prompts.rs"]
 mod weighted_prompts;
@@ -57,6 +59,8 @@ struct DriftSearch {
     max_validation_candidates: Option<NonZeroUsize>,
     #[serde(default)]
     include_split: bool,
+    /// Probe this many single-owner splits after measuring the whole fleet.
+    split_probes: Option<NonZeroUsize>,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
     #[serde(default)]
     require_drift_decode: bool,
@@ -379,9 +383,9 @@ impl Config {
                 if plans[i].whole.len() + plans[i].decode_only.len() < search.max_sessions.get() {
                     // In constrained searches the whole route replaces Host
                     // in place. Never build the discarded Host combinations.
-                    let split = search.include_split
-                        && !self.models[model].dynamic_attention
-                        && self.models[model].decode_steps > 0;
+                    let split = search.split_probes.is_none()
+                        && search.include_split
+                        && self.models[model].supports_split();
                     let extra = usize::from(!search.require_drift_decode) + usize::from(split);
                     ensure!(
                         plans.len() + extra <= search.max_candidates.get(),
@@ -488,6 +492,60 @@ impl Config {
                 }
             }
         }
+        self.expand_variants(search, &mut plans)?;
+        let reserved = split_probes::reserve(self, search, &plans)?;
+        ensure!(
+            reserved <= search.max_candidates.get() - plans.len(),
+            "split_probes needs up to {reserved} additional placements beyond {} explicit candidates. Reduce probes or variants, or increase max_candidates={}",
+            plans.len(),
+            search.max_candidates
+        );
+        #[cfg(feature = "ane")]
+        if search.combine_guard_cuts {
+            ensure!(
+                search
+                    .decode_guard
+                    .and_then(|i| self.models.get(i))
+                    .is_some_and(|m| m.guard_prompt_weights.is_some())
+                    && plans.len() + reserved < search.max_candidates.get(),
+                "combine_guard_cuts requires weighted decode_guard and one spare candidate. Set guard_prompt_weights and increase max_candidates"
+            );
+        }
+        #[cfg(feature = "ane")]
+        if let Some(probes) = search.guard_cut_probes {
+            let i = search.decode_guard.context(
+                "guard_cut_probes requires decode_guard. Choose the follower model to calibrate",
+            )?;
+            let variants = plans
+                .iter()
+                .filter(|p| p.decode_guard == Some(i) && p.cut(i).is_none())
+                .count();
+            ensure!(
+                probes
+                    .get()
+                    .checked_mul(variants)
+                    .and_then(|n| n.checked_add(usize::from(search.combine_guard_cuts)))
+                    .and_then(|extra| (plans.len() + reserved).checked_add(extra))
+                    .is_some_and(|total| total <= search.max_candidates.get()),
+                "guard_cut_probes={probes} for {variants} guard variants plus {} explicit or reserved placements exceeds max_candidates={}. Reduce probes or raise the search limit",
+                plans.len() + reserved,
+                search.max_candidates
+            );
+        }
+        if search.whole_reference {
+            let index=plans.iter().position(|p|p.whole.len()==self.models.len()).context(
+                "whole_reference requires all models eligible and enough max_sessions for whole Drift"
+            )?;
+            plans[..=index].rotate_right(1);
+        }
+        Ok(plans)
+    }
+
+    fn expand_variants(
+        &self,
+        search: &DriftSearch,
+        plans: &mut Vec<Placement>,
+    ) -> anyhow::Result<()> {
         // Independent alternatives form a bounded Cartesian product. A
         // whole Drift session uses neither ANE constants nor input surfaces.
         for (enabled, option, eligible, push) in [
@@ -555,45 +613,7 @@ impl Config {
                 }
             }
         }
-        #[cfg(feature = "ane")]
-        if search.combine_guard_cuts {
-            ensure!(
-                search
-                    .decode_guard
-                    .and_then(|i| self.models.get(i))
-                    .is_some_and(|m| m.guard_prompt_weights.is_some())
-                    && plans.len() < search.max_candidates.get(),
-                "combine_guard_cuts requires weighted decode_guard and one spare candidate. Set guard_prompt_weights and increase max_candidates"
-            );
-        }
-        #[cfg(feature = "ane")]
-        if let Some(probes) = search.guard_cut_probes {
-            let i = search.decode_guard.context(
-                "guard_cut_probes requires decode_guard. Choose the follower model to calibrate",
-            )?;
-            let variants = plans
-                .iter()
-                .filter(|p| p.decode_guard == Some(i) && p.cut(i).is_none())
-                .count();
-            ensure!(
-                probes
-                    .get()
-                    .checked_mul(variants)
-                    .and_then(|n| n.checked_add(usize::from(search.combine_guard_cuts)))
-                    .and_then(|extra| plans.len().checked_add(extra))
-                    .is_some_and(|total| total <= search.max_candidates.get()),
-                "guard_cut_probes={probes} for {variants} guard variants plus {} explicit placements exceeds max_candidates={}. Reduce probes or raise the search limit",
-                plans.len(),
-                search.max_candidates
-            );
-        }
-        if search.whole_reference {
-            let index=plans.iter().position(|p|p.whole.len()==self.models.len()).context(
-                "whole_reference requires all models eligible and enough max_sessions for whole Drift"
-            )?;
-            plans[..=index].rotate_right(1);
-        }
-        Ok(plans)
+        Ok(())
     }
 
     fn for_candidate(&self, placement: &Placement) -> std::borrow::Cow<'_, Self> {
@@ -686,6 +706,10 @@ fn default_tile_rows() -> NonZeroUsize {
 }
 
 impl Model {
+    fn supports_split(&self) -> bool {
+        !self.dynamic_attention && self.decode_steps > 0
+    }
+
     fn profile(&self, decode: bool) -> nxrt_ep_ane::prefill::Profile {
         nxrt_ep_ane::prefill::Profile {
             tile_rows: self.ane_tile_rows,
@@ -1781,6 +1805,7 @@ fn measure(
     reference: &mut Vec<Vec<u32>>,
     case: PromptCase,
     basis: SetupBasis,
+    mut probes: Option<&mut split_probes::Samples>,
 ) -> anyhow::Result<(Option<Score>, SetupCharge)> {
     let (_, cold) = trial_case(workers, Schedule::Serial, "warmup", 0, reference, case)?;
     let charge = if case.extra.is_none()
@@ -1810,6 +1835,9 @@ fn measure(
             let (wall, requests) =
                 trial_case(workers, schedules[i], "calibration", round, reference, case)?;
             samples[i].record(config, wall, &requests)?;
+            if let Some(samples) = probes.as_deref_mut() {
+                samples.record(i, &requests);
+            }
         }
     }
     let (medians, eligible): (Vec<_>, Vec<_>) = schedules
@@ -2038,6 +2066,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     rejection = "no_feasible_prompt_mix";
                     return Ok(result.0);
                 }
+                let mut probes = split_probes::Samples::new(&config, &drift);
                 let (score, charge) = measure(
                     &config,
                     workers,
@@ -2045,7 +2074,11 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     &mut reference,
                     PromptCase::default(),
                     SetupBasis::for_placement(&drift, primary_setup_ms),
+                    probes.as_mut(),
                 )?;
+                if let Some(probes) = probes {
+                    pending.extend(probes.propose(&config, &drift)?);
+                }
                 if drift.whole.len() == config.models.len() {
                     primary_setup_ms = charge.total_ms;
                 }
@@ -2859,6 +2892,73 @@ mod tests {
     }
 
     #[test]
+    fn split_probes_rank_warm_work_and_reserve_the_largest_variant_bundle() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1),model(1),model(1),model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1,2,3], "max_sessions":4,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_probes":1, "max_candidates":2,
+                "arrival_mix":[{"schedule":"Concurrent","weight":4},{"schedule":"Isolated","weight":1}]
+            }
+        }))?;
+        config.models[2].dynamic_attention = true;
+        config.models[3].decode_steps = 0;
+        let whole = config.placements()?;
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].whole, [0, 1, 2, 3]);
+        config.models[1]
+            .ane_tile_candidates
+            .push(NonZeroUsize::new(64).unwrap());
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("split_probes")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(3).unwrap();
+        let base = config.placements()?.remove(0);
+        let request = |prefill_ms| Measure {
+            guard_alternate: None,
+            queue_ms: 0.,
+            prefill_ms,
+            handoff_ms: 0.,
+            decode_ms: 0.,
+            worst_gap_ms: 0.,
+            predicted: vec![],
+        };
+        let mut probes = split_probes::Samples::new(&config, &base).unwrap();
+        for time in [5., 6., 1000.] {
+            probes.record(
+                0,
+                &[request(time), request(20.), request(300.), request(400.)],
+            );
+            probes.record(
+                1,
+                &[request(50.), request(1.), request(300.), request(400.)],
+            );
+        }
+        let plans = probes.propose(&config, &base)?;
+        assert_eq!(plans.len(), 2);
+        for plan in &plans {
+            assert_eq!(plan.decode_only, [1]);
+            assert_eq!(plan.whole, [0, 2, 3]);
+            assert!(split_probes::Samples::new(&config, plan).is_none());
+        }
+        assert_eq!(plans[1].tile_rows, [(1, NonZeroUsize::new(64).unwrap())]);
+        let mut tied = split_probes::Samples::new(&config, &base).unwrap();
+        for s in 0..2 {
+            tied.record(s, &[request(1.), request(1.), request(1.), request(1.)]);
+        }
+        assert_eq!(tied.propose(&config, &base)?[0].decode_only, [0]);
+        config.drift_search.as_mut().unwrap().include_split = false;
+        assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_models_keep_whole_routes_without_expanding_fixed_handoffs() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
@@ -3058,6 +3158,7 @@ mod tests {
                 max_candidates: NonZeroUsize::new(candidates).unwrap(),
                 max_validation_candidates: None,
                 include_split: false,
+                split_probes: None,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
                 amortize_setup: false,
@@ -3144,6 +3245,22 @@ mod tests {
             );
             auto.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(11).unwrap();
             assert_eq!(auto.placements().unwrap().len(), 9);
+            let mut bounded = auto.clone();
+            let s = bounded.drift_search.as_mut().unwrap();
+            s.require_drift_decode = true;
+            s.include_split = true;
+            s.split_probes = NonZeroUsize::new(2);
+            // Whole, one guard, two guard cuts and two independent splits.
+            s.max_candidates = NonZeroUsize::new(5).unwrap();
+            assert!(
+                bounded
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("guard_cut_probes")
+            );
+            bounded.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(6).unwrap();
+            assert_eq!(bounded.placements().unwrap().len(), 2);
             auto.drift_search.as_mut().unwrap().decode_guard = None;
             assert!(
                 auto.placements()
@@ -3480,6 +3597,7 @@ mod tests {
                 force_whole: true,
             },
             SetupBasis::Standalone,
+            None,
         )?;
         handle.join().unwrap();
         assert_eq!(reference, [vec![42]]);
