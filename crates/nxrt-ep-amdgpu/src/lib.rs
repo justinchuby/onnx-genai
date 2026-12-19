@@ -1,6 +1,8 @@
 //! Native AMD GPU execution through HIP and MIGraphX on Linux.
 
 #[cfg(target_os = "linux")]
+mod add;
+#[cfg(target_os = "linux")]
 mod attention;
 #[cfg(target_os = "linux")]
 mod ffi;
@@ -35,7 +37,8 @@ pub const ONNX_OPSET: u64 = 29;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
-    kernel.as_any().is::<matmul::MatMul>()
+    kernel.as_any().is::<add::Add>()
+        || kernel.as_any().is::<matmul::MatMul>()
         || kernel.as_any().is::<packed_projection::Projection>()
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()

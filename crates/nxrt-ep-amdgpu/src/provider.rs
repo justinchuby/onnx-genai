@@ -11,6 +11,7 @@ use nxrt_ir::{
     DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
 };
 
+use crate::add::{self, Add};
 use crate::attention::{self, Attention};
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
@@ -31,6 +32,7 @@ pub struct AmdGpuExecutionProvider {
     hip: Arc<HipDevice>,
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
+    add_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
     q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -59,6 +61,7 @@ impl AmdGpuExecutionProvider {
             hip,
             migraphx,
             hiprtc,
+            add_module: OnceLock::new(),
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
             q4_k_module: OnceLock::new(),
@@ -301,6 +304,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             }
             return dense_output_match(1);
         }
+        if add::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU Add compiler is unavailable: {error}"
+                ));
+            }
+            return match add::check_operator(node, opset)
+                .and_then(|()| add::check_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if let Err(error) = matmul::check_operator(node, opset) {
             return KernelMatch::unsupported(error.to_string());
         }
@@ -404,6 +420,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             rotary_embedding::Spec::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
+        } else if add::matches(node) {
+            add::check_operator(node, opset)?;
         } else {
             matmul::check_operator(node, opset)?;
         }
@@ -491,6 +509,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     self.device,
                 )?)),
             };
+        }
+        if add::matches(node) {
+            add::check_operator(node, opset)?;
+            return Ok(Box::new(Add {
+                kernel: self.hip_kernel(
+                    &self.add_module,
+                    concat!(include_str!("add.hip"), "\0"),
+                    c"add_fp32",
+                )?,
+                device: self.device,
+            }));
         }
         matmul::check_operator(node, opset)?;
         let [lhs, rhs] = shapes else {
