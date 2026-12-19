@@ -5916,24 +5916,38 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+    check_partial_rotary(Some(metal_device()?))?;
+    check_cache_pair(true)
+}
 
-    let device = metal_device()?;
-    let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
-        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.set_initializer(
-            id,
-            WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
-                DataType::Int64,
-                vec![vals.len()],
-                bytes,
-            ))),
-        );
-        id
-    };
+#[test]
+fn rms_fuses_partial_rotary_through_singleton_views() -> anyhow::Result<()> {
+    check_partial_rotary(None)
+}
 
-    // 1) Fused RMSNormalization (with 5D singleton reshapes & [1, W] scale) + partial split-half RoPE.
+#[test]
+fn cache_fuses_paired_scatter_with_shared_position() -> anyhow::Result<()> {
+    check_cache_pair(false)
+}
+
+fn add_i64(g: &mut nxrt_ir::Graph, vals: &[i64]) -> nxrt_ir::ValueId {
+    use nxrt_ir::{DataType, WeightRef, static_shape};
+    let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    g.set_initializer(
+        id,
+        WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Int64,
+            vec![vals.len()],
+            bytes,
+        ))),
+    );
+    id
+}
+
+fn check_partial_rotary(device: Option<Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    // RMSNormalization through singleton reshapes followed by partial split-half RoPE.
     let heads = 2usize;
     let width = 32usize;
     let rotary = 16usize;
@@ -6075,7 +6089,9 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     cat_out.attributes.insert("axis".into(), Attribute::Int(-1));
     g.insert_node(cat_out);
     g.add_output(full_out);
-
+    let Some(device) = device else {
+        return super::assert_single_shader(&g);
+    };
     let exec = crate::drift::graph::compile(&device, &g)?;
     let xv: Vec<f32> = (0..heads * width)
         .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
@@ -6125,7 +6141,13 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
         "Fused RMS+RoPE mismatch"
     );
 
-    // 2) Paired ScatterElements (K + V single-token FP32 cache update).
+    Ok(())
+}
+
+fn check_cache_pair(run_metal: bool) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    let heads = 2usize;
+    // Paired ScatterElements (K + V single-token FP32 cache update).
     let tokens = 4usize;
     let dim = 8usize;
     let mut gs = ir();
@@ -6166,7 +6188,15 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     gs.insert_node(sc_v);
     gs.add_output(ok);
     gs.add_output(ov);
-
+    if !run_metal {
+        let ports = super::record_shader_ports(|api| {
+            crate::drift::graph::prepare(api, &gs)?;
+            Ok(())
+        })?;
+        // Both cache updates share the expanded position and one bounds status.
+        assert_eq!(ports, [(5, 3)]);
+        return Ok(());
+    }
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let kernel_s = crate::drift::graph::prepare(backend.primitive_api.clone(), &gs)?;
@@ -8819,11 +8849,19 @@ fn metal_v5_whole_graph_flat_rms_matches_observable_grouped_norm() -> anyhow::Re
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
+    check_projection_slices(Some(metal_device()?))
+}
+
+#[test]
+fn stream_fuses_complementary_projection_slices() -> anyhow::Result<()> {
+    check_projection_slices(None)
+}
+
+fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::graph_rewrite::OptimizationPass;
     use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
 
-    let device = metal_device()?;
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let input = graph.create_value(DataType::Float32, static_shape([12]));
@@ -8888,10 +8926,14 @@ fn metal_v5_whole_graph_pairs_stream_projection_slices() -> anyhow::Result<()> {
             .collect::<Vec<_>>(),
         [activated, gate]
     );
+    let mut observable = graph.clone();
+    observable.add_output(low);
+    assert!(pass.closed_replacements(&observable)?.is_empty());
+    let Some(device) = device else {
+        return super::assert_single_shader(&graph);
+    };
     let fused = crate::drift::graph::compile(&device, &graph)?;
-    graph.add_output(low);
-    assert!(pass.closed_replacements(&graph)?.is_empty());
-    let reference = crate::drift::graph::compile(&device, &graph)?;
+    let reference = crate::drift::graph::compile(&device, &observable)?;
     let mut values = vec![
         (0..12).map(|i| (i as f32 - 5.0) * 0.71).collect(),
         vec![0.0; 8],
