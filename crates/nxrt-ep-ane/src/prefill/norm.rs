@@ -506,6 +506,37 @@ impl Post {
                 "invalid post-projection tile. Check output width and residual extent",
             ));
         }
+        // A surface and its destination are independent. Offer all valid
+        // rows at once, retaining the strip fallback for other host kernels.
+        if let Some((_, src)) = tile {
+            let shape = [len / k, k];
+            let strides = [k as i64, 1];
+            let view = |ptr| {
+                TensorView::new(
+                    ep::DevicePtr(ptr),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )
+            };
+            let input = view(src.as_ptr().cast());
+            let residual = view(skip[start..].as_ptr().cast());
+            let mut dst = TensorMut::new(
+                ep::DevicePtrMut(y.data_ptr_mut::<f32>().wrapping_add(start).cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                y.device,
+            );
+            if self
+                .rms
+                .kernel
+                .try_execute_with_addend(&[input, scale], &residual, &mut dst)?
+            {
+                return Ok(());
+            }
+        }
         // The host branch reads the completed dense projection in place.
         // Read a strip fully into scratch before overwriting its output.
         let origin = match tile {
@@ -830,6 +861,17 @@ mod tests {
                 KernelExecutionContext::new(Some(workspace), None),
             )?;
             assert!(out[0].is_nan() && out[ROWS * N + 1].is_nan());
+            if !host {
+                assert!(
+                    scratch.iter().all(|&w| w == 0),
+                    "direct surface publication must leave fallback storage untouched"
+                );
+            } else {
+                assert!(
+                    scratch.iter().any(|&w| w != 0),
+                    "host in-place publication must retain the strip fallback"
+                );
+            }
             if !host {
                 assert!(out[1..=N].iter().all(|v| v.is_nan()));
             }
