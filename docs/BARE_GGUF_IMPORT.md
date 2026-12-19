@@ -132,6 +132,12 @@ activations, or workspace.
 This API is not a CLI or HTTP serving route and does not admit audio or mixed
 media.
 
+The Native worker carry fixture is test-only. Its graph assumes that the Engine
+has bound the tape and rotary seed from one admitted prefill, checked the actual
+splice and continuation extent, and rejected application overrides. It does not
+provide image request admission, retained KV accounting, or rollback of a
+previously committed Engine owner.
+
 ## Resources
 
 ```sh

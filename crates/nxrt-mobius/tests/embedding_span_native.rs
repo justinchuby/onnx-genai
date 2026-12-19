@@ -6,8 +6,15 @@ use nxrt_mobius::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
-#[test]
-fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_axis() {
+
+mod worker_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/worker_mrope_embedding.rs"
+    ));
+}
+
+fn table_fixture() -> (tempfile::TempDir, TensorBinding) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("table.safetensors");
     let mut header =
@@ -24,6 +31,13 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
         logical_shape: vec![4, 2],
         packed_format: None,
     };
+    (root, table)
+}
+
+#[test]
+fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_axis() {
+    let (root, table) = table_fixture();
+    let path = root.path().join("table.safetensors");
     let module = embedding::EmbeddingAssembler::new(
         nxrt_mobius::builder::Parameter::new(table),
         SequenceAssembly::InsertFeatures { rows: 2 },
@@ -120,4 +134,72 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
         }
     }
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn mrope_embedding_routes_prefill_then_advances_the_distinct_rotary_cursor() {
+    let (root, table) = table_fixture();
+    let artifact = worker_fixture::mrope_embedding_fixture(table).unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(
+            artifact.graph,
+            vec![
+                KeyedWeightFile::safetensors(root.path().join("table.safetensors"))
+                    .rename("original", "raw.table"),
+            ],
+        )
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let planned = [0, 1, 1, 1, 1, 3, 0, 1, 1, 2, 2, 3, 0, 1, 2, 1, 2, 3];
+    let tape = Tensor::from_i64(&[3, 1, 6], &planned).unwrap();
+    let features =
+        Tensor::from_f32(&[4, 2], &[101., 102., 201., 202., 301., 302., 401., 402.]).unwrap();
+    let insertion = Tensor::from_i64(&[1], &[1]).unwrap();
+    let mut offset = 4;
+    for (iteration, tokens, expected_embeds, coordinates, next) in [
+        (
+            0,
+            vec![0, 3],
+            vec![
+                0., 1., 101., 102., 201., 202., 301., 302., 401., 402., 6., 7.,
+            ],
+            planned.to_vec(),
+            4,
+        ),
+        (1, vec![1, 2], vec![2., 3., 4., 5.], [4, 5].repeat(3), 6),
+        (2, vec![3], vec![6., 7.], vec![6; 3], 7),
+    ] {
+        let ids = Tensor::from_i64(&[1, tokens.len()], &tokens).unwrap();
+        let iter = Tensor::from_i64(&[1], &[iteration]).unwrap();
+        let rotary = Tensor::from_i64(&[1], &[offset]).unwrap();
+        let names = session
+            .outputs()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
+        let outputs = names
+            .into_iter()
+            .zip(
+                session
+                    .run(&[
+                        ("token_ids", &ids),
+                        ("insert_at", &insertion),
+                        ("iteration", &iter),
+                        ("position_offset", &rotary),
+                        ("features", &features),
+                        ("prefill_position_ids", &tape),
+                    ])
+                    .unwrap(),
+            )
+            .collect::<BTreeMap<_, _>>();
+        let count = expected_embeds.len() / 2;
+        assert_eq!(outputs["inputs_embeds"].shape, [1, count, 2]);
+        assert_eq!(outputs["inputs_embeds"].to_vec_f32(), expected_embeds);
+        assert_eq!(outputs["position_ids"].shape, [3, 1, count]);
+        assert_eq!(outputs["position_ids"].to_vec_i64(), coordinates);
+        offset = outputs["next_position"].to_vec_i64()[0];
+        assert_eq!(offset, next);
+    }
 }

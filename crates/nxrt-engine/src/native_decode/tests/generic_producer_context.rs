@@ -10,11 +10,77 @@ use nxrt_metadata::{
 use nxrt_model_io::Value;
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+mod worker_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/worker_mrope_embedding.rs"
+    ));
+}
+
+// Prototype binding boundary for the test worker. No Engine request entry
+// point currently accepts this producer's inputs or component overrides.
+fn bind_image_fixture(
+    mut request: PipelineGenerateRequest,
+    plan: &crate::multimodal::positions::MropePositions,
+    features: Value,
+    insertion: usize,
+    worker_context: NonZeroUsize,
+) -> anyhow::Result<PipelineGenerateRequest> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        request.inputs.is_empty()
+            && request.component_overrides.is_empty()
+            && request.session_id.is_none(),
+        "prepared image binding does not accept application inputs, component overrides, or a persistent session"
+    );
+    let GeneratePrompt::TokenIds(ids) = &request.request.prompt else {
+        anyhow::bail!("prepared image binding requires the actual lexical token sequence");
+    };
+    ensure!(
+        (1..ids.len()).contains(&insertion),
+        "invalid image insertion at {insertion} for {} lexical rows",
+        ids.len()
+    );
+    let [feature_rows, 1] = features.shape() else {
+        anyhow::bail!(
+            "test projector must supply [rows,1] features; got {:?}",
+            features.shape()
+        );
+    };
+    let feature_rows =
+        usize::try_from(*feature_rows).context("invalid projected feature row count")?;
+    let options = &mut request.request.options;
+    let context = match options.max_context {
+        Some(requested) => NonZeroUsize::new(requested)
+            .context("requested image context must be positive")?
+            .min(worker_context),
+        None => worker_context,
+    };
+    plan.admit_prefill(ids.len(), feature_rows, options.max_new_tokens, context)?;
+    options.max_context = Some(context.get());
+    let rows = i64::try_from(plan.shape()[2])?;
+    Ok(request
+        .with_input("image.features", features)
+        .with_input(
+            "image.insert_at",
+            Value::from_slice_i64(&[i64::try_from(insertion)?], &[1])?,
+        )
+        .with_input(
+            "image.positions",
+            Value::from_slice_i64(plan.ids(), &[3, 1, rows])?,
+        )
+        .with_input(
+            "image.initial_rotary",
+            Value::from_slice_i64(&[plan.continuation().next_rotary_position()], &[1])?,
+        ))
+}
 
 fn fixture() -> anyhow::Result<(tempfile::TempDir, DecoderAbi)> {
     let root = tempfile::tempdir()?;
@@ -161,10 +227,15 @@ fn request(
     .with_input("copies", Value::from_slice_i64(&[copies], &[1])?)
     .with_generation_control(control))
 }
-#[test]
-fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_boundary_retries()
--> anyhow::Result<()> {
-    let (root, io) = fixture()?;
+
+fn load_native_worker(
+    root: &std::path::Path,
+    io: &DecoderAbi,
+) -> anyhow::Result<(
+    crate::pipeline::WorkflowRuntime,
+    crate::native_decode::NativeDecodeSession,
+    nxrt_model_io::Tokenizer,
+)> {
     let config = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(NativeDecodeDevice::Cpu),
@@ -173,14 +244,12 @@ fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_bo
     };
     let limits = config.onnx_load_limits;
     let (runtime, governor) = crate::pipeline::WorkflowRuntime::from_dir_with_session_options(
-        root.path(),
+        root,
         config,
         nxrt_ort::SessionOptions::default(),
     )?;
-    let mut decoder = crate::native_decode::NativeDecodeSession::load_with_resources(
-        crate::native_model_source::NativeModelSource::File(
-            root.path().join("decoder.onnx.textproto"),
-        ),
+    let decoder = crate::native_decode::NativeDecodeSession::load_with_resources(
+        crate::native_model_source::NativeModelSource::File(root.join("decoder.onnx.textproto")),
         NativeDecodeDevice::Cpu,
         crate::native_decode::NativeDecodeLoadOptions {
             onnx_load_limits: &limits,
@@ -198,14 +267,22 @@ fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_bo
             cuda_memory_governor: Arc::new(governor.memory().clone()),
             #[cfg(feature = "native-cuda")]
             process_memory_manager: governor.process_memory_manager(),
-            io: Some(&io),
+            io: Some(io),
             metadata_max_len: Some(32),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
             decode_precision: nxrt_session::DecodePrecision::Model,
             decode_batch: None,
         },
     )?;
-    let tokenizer = nxrt_model_io::Tokenizer::from_file(root.path().join("tokenizer.json"))?;
+    let tokenizer = nxrt_model_io::Tokenizer::from_file(root.join("tokenizer.json"))?;
+    Ok((runtime, decoder, tokenizer))
+}
+
+#[test]
+fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_boundary_retries()
+-> anyhow::Result<()> {
+    let (root, io) = fixture()?;
+    let (runtime, mut decoder, tokenizer) = load_native_worker(root.path(), &io)?;
     let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(
         16 * 1024 * 1024,
     ));
@@ -263,6 +340,276 @@ fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_bo
     let result = run(15, 1)?;
     assert_eq!(result.token_ids.len(), 1);
     assert_eq!(result.finish_reason, crate::FinishReason::Length);
+    Ok(())
+}
+
+#[test]
+fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progress()
+-> anyhow::Result<()> {
+    use crate::multimodal::positions::{MropeCursor, MropeSpan};
+    use nxrt_ir::{DataType, TensorData, WeightRef};
+    use nxrt_mobius::component::TensorBinding;
+
+    let (root, mut io) = fixture()?;
+    let path = root.path().join("decoder.onnx.textproto");
+    let decoder_source = std::fs::read_to_string(&path)?;
+    // Greedy output names the sum of the three coordinates for the last
+    // query row, so text at rotary 4 cannot pass as text at physical 6.
+    let decoder_source = decoder_source
+            .replace(
+                r#"node {input:"embeddings" output:"logits" op_type:"Identity"}"#,
+                r#"node {input:"coordinates" input:"coordinate_axis" output:"sum" op_type:"ReduceSum" attribute{name:"keepdims" i:0 type:INT}}
+     node {input:"sum" input:"vocab_size" input:"scores" output:"logits" op_type:"OneHot"}
+     initializer {name:"coordinate_axis" data_type:7 dims:1 int64_data:0}
+     initializer {name:"vocab_size" data_type:7 int64_data:32}
+     initializer {name:"scores" data_type:1 dims:2 float_data:0 float_data:1}
+     input {name:"coordinates" type{tensor_type{elem_type:7 shape{dim{dim_value:3} dim{dim_value:1} dim{dim_param:"physical_sequence"}}}}}"#,
+            )
+            .replace(
+                r#"output {name:"logits" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:1}}}}}"#,
+                r#"output {name:"logits" type{tensor_type{elem_type:1 shape{dim{dim_value:1} dim{dim_param:"physical_sequence"} dim{dim_value:32}}}}}"#,
+            );
+    std::fs::write(path, decoder_source)?;
+    io.position_ids_input = Some("coordinates".into());
+    let table = TensorBinding {
+        name: "test.table".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![32, 1],
+        logical_shape: vec![32, 1],
+        packed_format: None,
+    };
+    let artifact = worker_fixture::mrope_embedding_fixture(table)?;
+    let mut graph = artifact.graph;
+    let table = *graph
+        .initializers()
+        .keys()
+        .find(|&&id| graph.value(id).name.as_deref() == Some("test.table"))
+        .ok_or_else(|| anyhow::anyhow!("producer lost its actual embedding table"))?;
+    graph.set_initializer(
+        table,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![32, 1],
+            vec![0; 128],
+        ))),
+    );
+    std::fs::write(
+        root.path().join("mrope-producer.onnx"),
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
+    )?;
+
+    let metadata_path = root.path().join("inference_metadata.yaml");
+    let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
+    let old: nxrt_metadata::WorkflowSpec =
+        serde_json::from_value(document["pipeline"]["workflow"].clone())?;
+    let mut decoder_ports = old.components["decoder"].ports.inputs.clone();
+    decoder_ports.extend(old.components["decoder"].ports.outputs.clone());
+    let coords: nxrt_metadata::TensorContract = serde_json::from_value(
+        serde_json::json!({"dtype":"int64","shape":[3,1,"physical_sequence"]}),
+    )?;
+    decoder_ports.insert("coordinates".into(), coords.clone());
+    decoder_ports.get_mut("logits").unwrap().shape[2] = nxrt_metadata::TensorDimension::Fixed(32);
+    let producer = EmbeddingProducer {
+        name: "producer".into(),
+        component: serde_json::from_value(serde_json::json!({
+            "implementation":{"kind":"onnx","artifact":"mrope-producer.onnx"},
+            "contract":{"id":nxrt_metadata::execution_semantics::AUXILIARY_COMPUTE_CONTRACT,"version":"1.0","parameters":{"purpose":"input_preparation"}},
+            "ports":{"inputs":{
+                "token_ids":{"dtype":"int64","shape":[1,"tokens"],"batch_layout":{"kind":"request_aligned","axis":0}},
+                "features":{"dtype":"float32","shape":["features",1]},
+                "insert_at":{"dtype":"int64","shape":[1]},
+                "iteration":{"dtype":"int64","shape":[1]},
+                "position_offset":{"dtype":"int64","shape":[1]},
+                "prefill_position_ids":{"dtype":"int64","shape":[3,1,"prefill_rows"]}},
+                "outputs":{
+                    "inputs_embeds":decoder_ports["embeddings"],
+                    "position_ids":coords,
+                    "next_position":{"dtype":"int64","shape":[1]}}}
+        }))?,
+        token_input: "token_ids".into(),
+        iteration_input: Some("iteration".into()),
+        embeddings_output: "inputs_embeds".into(),
+        inputs: BTreeMap::from([
+            ("features".into(), "image.features".into()),
+            ("insert_at".into(), "image.insert_at".into()),
+            ("position_offset".into(), "image.rotary".into()),
+            ("prefill_position_ids".into(), "image.positions".into()),
+        ]),
+        outputs: BTreeMap::from([
+            ("inputs_embeds".into(), "image.embeddings".into()),
+            ("position_ids".into(), "image.step_positions".into()),
+            ("next_position".into(), "image.next_rotary".into()),
+        ]),
+        decoder_inputs: BTreeMap::from([("coordinates".into(), "position_ids".into())]),
+    };
+    let mut workflow = decoder_workflow_with_embedding_producer(
+        &io,
+        old.components["decoder"].implementation.clone(),
+        &DecoderFacts {
+            max_sequence_length: Some(32),
+            port_contracts: decoder_ports,
+        },
+        producer,
+    )?;
+    workflow.publication_mode = old.publication_mode;
+    for (name, output) in &mut workflow.outputs {
+        output.family = old.outputs[name].family.clone();
+    }
+    workflow.inputs.remove("application.coordinates");
+    for (name, dtype, shape) in [
+        (
+            "image.features",
+            "float32",
+            serde_json::json!(["features", 1]),
+        ),
+        ("image.insert_at", "int64", serde_json::json!([1])),
+        (
+            "image.positions",
+            "int64",
+            serde_json::json!([3, 1, "prefill_rows"]),
+        ),
+        ("image.initial_rotary", "int64", serde_json::json!([1])),
+    ] {
+        workflow.inputs.insert(
+            name.into(),
+            serde_json::from_value(serde_json::json!({
+                "contract":{"dtype":dtype,"shape":shape},"role":{"kind":"opaque"},
+                "source":{"kind":"application","name":name},"required":true
+            }))?,
+        );
+    }
+    workflow.state.insert("image.rotary".into(), serde_json::from_value(serde_json::json!({
+            "contract":{"dtype":"int64","shape":[1]},"class":"semantic","scope":"invocation",
+            "initializer":"image.initial_rotary","recurrence":{"kind":"invariant"},"management":"workflow"
+        }))?);
+    for step in &mut workflow.steps {
+        if let nxrt_metadata::WorkflowStep::Loop { carried, .. } = step {
+            carried.push(nxrt_metadata::WorkflowCarry {
+                cell: "image.rotary".into(),
+                initial: None,
+                next: "image.next_rotary".into(),
+            });
+        }
+    }
+    document["model"]["vocab_size"] = 32.into();
+    document["pipeline"]["workflow"] = serde_json::to_value(workflow)?;
+    std::fs::write(metadata_path, serde_json::to_vec_pretty(&document)?)?;
+
+    let (runtime, mut decoder, tokenizer) = load_native_worker(root.path(), &io)?;
+    let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(16 << 20));
+    let grid = nxrt_preprocess::image::ImageGridPlan::from_resized_dimensions((56, 56), 14, 2)?;
+    let one = NonZeroUsize::new(1).unwrap();
+    let worker_context = NonZeroUsize::new(16).unwrap();
+    let plan = MropeCursor::default().append(
+        &[
+            MropeSpan::Text(one),
+            MropeSpan::StillImage(grid),
+            MropeSpan::Text(one),
+        ],
+        worker_context,
+    )?;
+    assert_eq!(plan.continuation().kv_rows(), 6);
+    assert_eq!(plan.continuation().next_rotary_position(), 4);
+    let prompt = [4, 5];
+    let options = GenerateOptions {
+        max_new_tokens: 3,
+        max_context: Some(16),
+        greedy: true,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+    let request = || {
+        PipelineGenerateRequest::new(GenerateRequest {
+            prompt: GeneratePrompt::TokenIds(prompt.to_vec()),
+            options: options.clone(),
+        })
+    };
+    let features = || Value::from_slice_f32(&[0.; 4], &[4, 1]);
+    for spoof in [
+        request().with_input(
+            "image.positions",
+            Value::from_slice_i64(&[0; 18], &[3, 1, 6])?,
+        ),
+        request().with_input(
+            "image.initial_rotary",
+            Value::from_slice_i64(&[i64::MAX], &[1])?,
+        ),
+        request().with_component_override("producer", "other"),
+    ] {
+        let Err(error) = bind_image_fixture(spoof, &plan, features()?, 1, worker_context) else {
+            panic!("application overrides cannot replace trusted image bindings");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("does not accept application inputs")
+        );
+    }
+    let Err(error) = bind_image_fixture(
+        request(),
+        &plan,
+        Value::from_slice_f32(&[0.; 3], &[3, 1])?,
+        1,
+        worker_context,
+    ) else {
+        panic!("a shorter actual splice must fail before workflow execution");
+    };
+    assert!(error.to_string().contains("splice has 5 rows"), "{error:#}");
+    let mut too_long = request();
+    too_long.request.options.max_new_tokens = 11;
+    too_long.request.options.max_context = Some(usize::MAX);
+    let Err(error) = bind_image_fixture(too_long, &plan, features()?, 1, worker_context) else {
+        panic!("continuation past the physical context must fail before workflow execution");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("exceed the 16-row physical context"),
+        "{error:#}"
+    );
+    if let Ok(rows) = usize::try_from(i64::MAX) {
+        let mut too_long = request();
+        too_long.request.options.max_new_tokens = rows;
+        let Err(error) = bind_image_fixture(too_long, &plan, features()?, 1, worker_context) else {
+            panic!("rotary coordinate overflow must fail before workflow execution");
+        };
+        assert!(
+            error.to_string().contains("rotary continuation from 4"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(decoder.current_len(), 0);
+
+    // This resets at entry. Retry exercises invocation-scoped carry, not
+    // rollback of a previously committed Engine owner.
+    let mut run = |control: Option<&GenerationControl>| {
+        let request = bind_image_fixture(request(), &plan, features()?, 1, worker_context)?;
+        decoder.generate_with_callback_and_staged_observer(
+            &prompt,
+            &options,
+            &chain,
+            &tokenizer,
+            &runtime,
+            control,
+            None,
+            None,
+            Some(request),
+        )
+    };
+    let forwards = AtomicUsize::new(0);
+    let abort = GenerationControl::new().with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::AfterDecoderForward
+            && forwards.fetch_add(1, Ordering::SeqCst) == 2
+        {
+            anyhow::bail!("abort after routing the first advanced rotary carry")
+        }
+        Ok(())
+    });
+    let error = run(Some(&abort)).unwrap_err();
+    assert!(format!("{error:#}").contains("abort after routing the first advanced rotary carry"));
+    let result = run(None)?;
+    assert_eq!(result.token_ids, [9, 12, 15]);
+    assert_eq!(decoder.current_len(), 8);
     Ok(())
 }
 
