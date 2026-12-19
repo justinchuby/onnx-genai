@@ -106,6 +106,33 @@ pub fn check_conformance(run: impl Fn(&str, &[u8], &[usize], Option<DataType>) -
         let actual = run(name, &packed, &[4, 8, 2 * width], None);
         assert_eq!(format!("{:x}", Sha256::digest(actual)), expected, "{name}");
     }
+    // The pinned GGML digest corpus predates the one-byte E4M3 profile.
+    let codes = [0x00, 0x80, 0x01, 0x81, 0x38, 0xb8, 0x7e, 0xfe, 0x7f, 0xff];
+    let expected = [
+        0.0f32,
+        -0.0,
+        1.0 / 512.0,
+        -1.0 / 512.0,
+        1.0,
+        -1.0,
+        448.0,
+        -448.0,
+        f32::NAN,
+        f32::NAN,
+    ];
+    let output = run("f8_e4m3", &codes, &[2, 5], None);
+    assert_eq!(output.len(), std::mem::size_of_val(&expected));
+    for (lane, (bytes, expected)) in output.chunks_exact(4).zip(expected).enumerate() {
+        let actual = f32::from_le_bytes(bytes.try_into().unwrap());
+        if expected.is_nan() {
+            assert!(
+                actual.is_nan(),
+                "f8_e4m3 lane {lane}: expected NaN, got {actual}"
+            );
+        } else {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "f8_e4m3 lane {lane}");
+        }
+    }
     assert!(run("q2_k", &[], &[2, 0, 256], None).is_empty());
     // Q4_1 lane order and ties-to-even when narrowing: 1 + 2^-11 is
     // halfway between f16 values. 1 + 8*2^-11 is halfway in bf16.

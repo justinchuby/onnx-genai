@@ -346,7 +346,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `RandomNormal`, `RandomNormalLike`, `RandomUniform`, `RandomUniformLike` | `` | ✅ | **NVRTC** | Standalone nxrt only. FP16/FP32/FP64 since opset 1; BF16 since opset 22. Seeded streams advance per node across calls and shape changes; samples are not required to match other runtimes or devices. CUDA graph capture is declined; managed string Like inputs require the CPU EP. |
 | `QuantizeLinear`, `DequantizeLinear`, `DynamicQuantizeLinear` | `` | ✅ | **NVRTC quantization** | Per-tensor/per-axis constraints and supported integer storage are enforced by each kernel's claim gate. |
 | `QLinearMatMul` | `` | ✅ | **NVRTC quantization** | Int8/Uint8 operands and output. Standalone nxrt accepts a common scale dtype of Float32, Float16, or BFloat16 at opset 10+. Half scales before opset 21 are an nxrt extension, not ONNX conformance. The ORT plugin still requires Float32 scales. FP8 storage is not supported. |
-| `DequantizePacked` | `` | ✅ | **NVRTC block decode** | All 27 opset-29 GGUF profiles decode directly from device-resident UINT8 payloads into FLOAT, FLOAT16, BFLOAT16, or DOUBLE. |
+| `DequantizePacked` | `` | ✅ | **NVRTC block decode** | All 28 registered opset-29 GGUF profiles, including `gguf:f8_e4m3`, decode directly from device-resident UINT8 payloads into FLOAT, FLOAT16, BFLOAT16, or DOUBLE. This does not imply a specialized packed projection for every profile. |
 | `Dropout`, `NonZero` | `` | ✅ | **NVRTC-custom** | Inference Dropout and bounded dynamic-output coordinate extraction; dynamic metadata paths decline capture where host materialization is required. |
 | `Resize`, `GridSample` | `` | ✅ | **NVRTC-custom** | `Resize` supports opset 10–29 nearest/linear/cubic interpolation for Float16/BFloat16/Float32/Float64, all ONNX coordinate transformation modes (`half_pixel`, `pytorch_half_pixel`, `align_corners`, `asymmetric`, `tf_crop_and_resize` with `roi`/`extrapolation_value`, `half_pixel_symmetric`), `antialias`, `exclude_outside`, `cubic_coeff_a`, `axes`, and `keep_aspect_ratio_policy` (`stretch`/`not_larger`/`not_smaller`); `GridSample` supports its implemented sampling subset and fails closed on unsupported policies. |
 | `ConvTranspose` | `` | ✅ | **NVRTC-custom** | Standalone: 1-D/2-D/3-D f16/f32/f64 and opset-22+ bf16; explicit pads, SAME_UPPER/SAME_LOWER, VALID, and explicit output shape. ORT plugin: existing v1 registration and 1-D/2-D f16/f32/bf16 subset. |
@@ -996,7 +996,7 @@ must specify an immutable scalar count equal to K.
 For GGUF, emit a flat UINT8 initializer, opset-29 `DequantizePacked` with
 logical shape `[N,K]`, and a swap transpose. Blocks must fit within each
 row without padding. A redundant FLOAT-to-FLOAT Cast before or after the
-transpose is allowed. All 27 standard GGUF profiles use the same block
+transpose is allowed. All 28 registered GGUF profiles use the same block
 decoder as standalone `DequantizePacked`. Precision-changing casts, shared decoded
 values, shared inline GGUF bytes, or other layouts also retain the original
 graph.
