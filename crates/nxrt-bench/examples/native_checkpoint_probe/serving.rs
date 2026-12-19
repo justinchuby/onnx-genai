@@ -1925,6 +1925,18 @@ impl LatencyBounds {
         }
     }
 
+    /// One peak violation or a strict majority of over-budget requests
+    /// cannot be repaired by later samples, including with two middle values.
+    #[cfg(feature = "ane")]
+    fn impossible(&self, samples: &[f64], runs: usize) -> bool {
+        self.peak
+            .is_some_and(|limit| samples.iter().any(|&v| v > limit))
+            || self.median.is_some_and(|limit| {
+                samples.len() > runs / 2
+                    && samples.iter().filter(|&&v| v > limit).count() > runs / 2
+            })
+    }
+
     fn check(&self, samples: &mut [f64]) -> LatencyCheck {
         let median = median(samples);
         // Computing the median sorts the same set of measured requests.
@@ -1981,6 +1993,19 @@ impl Model {
 }
 
 impl LatencySamples {
+    #[cfg(feature = "ane")]
+    fn impossible(&self, model: &Model, extra: Option<usize>, runs: usize) -> Option<&'static str> {
+        let [first, gap, decode, completion] = model.latency_bounds(extra);
+        [
+            ("first_token", first, &self.first),
+            ("decode_gap", gap, &self.gaps),
+            ("decode_rate", decode, &self.decode),
+            ("completion", completion, &self.completion),
+        ]
+        .into_iter()
+        .find_map(|(name, bounds, values)| bounds.impossible(values, runs).then_some(name))
+    }
+
     fn record(&mut self, request: &Measure) {
         self.first.push(request.first_token_ms());
         self.gaps.push(request.worst_gap_ms);
@@ -2207,6 +2232,11 @@ enum Calibration<'a, 'cfg> {
     Full,
     Probe(&'a mut split_probes::Samples<'cfg>),
     Bounded(f64),
+    /// All arrivals are mandatory. Per-length comparisons exclude setup.
+    #[cfg(feature = "ane")]
+    Guard {
+        ceiling: Option<f64>,
+    },
 }
 
 fn score_floor(
@@ -2276,17 +2306,45 @@ fn measure(
             let (wall, requests) =
                 trial_case(workers, schedules[i], "calibration", round, reference, case)?;
             samples[i].record(config, wall, &requests)?;
+            #[cfg(feature = "ane")]
+            if matches!(calibration, Calibration::Guard { .. })
+                && (round + 1 < config.runs.get() || offset + 1 < schedules.len())
+                && config.arrival_mix().is_some()
+                && let Some((model, metric)) = samples[i]
+                    .latency
+                    .iter()
+                    .zip(&config.models)
+                    .enumerate()
+                    .find_map(|(index, (stats, model))| {
+                        stats
+                            .impossible(model, case.extra, config.runs.get())
+                            .map(|metric| (index, metric))
+                    })
+            {
+                println!(
+                    "{}",
+                    json!({"pruned_schedule":schedules[i],"observations":round+1,
+                    "model":model,"unreachable_limit":metric})
+                );
+                return Ok((None, charge));
+            }
             if let Calibration::Probe(probes) = &mut calibration {
                 probes.record(i, &requests)?;
             }
         }
-        if let Calibration::Bounded(ceiling) = calibration
+        let bound = match calibration {
+            Calibration::Bounded(ceiling) => Some((ceiling, charge.total_ms)),
+            #[cfg(feature = "ane")]
+            Calibration::Guard { ceiling } => ceiling.map(|ms| (ms, 0.)),
+            _ => None,
+        };
+        if let Some((ceiling, setup)) = bound
             && let Some(floor) = score_floor(
                 &samples,
                 config.runs.get(),
                 &schedules,
                 config.arrival_mix(),
-                charge.total_ms,
+                setup,
             )
             && floor > ceiling
         {
@@ -4834,6 +4892,36 @@ mod tests {
         assert_eq!(report["weighted_ms"], 180.);
         assert!(report.get("median_ms").is_none());
         Ok(())
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_limits_can_only_prune_irrecoverable_medians_or_peaks() -> anyhow::Result<()> {
+        let mut m = model(1);
+        m.guard_prompts =
+            serde_json::from_value(json!([{"text":"other","max_first_token_ms":10}]))?;
+        let mut samples = LatencySamples {
+            first: vec![11., 12.],
+            ..Default::default()
+        };
+        assert_eq!(samples.impossible(&m, Some(0), 4), None);
+        assert_eq!(samples.impossible(&m, Some(0), 3), Some("first_token"));
+        assert_eq!(samples.impossible(&m, None, 3), None);
+        samples.first.push(10.);
+        assert_eq!(samples.impossible(&m, Some(0), 4), None);
+        m.max_observed_decode_gap_ms = NonZeroU64::new(5);
+        samples.gaps.push(6.);
+        assert_eq!(samples.impossible(&m, None, 10), Some("decode_gap"));
+        m.max_observed_decode_gap_ms = None;
+        m.min_observed_decode_tps = NonZeroU32::new(100);
+        samples.decode.push(41.);
+        assert_eq!(samples.impossible(&m, None, 10), Some("decode_rate"));
+        m.min_observed_decode_tps = None;
+        m.max_completion_ms = NonZeroU64::new(50);
+        samples.completion = vec![60., 50., 60.];
+        assert_eq!(samples.impossible(&m, None, 3), Some("completion"));
+        check_rounds(Calibration::Guard { ceiling: Some(1.) }, 3)?;
+        check_rounds(Calibration::Guard { ceiling: None }, 5)
     }
 
     #[test]
