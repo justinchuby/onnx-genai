@@ -96,7 +96,7 @@ unsafe extern "C" fn execute(
     0
 }
 
-fn device() -> Device {
+fn test_table() -> ffi::NxrtDriftApiV5 {
     // SAFETY: the generated table consists exclusively of optional function pointers.
     let mut table: ffi::NxrtDriftApiV5 = unsafe { std::mem::zeroed() };
     table.open_device = Some(open);
@@ -110,7 +110,81 @@ fn device() -> Device {
     table.compile = Some(compile);
     table.release_executable = Some(release);
     table.execute = Some(execute);
-    Device::open_device(Api::from_test_table(table), 0).unwrap()
+    table
+}
+
+fn device() -> Device {
+    Device::open_device(Api::from_test_table(test_table()), 0).unwrap()
+}
+
+// Exercise whole-graph lowering in macOS CI without a GPU. Numerical checks alone
+// cannot tell whether Drift silently fell back to several separate shaders.
+#[cfg(target_os = "macos")]
+fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
+    thread_local! {
+        static PORTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    unsafe extern "C" fn info(
+        _: *const ffi::NxrtDriftDevice,
+        out: *mut ffi::NxrtDriftDeviceInfo,
+        _: ffi::NxrtDriftError,
+    ) -> i32 {
+        // SAFETY: Device::info provides writable descriptor storage.
+        unsafe {
+            out.write(ffi::NxrtDriftDeviceInfo {
+                capabilities: u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32),
+                subgroup_width: 32,
+                max_threads_per_group: 512,
+                max_group_size: [512, 512, 64],
+                max_buffer_arguments: 31,
+                max_workgroup_bytes: 32768,
+            })
+        };
+        0
+    }
+    unsafe extern "C" fn shader(
+        _: *mut ffi::NxrtDriftBuilder,
+        desc: *const ffi::NxrtDriftShaderV1,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> i32 {
+        // SAFETY: Builder::shader supplies a live descriptor and one slot per output.
+        let desc = unsafe { &*desc };
+        PORTS.with_borrow_mut(|calls| calls.push((desc.input_count, desc.output_count)));
+        for i in 0..desc.output_count {
+            // SAFETY: i is within the output array.
+            unsafe { out.add(i).write(i as u32) };
+        }
+        0
+    }
+    unsafe extern "C" fn reshape(
+        _: *mut ffi::NxrtDriftBuilder,
+        value: u32,
+        _: *const i32,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> i32 {
+        // SAFETY: materialize provides a writable ID. Preserve provenance across views.
+        unsafe { out.write(value) };
+        0
+    }
+    let mut table = test_table();
+    table.reshape = Some(reshape);
+    table.device_info = Some(info);
+    table.shader = Some(shader);
+    let device = Device::open_device(Api::from_test_table(table), 0)?;
+    PORTS.take();
+    super::graph::compile(&device, graph).map_err(|error| {
+        anyhow::anyhow!(
+            "expected one fused shader with only reshape views, lowering failed: {error}"
+        )
+    })?;
+    assert_eq!(
+        PORTS.take(),
+        [(graph.inputs().len(), graph.outputs().len())],
+        "expected one shader consuming all inputs and producing all outputs"
+    );
+    Ok(())
 }
 
 #[test]
