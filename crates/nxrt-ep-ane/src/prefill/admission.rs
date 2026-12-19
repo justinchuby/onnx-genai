@@ -31,32 +31,34 @@ fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> us
     if first == last || full_tiles == 0 {
         return first;
     }
-    // The last dispatch can use any narrower procedure. Within each
-    // descending slot, aligned procedure widths are nondecreasing with
-    // the tile width (including the optional midpoint). For a given slot
-    // only the first tile that covers the tail can minimize total work.
+    // Each descending procedure slot grows monotonically with the cap.
+    // For each pair only the first cap that covers the final two launches
+    // can improve total work. An absent slot cannot cover the remainder.
     let mut best = ((full_tiles + 1) * first, first);
-    for slot in 1..procedure_widths(last * TILE_GROUP, false).count() {
-        let covered = |width: usize| {
-            let tail = procedure_widths(width * TILE_GROUP, false)
-                .nth(slot)
-                .unwrap_or(0);
-            full_tiles * width + tail / TILE_GROUP
-        };
-        let (mut lo, mut hi) = (first, last);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if covered(mid) < groups {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+    let slots = procedure_widths(last * TILE_GROUP, false).count();
+    for left in 0..slots {
+        for right in left.max(1)..slots {
+            let covered = |width: usize| {
+                let at = |slot| {
+                    procedure_widths(width * TILE_GROUP, false)
+                        .nth(slot)
+                        .unwrap_or(0)
+                        / TILE_GROUP
+                };
+                (full_tiles - 1) * width + at(left) + at(right)
+            };
+            let (mut lo, mut hi) = (first, last);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if covered(mid) < groups {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-        }
-        let total = covered(lo);
-        if total >= groups {
-            best = best.min((total, lo));
-            if total == groups {
-                break;
+            let total = covered(lo);
+            if total >= groups {
+                best = best.min((total, lo));
             }
         }
     }
@@ -275,6 +277,19 @@ mod tests {
         );
         assert!(p.prefill_tile_candidates(nz(84), nz(256))?.is_empty());
         assert!(p.prefill_tile_candidates(nz(84), nz(255)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_tail_avoids_a_redundant_tile_probe() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        p.tile_rows = nz(224);
+        // The existing 192 + 64 schedule now matches two 128-row launches.
+        assert!(p.prefill_tile_candidates(nz(247), nz(224))?.is_empty());
+        // The wider cap can still eliminate a launch.
+        assert_eq!(p.prefill_tile_candidates(nz(247), nz(256))?, [nz(256)]);
         Ok(())
     }
 

@@ -204,6 +204,7 @@ pub struct Counters {
     reused_surface_bytes: AtomicUsize,
     paired: AtomicUsize,
     staged_bytes: AtomicUsize,
+    padding_rows: AtomicUsize,
     packed_calls: AtomicUsize,
     host_projections: AtomicUsize,
     decisions: Mutex<HashMap<nxrt_ir::NodeId, ProjectionDecision>>,
@@ -236,6 +237,11 @@ impl Counters {
         self.timing
             .get()
             .map(|t| t.each_ref().map(DispatchTiming::snapshot))
+    }
+
+    /// Extra input rows evaluated by successful projection launches.
+    pub fn padding_rows(&self) -> usize {
+        self.padding_rows.load(Ordering::Relaxed)
     }
 
     /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
@@ -912,16 +918,41 @@ fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item = usize> + 
         .chain((decode && tile > 1).then_some(1))
 }
 
+// Cover the final one or two launches with the least padding. Keep
+// wider procedures first on ties. No extra procedures or dispatches.
+fn tail_widths(rows: usize, tile: usize, decode: bool) -> (usize, usize) {
+    let widths = procedure_widths(tile, decode);
+    if rows <= tile {
+        return (0, widths.take_while(|&w| w >= rows).last().unwrap_or(tile));
+    }
+    let mut best = (tile, tile);
+    for (i, left) in widths.clone().enumerate() {
+        if left * 2 < rows {
+            break;
+        }
+        for right in widths.clone().skip(i) {
+            let total = left + right;
+            if total < rows {
+                break;
+            }
+            if total < best.0 + best.1 {
+                best = (left, right);
+                if total == rows {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
 fn executed_rows(rows: usize, tile: usize, decode: bool) -> usize {
-    let tail = rows % tile;
-    if tail == 0 {
+    if rows.is_multiple_of(tile) {
         return rows;
     }
-    let width = procedure_widths(tile, decode)
-        .filter(|&n| n >= tail)
-        .min()
-        .unwrap_or(tile);
-    (rows - tail).saturating_add(width)
+    let prefix = rows.div_ceil(tile).saturating_sub(2) * tile;
+    let (left, right) = tail_widths(rows - prefix, tile, decode);
+    prefix.saturating_add(left + right)
 }
 
 struct Program {
@@ -1339,7 +1370,11 @@ impl Kernel for Projection {
         let mut start = 0;
         while start < r.rows {
             let remaining = r.rows - start;
-            let count = remaining.min(shared.tile);
+            let count = if remaining > shared.tile && remaining < 2 * shared.tile {
+                tail_widths(remaining, shared.tile, shared.decode).0
+            } else {
+                remaining.min(shared.tile)
+            };
             let p = programs
                 .iter()
                 .rev()
@@ -1434,6 +1469,11 @@ impl Kernel for Projection {
                 self.counters
                     .staged_bytes
                     .fetch_add((staged_input + staged_output) * 4, Ordering::Relaxed);
+            }
+            if p.width > count {
+                self.counters
+                    .padding_rows
+                    .fetch_add(p.width - count, Ordering::Relaxed);
             }
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
@@ -2179,6 +2219,7 @@ mod tests {
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_linear_publishes_only_valid_rows() -> Result<()> {
         check_linear_rows::<64, 32>(Format::Q4_0, 128)?;
+        check_linear_rows::<64, 32>(Format::Q8_0, 224)?;
         check_linear_rows::<64, 17>(Format::Q4_0, 256)?;
         check_linear_rows::<8192, 260>(Format::Q8_0, 192)
     }
@@ -2230,7 +2271,7 @@ mod tests {
                 })
             });
             let counters = Arc::<Counters>::default();
-            let lengths = [tile + 1, 32, 65, 144];
+            let lengths = [tile + 1, 32, 65, 144, 247, 471];
             for (index, rows) in lengths.into_iter().enumerate() {
                 let bank = &banks[index % 2];
                 let shared = &programs[index % 2];
@@ -2297,6 +2338,11 @@ mod tests {
             let rows = lengths.iter().sum();
             let launches = lengths.iter().map(|n| n.div_ceil(tile)).sum();
             assert_eq!(counters.snapshot(), (2, launches, rows));
+            let padded: usize = lengths
+                .iter()
+                .map(|&n| executed_rows(n, tile, false) - n)
+                .sum();
+            assert_eq!(counters.padding_rows(), padded);
             assert_eq!(counters.staged_bytes(), rows * (K + N) * 4);
             let (allocated, reused) = counters.surface_bytes();
             assert!(allocated > 0);
@@ -2329,6 +2375,10 @@ mod tests {
             [192, 160, 128, 64]
         );
         assert_eq!(executed_rows(336, 192, false), 352);
+        assert_eq!(tail_widths(247, 224, false), (192, 64));
+        assert_eq!(executed_rows(471, 224, false), 480);
+        assert_eq!(tail_widths(225, 224, true), (224, 1));
+        assert_eq!(tail_widths(384, 224, false), (192, 192));
         assert_eq!(
             procedure_widths(160, true).collect::<Vec<_>>(),
             [160, 128, 96, 64, 1]
@@ -2348,13 +2398,17 @@ mod tests {
                 );
                 assert!(widths[1..].iter().all(|&w| w == 1 || w.is_multiple_of(32)));
                 for rows in 1..=tile * 2 + 1 {
-                    let mut left = rows;
-                    let mut expected = 0;
-                    while left > 0 {
-                        let count = left.min(tile);
-                        expected += widths.iter().rev().find(|&&w| w >= count).unwrap();
-                        left -= count;
-                    }
+                    let prefix = rows.div_ceil(tile).saturating_sub(2) * tile;
+                    let expected = if rows <= tile {
+                        *widths.iter().rev().find(|&&w| w >= rows).unwrap()
+                    } else {
+                        widths
+                            .iter()
+                            .flat_map(|&l| widths.iter().map(move |&r| prefix + l + r))
+                            .filter(|&total| total >= rows)
+                            .min()
+                            .unwrap()
+                    };
                     assert_eq!(executed_rows(rows, tile, decode), expected);
                 }
             }
