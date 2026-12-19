@@ -1,6 +1,7 @@
 //! Measure every candidate over the same prompt distribution. A guard can
 //! route individual lengths to its resident whole decoder without reloading.
 use super::*;
+use nxrt_scheduler::fleet::workload::{RouteCost, assign, weighted_mean};
 use std::num::NonZeroU32;
 
 struct Sample {
@@ -42,77 +43,102 @@ impl Mix {
         })
     }
 
-    // Keep search linear in the measured cuts. One deepest owner is
-    // compared with compatible views, then only the best pair is reopened.
+    // Evaluate each measured owner without opening more sessions. Only one
+    // proposed combination consumes a replay slot, regardless of its depth count.
     pub(super) fn combined(&self, config: &Config) -> Option<(Placement, Score)> {
-        let owner = self
-            .trials
-            .iter()
-            .max_by_key(|t| t.placement.cut(self.model))?;
         self.trials
             .iter()
-            .filter_map(|other| {
-                let (placement, workload_ms) = self.combine(owner, other)?;
-                // Conservatively charge both measured setup costs when enabled.
+            .filter_map(|owner| {
+                let (placement, workload_ms, setup_ms) = self.combine(owner, &self.trials)?;
                 Some((
                     placement,
                     Score {
                         schedules: config.schedules(),
                         workload_ms,
-                        setup_ms: owner.setup_ms + other.setup_ms,
+                        setup_ms,
                     },
                 ))
             })
             .min_by(|a, b| a.1.total().total_cmp(&b.1.total()))
     }
 
-    fn combine(&self, owner: &Trial, other: &Trial) -> Option<(Placement, f64)> {
+    fn combine(&self, owner: &Trial, others: &[Trial]) -> Option<(Placement, f64, f64)> {
         use nxrt_apple_placement::fleet::{GuardPrefix, Regions};
-        let cut = other.placement.cut(self.model)?;
-        let mut comparable = other.placement.clone();
-        comparable.cuts.clone_from(&owner.placement.cuts);
-        if cut >= owner.placement.cut(self.model)?
-            || comparable != owner.placement
-            || nxrt_ep_ane::prefill::ProgramPool::default()
-                .prefix_view(&owner.regions, &other.regions)
-                .is_err()
-        {
-            return None;
-        }
-        let mut placement = owner.placement.clone();
-        let mut rows = vec![];
-        let mut costs = vec![];
-        for ((&(length, deep), &(local, short)), sample) in
-            owner.costs.iter().zip(&other.costs).zip(&self.samples)
-        {
-            if length != local {
-                return None;
-            }
-            let selected = if short.is_some_and(|s| deep.is_none_or(|d| s < d)) {
-                rows.push(length);
-                short
-            } else {
-                deep
+        let depth = owner.placement.cut(self.model)?;
+        let pool = nxrt_ep_ane::prefill::ProgramPool::default();
+        let mut trials = vec![owner];
+        for other in others {
+            let Some(cut) = other.placement.cut(self.model) else {
+                continue;
             };
-            if selected.is_some() {
-                placement.guarded_rows.push(length);
+            if cut >= depth {
+                continue;
             }
-            costs.push((sample.weight, selected.or(sample.whole_ms)));
+            let mut comparable = other.placement.clone();
+            for (model, value) in &mut comparable.cuts {
+                if *model == self.model {
+                    *value = depth;
+                }
+            }
+            if comparable == owner.placement
+                && other
+                    .costs
+                    .iter()
+                    .map(|c| c.0)
+                    .eq(owner.costs.iter().map(|c| c.0))
+                && pool.prefix_view(&owner.regions, &other.regions).is_ok()
+            {
+                trials.push(other);
+            }
         }
-        if rows.is_empty() || rows.len() == placement.guarded_rows.len() {
+        if trials.len() < 2 {
             return None;
         }
-        rows.sort_unstable();
-        placement.guarded_rows.sort_unstable();
-        placement.shorter = Some(Combo {
-            owner: owner.regions.clone(),
-            prefix: GuardPrefix {
-                cut,
+        let fallback = self
+            .samples
+            .iter()
+            .map(|s| (s.weight, s.whole_ms))
+            .collect::<Vec<_>>();
+        let costs = trials
+            .iter()
+            .map(|trial| RouteCost {
+                cases_ms: trial.costs.iter().map(|c| c.1).collect(),
+                setup_ms: trial.setup_ms,
+            })
+            .collect::<Vec<_>>();
+        let decision = assign(&fallback, &costs)?;
+        let mut placement = owner.placement.clone();
+        let mut groups = vec![vec![]; trials.len()];
+        for (&(rows, _), choice) in owner.costs.iter().zip(decision.routes) {
+            if let Some(i) = choice {
+                groups[i].push(rows);
+                placement.guarded_rows.push(rows);
+            }
+        }
+        if groups[0].is_empty() {
+            return None;
+        }
+        let mut prefixes = vec![];
+        for (trial, mut rows) in trials.into_iter().zip(groups).skip(1) {
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_unstable();
+            prefixes.push(GuardPrefix {
+                cut: trial.placement.cut(self.model)?,
                 rows,
-                regions: Regions(other.regions.clone()),
-            },
+                regions: Regions(trial.regions.clone()),
+            });
+        }
+        if prefixes.is_empty() {
+            return None;
+        }
+        placement.guarded_rows.sort_unstable();
+        placement.combination = Some(Combo {
+            owner: owner.regions.clone(),
+            prefixes,
         });
-        Some((placement, weighted_mean(&costs)?))
+        Some((placement, decision.workload_ms, decision.setup_ms))
     }
 
     pub(super) fn evaluate(
@@ -133,7 +159,7 @@ impl Mix {
             .as_ref()
             .and_then(|s| s.min_pipeline_gain_percent)
             .unwrap_or(3.);
-        if let Some(combo) = &placement.shorter {
+        if let Some(combo) = &placement.combination {
             ensure!(
                 assigned[self.model] == combo.owner,
                 NoPlacement("reopened guard funding changed")
@@ -164,15 +190,16 @@ impl Mix {
                 extra: index.checked_sub(1),
                 force_whole,
             };
-            let counters = if placement
-                .shorter
-                .as_ref()
-                .is_some_and(|c| c.prefix.rows.contains(&rows))
-            {
+            let branch = placement.combination.as_ref().and_then(|c| {
+                c.prefixes
+                    .iter()
+                    .find(|b| b.rows.binary_search(&rows).is_ok())
+            });
+            let counters = if let Some(branch) = branch {
                 &entry
-                    .shorter
-                    .as_ref()
-                    .context("missing shorter guard counters. Reopen both prefixes")?
+                    .branches
+                    .get(&branch.cut)
+                    .context("missing guard counters. Reopen all calibrated prefixes")?
                     .1
             } else {
                 &entry.counters
@@ -300,17 +327,6 @@ impl Mix {
     }
 }
 
-fn weighted_mean(costs: &[(NonZeroU32, Option<f64>)]) -> Option<f64> {
-    let mut total = 0.;
-    let mut weight = 0.;
-    for &(count, cost) in costs {
-        let w = f64::from(count.get());
-        total += w * cost?;
-        weight += w;
-    }
-    (weight > 0.).then(|| total / weight)
-}
-
 #[test]
 fn a_rare_length_can_veto_a_cut_but_cannot_dominate_its_score() {
     let one = NonZeroU32::MIN;
@@ -353,23 +369,54 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
     };
     let deep = trial(4, 7, [Some(70.), None, None]);
     let mut shallow = trial(2, 5, [Some(80.), Some(85.), None]);
-    let (p, cost) = mix.combine(&deep, &shallow).unwrap();
+    let (p, cost, _) = mix.combine(&deep, std::slice::from_ref(&shallow)).unwrap();
     assert_eq!(cost, 85.);
     assert_eq!(p.guarded_rows, [n(4), n(8)]);
-    assert_eq!(p.shorter.as_ref().unwrap().prefix.rows, [n(8)]);
+    assert_eq!(p.combination.as_ref().unwrap().prefixes[0].rows, [n(8)]);
     assert!(p.replayed_guard(vec![n(4)]).is_err());
     assert!(p.replayed_guard(vec![n(8)]).is_err());
     assert!(p.replayed_guard(vec![n(4), n(6), n(8)]).is_err());
     let mut expanded = p.clone();
     expanded.guarded_rows = vec![n(2), n(4), n(6), n(8)];
-    expanded.shorter.as_mut().unwrap().prefix.rows = vec![n(6), n(8)];
+    expanded.combination.as_mut().unwrap().prefixes[0].rows = vec![n(6), n(8)];
     assert_eq!(expanded.replayed_guard(vec![n(4), n(8)]).unwrap(), p);
+    let mid = trial(3, 6, [None, None, Some(55.)]);
+    let (multi, workload, _) = mix
+        .combine(&deep, &[mid, trial(2, 5, [None, Some(85.), None])])
+        .unwrap();
+    assert_eq!(workload, 70.);
+    assert_eq!(multi.combination.as_ref().unwrap().prefixes.len(), 2);
+    assert_eq!(multi.replayed_guard(vec![n(4), n(6), n(8)]).unwrap(), multi);
+    assert!(multi.replayed_guard(vec![n(4), n(6)]).is_err());
+    assert!(multi.replayed_guard(vec![n(6), n(8)]).is_err());
+    shallow.setup_ms = 6.;
+    assert!(mix.combine(&deep, std::slice::from_ref(&shallow)).is_none());
+    shallow.setup_ms = 0.;
     shallow.placement.staged.push(0);
-    assert!(mix.combine(&deep, &shallow).is_none());
+    assert!(mix.combine(&deep, std::slice::from_ref(&shallow)).is_none());
     shallow.placement.staged.clear();
     shallow.regions[0].1 = n(9);
-    assert!(mix.combine(&deep, &shallow).is_none());
+    assert!(mix.combine(&deep, std::slice::from_ref(&shallow)).is_none());
     shallow.regions[0].1 = n(8);
     mix.samples[2].whole_ms = None;
-    assert!(mix.combine(&deep, &shallow).is_none());
+    assert!(mix.combine(&deep, std::slice::from_ref(&shallow)).is_none());
+
+    // The deepest trial has different execution settings. It must not
+    // prevent compatible shallower owners from competing.
+    mix.samples[2].whole_ms = Some(100.);
+    let mut isolated = trial(8, 9, [None, None, Some(55.)]);
+    isolated.placement.staged.push(0);
+    mix.trials = vec![deep, shallow, isolated];
+    let config = Config {
+        cpu_cores: None,
+        cpu_core_candidates: vec![],
+        ane_weight_bytes: 8,
+        setup_us_per_region: 0,
+        runs: n(1),
+        models: vec![],
+        drift_search: None,
+    };
+    let (chosen, score) = mix.combined(&config).unwrap();
+    assert_eq!(chosen, p);
+    assert_eq!(score.total(), 85.);
 }

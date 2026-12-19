@@ -66,8 +66,8 @@ pub enum Route {
         cut: Option<NonZeroUsize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         extra_rows: Vec<NonZeroUsize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shorter: Option<GuardPrefix>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefixes: Vec<GuardPrefix>,
         regions: Regions,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_wait_us: Option<std::num::NonZeroU16>,
@@ -86,7 +86,7 @@ pub enum Route {
     },
 }
 
-/// Second measured depth using the leading banks of the primary prefix.
+/// Measured alternate depth using the leading banks of the primary prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardPrefix {
@@ -223,33 +223,42 @@ impl FleetPlan {
             }
             if let Route::DecodeGuard {
                 extra_rows,
-                shorter,
+                prefixes,
                 cut,
                 ..
             } = &m.route
             {
-                if let Some(branch) = shorter {
-                    ensure!(
-                        cut.is_some_and(|deep| deep > branch.cut)
-                            && !branch.rows.is_empty()
-                            && branch.rows.len() <= extra_rows.len()
-                            && branch.rows.windows(2).all(|p| p[0] < p[1])
-                            && branch
-                                .rows
-                                .iter()
-                                .all(|&r| r == m.prompt_rows || extra_rows.contains(&r)),
-                        "invalid shorter prefix for '{}'. Choose a shallower cut for a sorted, nonempty proper subset of calibrated lengths",
-                        m.id
-                    );
-                    nxrt_ep_ane::prefill::ProgramPool::default()
-                        .prefix_view(&regions.0, &branch.regions.0)?;
-                }
                 ensure!(
                     extra_rows.windows(2).all(|pair| pair[0] < pair[1])
                         && extra_rows
                             .iter()
                             .all(|&r| r.get() > 1 && r <= m.context && r != m.prompt_rows),
                     "invalid guard lengths for '{}'. Supply sorted distinct multi-row lengths within context excluding prompt_rows",
+                    m.id
+                );
+                let mut routes = nxrt_scheduler::fleet::PrefillRoutes::default();
+                let mut cuts = HashSet::new();
+                let mut assigned = 0usize;
+                for branch in prefixes {
+                    ensure!(
+                        cut.is_some_and(|deep| deep > branch.cut)
+                            && cuts.insert(branch.cut)
+                            && branch.rows.iter().all(
+                                |&r| r == m.prompt_rows || extra_rows.binary_search(&r).is_ok()
+                            ),
+                        "invalid prefill prefix for '{}'. Supply distinct shallower cuts with calibrated lengths",
+                        m.id
+                    );
+                    routes.insert(&branch.rows, branch.cut).with_context(|| {
+                        format!("invalid route for model '{}'. Re-run --serve-plan", m.id)
+                    })?;
+                    assigned += branch.rows.len();
+                    nxrt_ep_ane::prefill::ProgramPool::default()
+                        .prefix_view(&regions.0, &branch.regions.0)?;
+                }
+                ensure!(
+                    assigned <= extra_rows.len(),
+                    "model '{}' needs at least one calibrated length for the primary cut. Re-run --serve-plan",
                     m.id
                 );
                 ensure!(
@@ -383,30 +392,29 @@ impl FleetPlan {
             Route::DecodeGuard {
                 cut: Some(cut),
                 regions,
-                shorter,
+                prefixes,
                 ..
             } => {
                 let mut primary = policy(regions, false, false);
-                let mut alternate = None;
-                if let Some(branch) = shorter {
-                    let model = Arc::new(super::Model {
+                let shared = (!prefixes.is_empty()).then(|| {
+                    Arc::new(super::Model {
                         pool: Arc::default(),
                         funding: Default::default(),
-                    });
-                    Arc::make_mut(&mut primary).siblings = Some(model.clone());
+                    })
+                });
+                Arc::make_mut(&mut primary).siblings = shared.clone();
+                let owner = primary.assigned.clone();
+                let mut pipeline = nxrt_engine::engine::FixedPipeline::new(*cut, primary, false);
+                pipeline.prefill_only = true;
+                for branch in prefixes {
                     let mut other = policy(&branch.regions, false, false);
                     let p = Arc::make_mut(&mut other);
-                    p.siblings = Some(model);
-                    p.prefix_owner = primary.assigned.clone();
+                    p.siblings = shared.clone();
+                    p.prefix_owner = owner.clone();
                     p.prompt_rows = *branch
                         .rows
                         .last()
-                        .context("missing shorter prefix lengths. Recalibrate the plan")?;
-                    alternate = Some((branch, other));
-                }
-                let mut pipeline = nxrt_engine::engine::FixedPipeline::new(*cut, primary, false);
-                pipeline.prefill_only = true;
-                if let Some((branch, other)) = alternate {
+                        .context("missing prefill prefix lengths. Recalibrate the plan")?;
                     pipeline.add_prefill_route(&branch.rows, branch.cut, other)?;
                 }
                 config.fixed_pipeline = Some(pipeline);
@@ -658,7 +666,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
-            shorter: None,
+            prefixes: vec![],
             extra_rows: vec![],
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![]),
@@ -668,7 +676,7 @@ mod tests {
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
-            shorter: None,
+            prefixes: vec![],
             extra_rows: vec![],
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![(1, NonZeroUsize::MIN)]),
@@ -697,8 +705,8 @@ mod tests {
         if let Route::DecodeGuard { extra_rows, .. } = &mut plan.models[0].route {
             extra_rows[0] = NonZeroUsize::new(3).unwrap();
         }
-        if let Route::DecodeGuard { shorter, .. } = &mut plan.models[0].route {
-            *shorter = Some(GuardPrefix {
+        if let Route::DecodeGuard { prefixes, .. } = &mut plan.models[0].route {
+            prefixes.push(GuardPrefix {
                 cut: NonZeroUsize::MIN,
                 rows: vec![NonZeroUsize::new(3).unwrap()],
                 regions: Regions(vec![(7, NonZeroUsize::MIN)]),
@@ -707,11 +715,8 @@ mod tests {
         plan.validate()?;
         for (row, bytes) in [(4, 1), (3, 2)] {
             let mut invalid: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
-            if let Route::DecodeGuard {
-                shorter: Some(branch),
-                ..
-            } = &mut invalid.models[0].route
-            {
+            if let Route::DecodeGuard { prefixes, .. } = &mut invalid.models[0].route {
+                let branch = &mut prefixes[0];
                 branch.rows[0] = NonZeroUsize::new(row).unwrap();
                 branch.regions.0[0].1 = NonZeroUsize::new(bytes).unwrap();
             }
@@ -734,6 +739,38 @@ mod tests {
             &guarded.prefill_load.unwrap().load,
             &primary.load
         ));
+        if let Route::DecodeGuard {
+            prefixes,
+            extra_rows,
+            ..
+        } = &mut plan.models[0].route
+        {
+            extra_rows.push(NonZeroUsize::new(4).unwrap());
+            prefixes.push(GuardPrefix {
+                cut: NonZeroUsize::new(2).unwrap(),
+                rows: vec![NonZeroUsize::new(4).unwrap()],
+                regions: Regions(vec![(9, NonZeroUsize::MIN)]),
+            });
+        }
+        plan.validate()?;
+        plan.configure("local", path, &mut base.clone())?;
+        for (depth, rows) in [
+            (1, vec![4]),
+            (2, vec![3]),
+            (2, vec![2, 4]),
+            (3, vec![4]),
+            (2, vec![]),
+        ] {
+            let mut invalid: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
+            if let Route::DecodeGuard { prefixes, .. } = &mut invalid.models[0].route {
+                prefixes[1].cut = NonZeroUsize::new(depth).unwrap();
+                prefixes[1].rows = rows
+                    .into_iter()
+                    .map(|i| NonZeroUsize::new(i).unwrap())
+                    .collect();
+            }
+            assert!(invalid.validate().is_err());
+        }
         plan.models.pop();
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::Drift;
