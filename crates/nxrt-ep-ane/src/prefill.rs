@@ -8,6 +8,7 @@ mod host_input;
 use host_input::HostInput;
 mod multi;
 mod norm;
+mod output_heads;
 mod packed;
 mod pair;
 mod residual;
@@ -361,7 +362,7 @@ impl Region {
     // their output surfaces during work shared with the host path.
     fn staged_width(&self, node: &Node) -> usize {
         let output = match &self.op {
-            Operation::Multi(group) => group.staged_width(),
+            Operation::Multi(group) => group.staged_width(node),
             _ => self.n,
         };
         match node.op_type.as_str() {
@@ -1038,6 +1039,7 @@ enum Boundary {
     Normalized(norm::Norm),
 }
 struct Projection {
+    layouts: output_heads::Layouts,
     boundary: Boundary,
     post: Option<norm::Post>,
     region: Region,
@@ -1290,6 +1292,16 @@ impl Kernel for Projection {
             {
                 let result = surface.as_f32_slice().map_err(error)?;
                 let valid = &result[..count * n];
+                if let Some(Some(layout)) = self.layouts.get(i) {
+                    let bias = multi::bias(inputs, i)
+                        .map(host::contiguous_f32_slice)
+                        .transpose()?;
+                    layout.publish(y, start, valid, bias)?;
+                    if bias.is_none() {
+                        staged_output += valid.len();
+                    }
+                    continue;
+                }
                 if widths.len() > 1
                     && let Some(bias) = multi::bias(inputs, i)
                 {
@@ -1512,6 +1524,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             .map(HostInput::Rms)
                     };
                     Ok(Box::new(residual::Host {
+                        layouts: output_heads::compile(req.node, shapes)?,
                         projection,
                         transform,
                         post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
@@ -1567,6 +1580,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     program
                 };
                 return Ok(Box::new(Projection {
+                    layouts: output_heads::compile(req.node, shapes)?,
                     post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     boundary: match norm::Norm::compile(
                         self.host.as_ref(),
@@ -1895,6 +1909,7 @@ mod tests {
                 },
             };
             let mut projection = Projection {
+                layouts: Default::default(),
                 boundary: Boundary::Plain,
                 post: None,
                 region,
@@ -2062,6 +2077,7 @@ mod tests {
             let lengths = [tile + 1, 32, 65, 144];
             for rows in lengths {
                 let mut kernel = Projection {
+                    layouts: Default::default(),
                     boundary: Boundary::Plain,
                     post: None,
                     region: Region {

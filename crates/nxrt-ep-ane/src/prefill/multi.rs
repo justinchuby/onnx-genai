@@ -121,11 +121,19 @@ impl Group {
         })
     }
 
-    pub(super) fn staged_width(&self) -> usize {
+    pub(super) fn staged_width(&self, node: &Node) -> usize {
+        // A direct head write replaces the transpose required on the host.
+        let counts = node
+            .attr(output_heads::ATTR)
+            .and_then(Attribute::as_ints)
+            .unwrap_or_default();
         self.widths
             .iter()
             .zip(&self.biases)
-            .filter_map(|(&width, &bias)| (!bias).then_some(width))
+            .enumerate()
+            .filter_map(|(i, (&width, &bias))| {
+                (!bias && counts.get(i).is_none_or(|&h| h <= 1)).then_some(width)
+            })
             .sum()
     }
 
@@ -443,6 +451,7 @@ mod tests {
                     region,
                     shared: shared.clone(),
                     counters: counters.clone(),
+                    layouts: Default::default(),
                     boundary: Boundary::Plain,
                     post: None,
                     immutable: false,
