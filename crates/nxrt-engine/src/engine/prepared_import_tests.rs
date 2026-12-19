@@ -3518,7 +3518,8 @@ fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinatio
         }
         if with_audio {
             facts.extend([
-                ("clip.audio.projector_type".into(), 8, gguf_str("qwen2a")),
+                // This fixture uses the Whisper conv1d.0/1 stem without Qwen2A pooling.
+                ("clip.audio.projector_type".into(), 8, gguf_str("whisper")),
                 (
                     "clip.audio.num_mel_bins".into(),
                     4,
