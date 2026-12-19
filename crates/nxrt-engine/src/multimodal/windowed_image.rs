@@ -502,6 +502,7 @@ impl WindowedImageSession {
         );
         drop(pixels);
         drop(vision);
+        positions.admit_prefill(ids.len(), features.shape[0], 0, self.preparation.budget)?;
         self.run_append(ids, insert_at, &features, rows, positions)
     }
 

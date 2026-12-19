@@ -166,6 +166,42 @@ impl MropePositions {
     pub fn continuation(&self) -> MropeCursor {
         self.continuation
     }
+
+    /// Admit a complete cold prefill against the actual splice inventory and
+    /// the maximum text continuation that may execute after it. This accepts
+    /// only a planner-owned tape and continuation, not a caller's seed tensor.
+    pub(crate) fn admit_prefill(
+        &self,
+        lexical_rows: usize,
+        feature_rows: usize,
+        continuation_rows: usize,
+        context: NonZeroUsize,
+    ) -> anyhow::Result<()> {
+        let rows = lexical_rows
+            .checked_add(feature_rows)
+            .context("MRoPE text plus projected feature rows exceed addressable context; use less text or a smaller image")?;
+        ensure!(
+            self.shape[2] == rows && self.continuation.kv_rows == rows,
+            "MRoPE cold prefill splice has {rows} rows ({lexical_rows} text + {feature_rows} projected features), but the admitted tape and physical continuation have {} and {} rows; bind the matching complete image span",
+            self.shape[2],
+            self.continuation.kv_rows
+        );
+        let rotary = self.continuation.next_rotary_position();
+        ensure!(
+            i64::try_from(continuation_rows)
+                .ok()
+                .and_then(|count| rotary.checked_add(count))
+                .is_some(),
+            "MRoPE rotary continuation from {rotary} with {continuation_rows} text rows exceeds INT64; request fewer output tokens"
+        );
+        ensure!(
+            rows.checked_add(continuation_rows)
+                .is_some_and(|total| total <= context.get()),
+            "MRoPE prefill {rows} and continuation {continuation_rows} exceed the {}-row physical context; use less text or a smaller image",
+            context.get()
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

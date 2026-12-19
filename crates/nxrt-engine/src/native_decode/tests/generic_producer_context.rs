@@ -10,11 +10,77 @@ use nxrt_metadata::{
 use nxrt_model_io::Value;
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+mod worker_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/worker_mrope_embedding.rs"
+    ));
+}
+
+// Prototype binding boundary for the test worker. No Engine request entry
+// point currently accepts this producer's inputs or component overrides.
+fn bind_image_fixture(
+    mut request: PipelineGenerateRequest,
+    plan: &crate::multimodal::positions::MropePositions,
+    features: Value,
+    insertion: usize,
+    worker_context: NonZeroUsize,
+) -> anyhow::Result<PipelineGenerateRequest> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        request.inputs.is_empty()
+            && request.component_overrides.is_empty()
+            && request.session_id.is_none(),
+        "prepared image binding does not accept application inputs, component overrides, or a persistent session"
+    );
+    let GeneratePrompt::TokenIds(ids) = &request.request.prompt else {
+        anyhow::bail!("prepared image binding requires the actual lexical token sequence");
+    };
+    ensure!(
+        (1..ids.len()).contains(&insertion),
+        "invalid image insertion at {insertion} for {} lexical rows",
+        ids.len()
+    );
+    let [feature_rows, 1] = features.shape() else {
+        anyhow::bail!(
+            "test projector must supply [rows,1] features; got {:?}",
+            features.shape()
+        );
+    };
+    let feature_rows =
+        usize::try_from(*feature_rows).context("invalid projected feature row count")?;
+    let options = &mut request.request.options;
+    let context = match options.max_context {
+        Some(requested) => NonZeroUsize::new(requested)
+            .context("requested image context must be positive")?
+            .min(worker_context),
+        None => worker_context,
+    };
+    plan.admit_prefill(ids.len(), feature_rows, options.max_new_tokens, context)?;
+    options.max_context = Some(context.get());
+    let rows = i64::try_from(plan.shape()[2])?;
+    Ok(request
+        .with_input("image.features", features)
+        .with_input(
+            "image.insert_at",
+            Value::from_slice_i64(&[i64::try_from(insertion)?], &[1])?,
+        )
+        .with_input(
+            "image.positions",
+            Value::from_slice_i64(plan.ids(), &[3, 1, rows])?,
+        )
+        .with_input(
+            "image.initial_rotary",
+            Value::from_slice_i64(&[plan.continuation().next_rotary_position()], &[1])?,
+        ))
+}
 
 fn fixture() -> anyhow::Result<(tempfile::TempDir, DecoderAbi)> {
     let root = tempfile::tempdir()?;
@@ -282,12 +348,7 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
 -> anyhow::Result<()> {
     use crate::multimodal::positions::{MropeCursor, MropeSpan};
     use nxrt_ir::{DataType, TensorData, WeightRef};
-    use nxrt_mobius::{
-        builder::{Limits, Parameter},
-        component::TensorBinding,
-        models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
-    };
-    use std::num::NonZeroUsize;
+    use nxrt_mobius::component::TensorBinding;
 
     let (root, mut io) = fixture()?;
     let path = root.path().join("decoder.onnx.textproto");
@@ -317,16 +378,7 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
         logical_shape: vec![32, 1],
         packed_format: None,
     };
-    let artifact = EmbeddingTask.build_with_mrope_prefill(
-        &EmbeddingAssembler::new(
-            Parameter::new(table),
-            SequenceAssembly::InsertDynamicFeatures,
-        )?,
-        Limits {
-            max_nodes: 64,
-            max_inline_bytes: 4096,
-        },
-    )?;
+    let artifact = worker_fixture::mrope_embedding_fixture(table)?;
     let mut graph = artifact.graph;
     let table = *graph
         .initializers()
@@ -447,13 +499,14 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
     let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(16 << 20));
     let grid = nxrt_preprocess::image::ImageGridPlan::from_resized_dimensions((56, 56), 14, 2)?;
     let one = NonZeroUsize::new(1).unwrap();
+    let worker_context = NonZeroUsize::new(16).unwrap();
     let plan = MropeCursor::default().append(
         &[
             MropeSpan::Text(one),
             MropeSpan::StillImage(grid),
             MropeSpan::Text(one),
         ],
-        NonZeroUsize::new(16).unwrap(),
+        worker_context,
     )?;
     assert_eq!(plan.continuation().kv_rows(), 6);
     assert_eq!(plan.continuation().next_rotary_position(), 4);
@@ -465,21 +518,72 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
         stop_on_eos: false,
         ..Default::default()
     };
-    let mut run = |control: Option<&GenerationControl>| {
-        let request = PipelineGenerateRequest::new(GenerateRequest {
+    let request = || {
+        PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(prompt.to_vec()),
             options: options.clone(),
         })
-        .with_input("image.features", Value::from_slice_f32(&[0.; 4], &[4, 1])?)
-        .with_input("image.insert_at", Value::from_slice_i64(&[1], &[1])?)
-        .with_input(
+    };
+    let features = || Value::from_slice_f32(&[0.; 4], &[4, 1]);
+    for spoof in [
+        request().with_input(
             "image.positions",
-            Value::from_slice_i64(plan.ids(), &[3, 1, 6])?,
-        )
-        .with_input(
+            Value::from_slice_i64(&[0; 18], &[3, 1, 6])?,
+        ),
+        request().with_input(
             "image.initial_rotary",
-            Value::from_slice_i64(&[plan.continuation().next_rotary_position()], &[1])?,
+            Value::from_slice_i64(&[i64::MAX], &[1])?,
+        ),
+        request().with_component_override("producer", "other"),
+    ] {
+        let Err(error) = bind_image_fixture(spoof, &plan, features()?, 1, worker_context) else {
+            panic!("application overrides cannot replace trusted image bindings");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("does not accept application inputs")
         );
+    }
+    let Err(error) = bind_image_fixture(
+        request(),
+        &plan,
+        Value::from_slice_f32(&[0.; 3], &[3, 1])?,
+        1,
+        worker_context,
+    ) else {
+        panic!("a shorter actual splice must fail before workflow execution");
+    };
+    assert!(error.to_string().contains("splice has 5 rows"), "{error:#}");
+    let mut too_long = request();
+    too_long.request.options.max_new_tokens = 11;
+    too_long.request.options.max_context = Some(usize::MAX);
+    let Err(error) = bind_image_fixture(too_long, &plan, features()?, 1, worker_context) else {
+        panic!("continuation past the physical context must fail before workflow execution");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("exceed the 16-row physical context"),
+        "{error:#}"
+    );
+    if let Ok(rows) = usize::try_from(i64::MAX) {
+        let mut too_long = request();
+        too_long.request.options.max_new_tokens = rows;
+        let Err(error) = bind_image_fixture(too_long, &plan, features()?, 1, worker_context) else {
+            panic!("rotary coordinate overflow must fail before workflow execution");
+        };
+        assert!(
+            error.to_string().contains("rotary continuation from 4"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(decoder.current_len(), 0);
+
+    // This resets at entry. Retry exercises invocation-scoped carry, not
+    // rollback of a previously committed Engine owner.
+    let mut run = |control: Option<&GenerationControl>| {
+        let request = bind_image_fixture(request(), &plan, features()?, 1, worker_context)?;
         decoder.generate_with_callback_and_staged_observer(
             &prompt,
             &options,
@@ -495,14 +599,14 @@ fn native_worker_routes_complete_image_positions_and_carries_only_rotary_progres
     let forwards = AtomicUsize::new(0);
     let abort = GenerationControl::new().with_checkpoint(move |boundary| {
         if boundary == GenerationBoundary::AfterDecoderForward
-            && forwards.fetch_add(1, Ordering::SeqCst) == 1
+            && forwards.fetch_add(1, Ordering::SeqCst) == 2
         {
-            anyhow::bail!("abort after the first continuation forward")
+            anyhow::bail!("abort after routing the first advanced rotary carry")
         }
         Ok(())
     });
     let error = run(Some(&abort)).unwrap_err();
-    assert!(format!("{error:#}").contains("abort after the first continuation forward"));
+    assert!(format!("{error:#}").contains("abort after routing the first advanced rotary carry"));
     let result = run(None)?;
     assert_eq!(result.token_ids, [9, 12, 15]);
     assert_eq!(decoder.current_len(), 8);

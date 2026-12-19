@@ -7,6 +7,13 @@ use nxrt_mobius::{
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 
+mod worker_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/worker_mrope_embedding.rs"
+    ));
+}
+
 fn table_fixture() -> (tempfile::TempDir, TensorBinding) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("table.safetensors");
@@ -132,20 +139,7 @@ fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_
 #[test]
 fn mrope_embedding_routes_prefill_then_advances_the_distinct_rotary_cursor() {
     let (root, table) = table_fixture();
-    let module = embedding::EmbeddingAssembler::new(
-        nxrt_mobius::builder::Parameter::new(table),
-        SequenceAssembly::InsertDynamicFeatures,
-    )
-    .unwrap();
-    let artifact = embedding::EmbeddingTask
-        .build_with_mrope_prefill(
-            &module,
-            nxrt_mobius::builder::Limits {
-                max_nodes: 64,
-                max_inline_bytes: 4096,
-            },
-        )
-        .unwrap();
+    let artifact = worker_fixture::mrope_embedding_fixture(table).unwrap();
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             artifact.graph,
