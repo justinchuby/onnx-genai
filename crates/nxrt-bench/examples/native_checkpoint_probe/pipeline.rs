@@ -31,6 +31,9 @@ struct Config {
     /// Include two independent mapped decoders under the same total Host cap.
     #[serde(default)]
     compare_replicas: bool,
+    #[serde(default)]
+    ane_linear: bool,
+    ane_tile_rows: Option<NonZeroUsize>,
     #[cfg(feature = "ane")]
     id: Option<String>,
     #[cfg(feature = "ane")]
@@ -39,6 +42,15 @@ struct Config {
 }
 
 impl Config {
+    fn profile(&self, decode: bool) -> nxrt_ep_ane::prefill::Profile {
+        let mut p = apple::profile(decode);
+        p.linear_prefill = self.ane_linear;
+        if let Some(rows) = self.ane_tile_rows {
+            p.tile_rows = rows;
+        }
+        p
+    }
+
     fn prepare(&self) -> Result<Arc<nxrt_engine::PreparedModel>> {
         let mut config = EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
@@ -141,9 +153,9 @@ fn suffix(
 }
 
 struct Candidate {
-    choice: Choice,
+    choice: Option<Choice>,
     #[cfg(feature = "ane")]
-    plan: Option<nxrt_apple_placement::fleet::FleetPlan>,
+    plans: Vec<nxrt_apple_placement::fleet::FleetPlan>,
 }
 
 fn prefix(
@@ -153,7 +165,7 @@ fn prefix(
     tx: mpsc::SyncSender<Chunk>,
     rx: mpsc::Receiver<Reply>,
     ready: mpsc::Receiver<Slots>,
-) -> Result<Option<Candidate>> {
+) -> Result<Candidate> {
     let model = config.prepare()?;
     let tokenizer = model.tokenizer()?;
     let prompts = config
@@ -174,7 +186,8 @@ fn prefix(
     );
     let mut counters = None;
     let mut stage = model.open_fixed_prefix(cut, |cpu| {
-        let ep = apple::provider(cpu, apple::profile(true), None)?;
+        let ep = apple::provider(cpu, config.profile(true), None)?;
+        ep.counters().enable_timing();
         counters = Some(ep.counters());
         Ok(Arc::new(ep))
     })?;
@@ -269,7 +282,7 @@ fn prefix(
     let counters = counters.context("missing stage counters")?;
     println!(
         "{}",
-        json!({"ane":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+        json!({"ane":counters.snapshot(),"ane_timings":counters.timings(),"staged_bytes":counters.staged_bytes()})
     );
     let serial = median(&mut costs[0]);
     let parallel = median(&mut costs[1]);
@@ -290,32 +303,49 @@ fn prefix(
         "{}",
         json!({"cut":cut,"matches_whole":matches,"serial_ms":serial*1000.,"overlap_ms":parallel*1000.})
     );
-    if !matches {
-        return Ok(None);
+    // The worker layout can use the prefix only during prefill. A mismatch
+    // after a split decode must not veto this independently verified route.
+    #[cfg(feature = "ane")]
+    let mut plans = Vec::new();
+    #[cfg(feature = "ane")]
+    if let Some(id) = config.id.as_deref() {
+        let cut = NonZeroUsize::new(cut).context("empty prefix")?;
+        let mut offer = |graph: &nxrt_ir::Graph, prefill_only: bool| -> Result<()> {
+            let offers = config
+                .profile(!prefill_only)
+                .estimate_regions(graph, baseline.rows)?;
+            if !offers.is_empty() {
+                let prefix = Prefix {
+                    cut,
+                    offers,
+                    prefill_only,
+                };
+                plans.push(assignment(config, baseline, id, Some(prefix), true)?);
+            }
+            Ok(())
+        };
+        if matches {
+            offer(stage.compiled_graph(), false)?;
+        }
+        if baseline.rows.get() > 1 {
+            // Fusion boundaries can change with phase. Node IDs and bank
+            // sizes must come from the exact optimized graph being priced.
+            drop(stage);
+            let prefill = model.open_fixed_prefix(cut.get(), |cpu| {
+                Ok(Arc::new(apple::provider(cpu, config.profile(false), None)?))
+            })?;
+            offer(prefill.compiled_graph(), true)?;
+        }
     }
-    Ok(Some(Candidate {
+    Ok(Candidate {
         #[cfg(feature = "ane")]
-        plan: config
-            .id
-            .as_deref()
-            .map(|id| {
-                let offers =
-                    apple::profile(true).estimate_regions(stage.compiled_graph(), baseline.rows)?;
-                assignment(
-                    config,
-                    baseline,
-                    id,
-                    Some((NonZeroUsize::new(cut).context("empty prefix")?, offers)),
-                    true,
-                )
-            })
-            .transpose()?,
-        choice: Choice {
+        plans,
+        choice: matches.then_some(Choice {
             cut,
             overlap: parallel < serial,
             seconds: serial.min(parallel),
-        },
-    }))
+        }),
+    })
 }
 
 fn median(samples: &mut [f64]) -> f64 {
@@ -343,7 +373,19 @@ fn settings(config: &Config) -> EngineConfig {
     settings
 }
 
-fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32>) -> Result<f64> {
+#[derive(serde::Serialize)]
+struct Timing {
+    prefill_ms: f64,
+    decode_ms: f64,
+}
+
+fn generate(
+    engine: &mut Engine,
+    prompt: &[u32],
+    steps: usize,
+    out: &mut Vec<u32>,
+) -> Result<Timing> {
+    let begin = Instant::now();
     let native = engine
         .native_decode_session_mut()
         .context("missing whole-model decoder")?;
@@ -371,7 +413,10 @@ fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32
             decode = Instant::now();
         }
     }
-    Ok(decode.elapsed().as_secs_f64())
+    Ok(Timing {
+        prefill_ms: decode.duration_since(begin).as_secs_f64() * 1000.,
+        decode_ms: decode.elapsed().as_secs_f64() * 1000.,
+    })
 }
 
 struct Reference {
@@ -405,7 +450,8 @@ fn whole(config: &Config) -> Result<Reference> {
         let mut predicted = [vec![], vec![]];
         let mut elapsed = 0.;
         for (prompt, out) in prompts.iter().zip(&mut predicted) {
-            elapsed += generate(&mut engine, prompt, config.decode_steps.get(), out)?;
+            elapsed +=
+                generate(&mut engine, prompt, config.decode_steps.get(), out)?.decode_ms / 1000.;
         }
         let wall = start.elapsed().as_secs_f64();
         println!(
@@ -482,12 +528,21 @@ impl MemoryAuthorityProvider for PairBudget {
     }
 }
 
-fn verify_forwards(engine: &mut Engine, cut: usize, expected: u64) -> Result<()> {
+fn expected_forwards(rounds: u64, total: u64, prefill_only: bool, rows: usize) -> [u64; 3] {
+    let split = if prefill_only {
+        if rows > 1 { rounds } else { 0 }
+    } else {
+        total
+    };
+    [total - split, split, 0]
+}
+
+fn verify_forwards(engine: &mut Engine, cut: usize, expected: [u64; 3]) -> Result<()> {
     let counts = engine
         .native_decode_session_mut()
         .context("missing worker")?
         .fixed_pipeline_counts();
-    let required = (cut != 0).then_some([0, expected, 0]);
+    let required = (cut != 0).then_some(expected);
     ensure!(
         counts == required,
         "cut {cut} expected whole/split/ineligible counts {required:?}, got {counts:?}. Check fixed attention and the plugin Host bindings before deploying"
@@ -519,12 +574,18 @@ fn replicas(
         device: OnceLock::new(),
     });
     let steps = config.decode_steps.get();
-    let expected = config
+    let prefill_only = target
+        .fixed_pipeline
+        .as_ref()
+        .is_some_and(|p| p.prefill_only);
+    let total = config
         .runs
         .get()
         .checked_add(1)
         .and_then(|r| r.checked_mul(steps.checked_add(1)?))
         .context("too many forwards")? as u64;
+    let expected =
+        |rows| expected_forwards(config.runs.get() as u64 + 1, total, prefill_only, rows);
     let source = Engine::prepare_model_source(
         &config.path,
         &target,
@@ -555,15 +616,15 @@ fn replicas(
                     return Ok(0);
                 }
                 let mut out = Vec::new();
-                generate(&mut remote, &prompt, steps, &mut out)?;
+                let timing = generate(&mut remote, &prompt, steps, &mut out)?;
                 if round == 0 {
                     warm = pairs(&mut remote)?;
                 }
-                if results.send(out).is_err() {
+                if results.send((out, timing)).is_err() {
                     return Ok(0);
                 }
             }
-            verify_forwards(&mut remote, cut, expected)?;
+            verify_forwards(&mut remote, cut, expected(prompt.len()))?;
             Ok(pairs(&mut remote)? - warm)
         });
         let mut warm = 0;
@@ -573,8 +634,9 @@ fn replicas(
                 let begin = Instant::now();
                 start.send(())?;
                 let mut out = Vec::new();
-                generate(&mut local, &prompt, steps, &mut out)?;
-                let predicted = [out, replies.recv()?];
+                let first = generate(&mut local, &prompt, steps, &mut out)?;
+                let (other, second) = replies.recv()?;
+                let predicted = [out, other];
                 let wall = begin.elapsed().as_secs_f64();
                 ensure!(
                     predicted == reference.tokens,
@@ -582,7 +644,7 @@ fn replicas(
                 );
                 println!(
                     "{}",
-                    json!({"round":round,"cut":cut,"replicas":true,"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
+                    json!({"round":round,"cut":cut,"replicas":true,"prefill_only":prefill_only,"timings":[first,second],"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
                 );
                 if round > 0 {
                     samples.push(wall);
@@ -590,7 +652,7 @@ fn replicas(
                     warm = pairs(&mut local)?;
                 }
             }
-            verify_forwards(&mut local, cut, expected)?;
+            verify_forwards(&mut local, cut, expected(prompt.len()))?;
             Ok(Choice {
                 cut,
                 overlap: true,
@@ -612,6 +674,12 @@ pub fn run(path: &Path) -> Result<()> {
     ensure!(
         !config.cuts.is_empty() && config.cuts.len() <= 16,
         "supply 1 to 16 candidate cuts"
+    );
+    ensure!(
+        config
+            .ane_tile_rows
+            .is_none_or(|n| i32::try_from(n.get()).is_ok()),
+        "ane_tile_rows must fit a positive signed 32-bit width. Choose a smaller tile"
     );
     let margin = config.min_gain_percent.unwrap_or(3.);
     ensure!(
@@ -662,9 +730,15 @@ pub fn run(path: &Path) -> Result<()> {
                 .map_err(|_| anyhow::anyhow!("suffix panicked"))??;
             result
         })?;
-        let Some(result) = result else { continue };
         #[cfg(feature = "ane")]
-        if let Some(mut plan) = result.plan {
+        for mut plan in result.plans {
+            let pairable = matches!(
+                plan.models[0].route,
+                nxrt_apple_placement::fleet::Route::Pipeline {
+                    prefill_only: false,
+                    ..
+                }
+            );
             let replay = |plan: &nxrt_apple_placement::fleet::FleetPlan| -> Result<_> {
                 let mut target = settings(&config);
                 plan.configure(&plan.models[0].id, &config.path, &mut target)?;
@@ -676,7 +750,7 @@ pub fn run(path: &Path) -> Result<()> {
                 Ok((measured, pairs))
             };
             let (mut measured, _) = replay(&plan)?;
-            if let Some(wait) = config.decode_pair_us {
+            if let Some(wait) = config.decode_pair_us.filter(|_| pairable) {
                 plan.models[0].decode_pair_us = Some(wait);
                 let (paired, count) = replay(&plan)?;
                 if count > 0 && choose(measured, paired, margin).seconds < measured.seconds {
@@ -689,8 +763,11 @@ pub fn run(path: &Path) -> Result<()> {
                 deployment = (measured, Some(plan));
             }
         }
-        if result.choice.seconds < winner.seconds {
-            winner = result.choice;
+        if let Some(choice) = result
+            .choice
+            .filter(|choice| choice.seconds < winner.seconds)
+        {
+            winner = choice;
         }
     }
     let selected = choose(direct, winner, margin);
@@ -714,18 +791,30 @@ pub fn run(path: &Path) -> Result<()> {
 }
 
 #[cfg(feature = "ane")]
+struct Prefix {
+    cut: NonZeroUsize,
+    offers: Vec<nxrt_ep_ane::prefill::RegionEstimate>,
+    prefill_only: bool,
+}
+
+#[cfg(feature = "ane")]
 fn assignment(
     config: &Config,
     reference: &Reference,
     id: &str,
-    prefix: Option<(NonZeroUsize, Vec<nxrt_ep_ane::prefill::RegionEstimate>)>,
+    prefix: Option<Prefix>,
     concurrent: bool,
 ) -> Result<nxrt_apple_placement::fleet::FleetPlan> {
     use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
-    let profile = apple::profile(true);
+    let profile = config.profile(true);
     let mut bytes = 0u64;
     let split = prefix.is_some();
-    let route = if let Some((cut, offers)) = prefix {
+    let route = if let Some(Prefix {
+        cut,
+        offers,
+        prefill_only,
+    }) = prefix
+    {
         let mut regions = Vec::new();
         for offer in offers {
             bytes = bytes
@@ -734,7 +823,7 @@ fn assignment(
             regions.push((offer.node.0, offer.weight_bytes));
         }
         Route::Pipeline {
-            prefill_only: false,
+            prefill_only,
             cut,
             regions: Regions(regions),
         }
@@ -772,6 +861,70 @@ fn choose(direct: Choice, candidate: Choice, margin: f64) -> Choice {
     } else {
         direct
     }
+}
+
+#[test]
+fn verify_each_workers_phase_counts_including_warmup() {
+    assert_eq!(expected_forwards(6, 36, false, 20), [0, 36, 0]);
+    assert_eq!(expected_forwards(6, 36, true, 20), [30, 6, 0]);
+    // The peer of a long request can have a single-token prompt.
+    assert_eq!(expected_forwards(6, 36, true, 1), [36, 0, 0]);
+}
+
+#[cfg(feature = "ane")]
+#[test]
+fn export_preserves_the_priced_phase_and_its_banks() -> Result<()> {
+    use nxrt_apple_placement::fleet::Route;
+    let config: Config = serde_json::from_value(json!({
+        "path":std::env::current_exe()?, "library":"unused",
+        "host_bytes":1048576, "context":512, "prompts":["first","second"],
+        "decode_steps":5, "runs":3, "cuts":[2], "ane_linear":true,"ane_tile_rows":192
+    }))?;
+    let reference = Reference {
+        serial: Choice {
+            cut: 0,
+            overlap: false,
+            seconds: 1.,
+        },
+        tokens: Default::default(),
+        identity: Some([1; 32]),
+        rows: NonZeroUsize::new(192).unwrap(),
+    };
+    for (prefill_only, node) in [(false, 4), (true, 7)] {
+        let profile = config.profile(!prefill_only);
+        assert_eq!(profile.min_rows.get(), if prefill_only { 2 } else { 1 });
+        let prefix = Prefix {
+            cut: NonZeroUsize::new(2).unwrap(),
+            offers: vec![nxrt_ep_ane::prefill::RegionEstimate {
+                node: nxrt_ir::NodeId(node),
+                weight_bytes: NonZeroUsize::new(4096).unwrap(),
+                prefill_saved_us: 8.,
+                decode_saved_us: 0.,
+            }],
+            prefill_only,
+        };
+        let plan = assignment(&config, &reference, "test", Some(prefix), true)?;
+        plan.validate()?;
+        let m = &plan.models[0];
+        assert!(m.ane_linear);
+        assert_eq!(m.ane_tile_rows, Some(profile.tile_rows));
+        assert!(m.decode_pair_us.is_none());
+        let Route::Pipeline {
+            prefill_only: actual,
+            regions,
+            ..
+        } = &m.route
+        else {
+            panic!("missing pipeline")
+        };
+        assert_eq!(*actual, prefill_only);
+        assert_eq!(regions.0[0].0, node);
+    }
+    let direct = assignment(&config, &reference, "test", None, true)?;
+    direct.validate()?;
+    assert!(!direct.models[0].ane_linear);
+    assert_eq!(direct.models[0].ane_tile_rows, None);
+    Ok(())
 }
 
 #[test]

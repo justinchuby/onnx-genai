@@ -2445,12 +2445,25 @@ target/release/nxrt serve --models-config single.json --apple-plan placement.jso
   --host-ram-limit 16GiB --addr 127.0.0.1:8080
 ```
 
+Set `ane_linear` to true to include eligible linear projections in prefill
+costing. Set `ane_tile_rows` to choose a positive procedure width. The
+defaults retain SwiGLU only and use the provider's default tile. The
+standalone `ane_timings` arrays cover multi-row and single-row work in
+that order, including warmup. Each reports dispatch count followed by
+input preparation, synchronous evaluation and output publication in ns.
+`staged_bytes` includes both input and output copies.
+
 The offline `selected` result compares separate stage threads. For HTTP,
-each worker owns both stages and its own KV. The probe replays every
-matching cut through two Native workers with the same funded prefix
-regions and shared program pool. It checks both token sequences and
-requires every forward on both workers to use the cut. A replay failure
-stops export. The `deployment` result compares these pair medians against
+each worker owns both stages and its own KV. The probe replays matching
+cuts through two Native workers with a shared program pool. For multi-row
+prompts it also prices each prefill-only cut on its own optimized graph,
+even if the mixed decode path failed the token comparison. Each candidate
+needs funded regions. Prefill-only workers keep all single-row forwards
+on whole Drift and skip decode pairing. Each replica round includes
+`prefill_only` and per-request `timings` in prompt order. Prefill includes
+reset and first-token selection. Decode covers the remaining steps.
+Both token sequences and the whole and split forward counts for each
+worker must match the candidate's contract. A replay failure stops export. The `deployment` result compares these pair medians against
 the faster of one and two whole Drift workers using the same gain margin.
 Timing excludes HTTP and queueing. Only the final line after successful
 completion is the selected plan. A conflicting explicit `--parallel`
