@@ -1274,6 +1274,10 @@ impl Kernel for Projection {
         let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
         let (inputs, extra) =
             context::split(inputs, matches!(self.boundary, Boundary::Attention(_)))?;
+        let (inputs, gate) = heads::split_gate(
+            inputs,
+            matches!(self.boundary, Boundary::Heads(h) if h.gated),
+        )?;
         let (inputs, skip, normalization) = match (&self.boundary, inputs, &*outputs) {
             (Boundary::Plain, _, _) => (inputs, None, None),
             (
@@ -1478,7 +1482,17 @@ impl Kernel for Projection {
                         ep::DevicePtrMut(dst[..values].as_mut_ptr().cast()),
                     )?;
                 } else if let Boundary::Heads(layout) = self.boundary {
-                    layout.write(src, start, &mut dst[..values])?;
+                    if let Some(gate) = gate {
+                        layout.write_gated(
+                            src,
+                            gate,
+                            start,
+                            &mut dst[..values],
+                            std::convert::identity,
+                        )?;
+                    } else {
+                        layout.write(src, start, &mut dst[..values])?;
+                    }
                 } else if let Some((norm, scale)) = normalization {
                     let src = &src[start * r.k..start * r.k + values];
                     let dest = dst
@@ -1556,7 +1570,8 @@ impl Kernel for Projection {
                 t.output_ns.fetch_add(output_ns, Ordering::Relaxed);
                 t.calls.fetch_add(1, Ordering::Relaxed);
             }
-            let direct = normalization.is_some()
+            let direct = gate.is_some()
+                || normalization.is_some()
                 || (matches!(self.boundary, Boundary::Attention(_)) && staged_attention.is_none());
             let staged_input = if direct { 0 } else { values };
             if staged_input + staged_output > 0 {

@@ -26,6 +26,14 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
         _ => return None,
     };
     let post = n.attr(norm::POST).is_some();
+    if let Some(gate) = n.attr(heads::GATE) {
+        return (n.op_type == LINEAR
+            && gate.as_int() == Some(1)
+            && n.attr(heads::HEADS).is_some()
+            && n.attr(context::OPSET).is_none()
+            && n.inputs().len() == 4 + usize::from(post))
+        .then_some(2);
+    }
     if n.attr(context::OPSET).is_some() {
         return (n.op_type == LINEAR
             && !post
@@ -205,6 +213,7 @@ pub(super) fn plain(n: &Node) -> Node {
     .into();
     node.attributes.remove(norm::POST);
     node.attributes.remove(heads::HEADS);
+    node.attributes.remove(heads::GATE);
     node.attributes.remove(context::OPSET);
     node.attributes.remove(output_heads::ATTR);
     node.attributes.remove(rotary::ATTR);
@@ -280,7 +289,10 @@ pub(super) struct Host {
 }
 impl Host {
     fn args<'a, T>(&self, inputs: &'a [T]) -> &'a [T] {
-        if matches!(self.transform, Some(HostInput::Attention(_))) {
+        if matches!(
+            self.transform,
+            Some(HostInput::Attention(_) | HostInput::Heads(_))
+        ) {
             return &inputs[..inputs.len().min(2)];
         }
         &inputs[..inputs
@@ -435,7 +447,7 @@ impl Kernel for Host {
                     &self.layouts,
                 );
             }
-            Some(HostInput::Attention(_)) => inputs.get(2),
+            Some(HostInput::Attention(_) | HostInput::Heads(_)) => inputs.get(2),
             _ => inputs.last(),
         };
         let (Some(residual), [out]) = (residual, outputs) else {

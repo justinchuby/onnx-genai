@@ -2270,6 +2270,39 @@ fn packed_projection_post_normalization_checks_output_width() {
 }
 
 #[test]
+fn gated_projection_checks_head_broadcast_before_output_normalization() {
+    let op = "BlockQuantizedMatMulResidual";
+    let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 5, 64);
+    n.attributes.insert("input_heads".into(), Attribute::Int(4));
+    n.attributes
+        .insert("input_head_gate".into(), Attribute::Int(1));
+    n.attributes
+        .insert("post_rms_epsilon".into(), Attribute::Float(1e-5));
+    let inputs = |gate| {
+        vec![
+            f32in(vec![sym(0), c(8), c(32)]),
+            NodeIo::default(),
+            f32in(vec![sym(0), c(8), c(64)]),
+            gate,
+            f32in(vec![c(64)]),
+        ]
+    };
+    let shape = vec![sym(0), c(8), c(4), c(1)];
+    assert_eq!(
+        out_shape(&run(&n, inputs(f32in(shape.clone())), 1)),
+        vec![sym(0), c(8), c(64)]
+    );
+    for gate in [
+        tin(DataType::Float16, shape),
+        f32in(vec![sym(0), c(7), c(4), c(1)]),
+        f32in(vec![sym(0), c(8), c(1), c(1)]),
+        f32in(vec![sym(0), c(8), c(4), c(8)]),
+    ] {
+        assert_invalid(try_run(&n, inputs(gate), 1).unwrap_err(), op, "head gate");
+    }
+}
+
+#[test]
 fn masked_attention_projection_checks_cache_and_mask_inputs() {
     let op = "BlockQuantizedMatMulResidual";
     let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 6, 64);

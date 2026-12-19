@@ -88,6 +88,7 @@ impl HostInput {
         const BANKS: usize = multi::MAX_BANKS;
         const PORTS: usize = 1 + 2 * BANKS;
         let (inputs, extra) = context::split(inputs, matches!(self, Self::Attention(_)))?;
+        let (inputs, gate) = heads::split_gate(inputs, matches!(self, Self::Heads(h) if h.gated))?;
         let Some((trailing, args @ [x, ..])) = inputs.split_last() else {
             return Err(error(
                 "host projection requires an activation and a scale or residual",
@@ -145,9 +146,13 @@ impl HostInput {
                         src.len(),
                     )
                 };
-                layout.pack(src, 0, dst.len(), |offset, data| {
-                    dst[offset..offset + data.len()].write_copy_of_slice(data);
-                })?;
+                if let Some(gate) = gate {
+                    layout.write_gated(src, gate, 0, dst, std::mem::MaybeUninit::new)?;
+                } else {
+                    layout.pack(src, 0, dst.len(), |offset, data| {
+                        dst[offset..offset + data.len()].write_copy_of_slice(data);
+                    })?;
+                }
             }
         }
         let mut views = [*x; PORTS];
