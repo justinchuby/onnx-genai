@@ -666,9 +666,42 @@ impl AttnBias for AttnMaskBias<'_> {
         self.mask.bias(b, head, i, j, self.total_seq)
     }
 
+    fn key_prefix(&self, capacity: usize) -> usize {
+        let Mask::Bool { data, shape } = self.mask else {
+            return capacity;
+        };
+        let Some(&width) = shape.last() else {
+            return capacity;
+        };
+        if width == 0 {
+            return 0;
+        }
+        // Broadcast repeats entire rows. Scan each stored row just once
+        // and retain holes for the regular bias epilogue. A causal mask
+        // usually has the widest visible prefix in the final row.
+        let limit = width.min(capacity);
+        let mut end = 0;
+        for row in data.chunks_exact(width).rev() {
+            // Compare 64 bytes at a time over long stretches of padding.
+            let mut suffix = &row[end..limit];
+            while let Some((rest, chunk)) = suffix.split_last_chunk::<64>()
+                && *chunk == [0; 64]
+            {
+                suffix = rest;
+            }
+            if let Some(last) = suffix.iter().rposition(|&x| x != 0) {
+                end += last + 1;
+                if end == limit {
+                    break;
+                }
+            }
+        }
+        end
+    }
+
     #[cfg(any(target_os = "macos", target_os = "ios", test))]
     fn add_row(&self, b: usize, head: usize, i: usize, row: &mut [f32]) {
-        debug_assert_eq!(row.len(), self.total_seq);
+        debug_assert!(row.len() <= self.total_seq);
         let mut end = row.len();
         if let Some(limit) = self.pad_limits[b] {
             end = end.min(limit.max(0) as usize);
@@ -1585,6 +1618,38 @@ mod tests {
         let strided = crate::dtype::borrow_dense_bool("Attention", &view).unwrap();
         assert!(matches!(strided, Cow::Owned(_)));
         assert_eq!(&*strided, &[1, 1]);
+    }
+
+    #[test]
+    fn boolean_key_prefix_keeps_holes_and_covers_every_stored_row() {
+        let prefix = |shape: &[usize], data: &[u8], capacity| {
+            AttnMaskBias {
+                mask: &Mask::Bool {
+                    shape,
+                    data: Cow::Borrowed(data),
+                },
+                is_causal: false,
+                offsets: &[0, 0],
+                pad_limits: &[None, None],
+                total_seq: capacity,
+            }
+            .key_prefix(capacity)
+        };
+        let rows = [0, 1, 0, 0, 0, 1, 0, 255, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for shape in [&[2, 1, 2, 5][..], &[1, 2, 2, 5], &[4, 5]] {
+            assert_eq!(prefix(shape, &rows, 8), 3);
+            assert_eq!(prefix(shape, &rows, 2), 2);
+        }
+        assert_eq!(prefix(&[], &[1], 8), 8);
+        assert_eq!(prefix(&[1], &[1], 8), 1);
+        assert_eq!(prefix(&[0], &[], 8), 0);
+        assert_eq!(prefix(&[3], &[0; 3], 8), 0);
+        let mut padded = [0; 2 * 193];
+        padded[193 + 2] = 1;
+        for index in [3, 63, 64, 65, 128, 192] {
+            padded[index] = 1;
+            assert_eq!(prefix(&[2, 193], &padded, 193), index + 1);
+        }
     }
 
     #[test]
