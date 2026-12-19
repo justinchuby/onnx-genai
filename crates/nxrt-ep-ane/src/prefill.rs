@@ -200,6 +200,8 @@ pub struct Counters {
     program_denials: AtomicUsize,
     timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
+    surface_bytes: AtomicUsize,
+    reused_surface_bytes: AtomicUsize,
     paired: AtomicUsize,
     staged_bytes: AtomicUsize,
     packed_calls: AtomicUsize,
@@ -209,6 +211,15 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Full-tile port bytes requested from the allocator and satisfied by
+    /// another bank, respectively. Excludes allocator rounding and tail views.
+    pub fn surface_bytes(&self) -> (usize, usize) {
+        (
+            self.surface_bytes.load(Ordering::Relaxed),
+            self.reused_surface_bytes.load(Ordering::Relaxed),
+        )
+    }
+
     /// Failed program loads attributed to ANE resource exhaustion. The
     /// original forward error still propagates to the session owner.
     pub fn program_denials(&self) -> usize {
@@ -267,7 +278,7 @@ pub struct MixedPrecisionProvider {
     blockwise: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
-    programs: Mutex<HashMap<BankKey, LocalProgram>>,
+    programs: Mutex<LocalCache>,
     counters: Arc<Counters>,
 }
 impl MixedPrecisionProvider {
@@ -517,15 +528,18 @@ impl Region {
             },
         })
     }
-    fn compile(
-        &self,
-        weights: &[nxrt_ir::TensorBytes],
-        tile: usize,
-        decode: bool,
-        blockwise: bool,
-        pair: bool,
-        counters: &Counters,
-    ) -> Result<Vec<Program>> {
+    fn compile(&self, shared: &SharedProgram, counters: &Counters) -> Result<Vec<Program>> {
+        let weights = &shared.banks;
+        let tile = shared.tile;
+        let decode = shared.decode;
+        let blockwise = shared.blockwise;
+        let pair = shared.pairing.is_some();
+        // Paired calls wait with partial inputs and bypass the group lock.
+        if pair && shared.surfaces.is_some() {
+            return Err(error(
+                "paired ANE requests require private surfaces; use a worker pool",
+            ));
+        }
         let g = ane::Graph::new();
         let formats = self.op.formats();
         if weights.len() != formats.len() {
@@ -672,27 +686,42 @@ impl Region {
                 programs.len()
             )));
         }
+        let mut slots = shared.lock_surfaces()?;
         let mut compiled: Vec<Program> = Vec::with_capacity(programs.len());
         for (((executable, x), ys), width) in
             programs.into_iter().zip(feeds).zip(outputs).zip(widths)
         {
             let input_spec = executable.input(x).map_err(error)?;
-            let surface = |spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
-                if let Some(storage) = full {
-                    // SAFETY: view_as checks size and alignment and retains the allocation.
-                    // A bank lock serializes all procedures and all surface accesses.
-                    // Every port owns separate storage on the largest procedure.
-                    unsafe { storage.view_as(spec).map_err(error) }
+            let mut surface = |port, spec: &ane::TensorSpec, full: Option<&ane::TensorData>| {
+                let size = spec.allocation_size();
+                let key = (port, size);
+                if let Some(storage) = full.or_else(|| slots.as_ref()?.get(&key)) {
+                    // SAFETY: view_as validates size and alignment and retains storage.
+                    // The bank lock covers private views, the surface lock covers
+                    // cross-bank views. Each port is initialized before reading.
+                    let view = unsafe { storage.view_as(spec).map_err(error)? };
+                    if full.is_none() {
+                        counters
+                            .reused_surface_bytes
+                            .fetch_add(size, Ordering::Relaxed);
+                    }
+                    Ok(view)
                 } else {
-                    spec.allocate().map_err(error)
+                    let storage = spec.allocate().map_err(error)?;
+                    counters.surface_bytes.fetch_add(size, Ordering::Relaxed);
+                    if let Some(slots) = slots.as_mut() {
+                        slots.insert(key, storage.clone());
+                    }
+                    Ok(storage)
                 }
             };
-            let input = surface(input_spec, compiled.first().map(|p| &p.input))?;
+            let input = surface(0, input_spec, compiled.first().map(|p| &p.input))?;
             let outputs: Box<[_]> = ys
                 .iter()
                 .enumerate()
                 .map(|(i, &y)| {
                     surface(
+                        i + 1,
                         executable.output(y).map_err(error)?,
                         compiled.first().map(|p| &p.outputs[i]),
                     )
@@ -1048,7 +1077,20 @@ impl ProgramPool {
         Ok(program)
     }
 }
+type SharedSurfaces = Arc<Mutex<Surfaces>>;
+
+#[derive(Default)]
+struct LocalCache {
+    banks: HashMap<BankKey, LocalProgram>,
+    surfaces: HashMap<(usize, Box<[usize]>), SharedSurfaces>,
+}
+
+// Port zero is the input. Keep simultaneous results distinct even when
+// they have identical sizes. Compiler padding can vary across programs.
+type Surfaces = HashMap<(usize, usize), ane::TensorData>;
+
 struct SharedProgram {
+    surfaces: Option<SharedSurfaces>,
     banks: Arc<[nxrt_ir::TensorBytes]>,
     // ANE requests mutate the same input and output surfaces. Serialize each
     // bank independently, including surface access on either side of the run.
@@ -1058,6 +1100,20 @@ struct SharedProgram {
     decode: bool,
     blockwise: bool,
 }
+impl SharedProgram {
+    // Always acquire after the bank. Keep the lease through publication,
+    // including CPU consumers that read a result directly.
+    fn lock_surfaces(&self) -> Result<Option<std::sync::MutexGuard<'_, Surfaces>>> {
+        self.surfaces
+            .as_ref()
+            .map(|s| {
+                s.lock()
+                    .map_err(|_| error("ANE surface cache poisoned; recreate the provider"))
+            })
+            .transpose()
+    }
+}
+
 fn decode_program(bank: &Option<Vec<Program>>, width: usize) -> Result<&Program> {
     bank.as_ref()
         .and_then(|programs| programs.iter().rev().find(|p| p.width == width))
@@ -1200,14 +1256,7 @@ impl Kernel for Projection {
             .map(|p| p.wait);
         let mut guard = shared.programs.lock(pairing.is_some())?;
         if guard.value.is_none() {
-            guard.value = Some(r.compile(
-                &shared.banks,
-                shared.tile,
-                shared.decode,
-                shared.blockwise,
-                shared.pairing.is_some(),
-                &self.counters,
-            )?);
+            guard.value = Some(r.compile(shared, &self.counters)?);
             self.counters.compiled.fetch_add(1, Ordering::Relaxed);
         }
         if let (Some(wait), Some((norm, scale)), Some(skip)) = (pairing, normalization, skip) {
@@ -1275,6 +1324,7 @@ impl Kernel for Projection {
             self.counters.rows.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let _surfaces = shared.lock_surfaces()?;
         let programs = guard
             .value
             .as_ref()
@@ -1585,11 +1635,20 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     .programs
                     .lock()
                     .map_err(|_| error("ANE cache poisoned; recreate the provider"))?;
-                let shared = if let Some(local) = cache.get(&key) {
+                let shared = if let Some(local) = cache.banks.get(&key) {
                     local.program.clone()
                 } else {
                     let candidate = SharedProgram {
                         banks: banks.clone(),
+                        // Worker pools pipeline different banks and may rendezvous
+                        // for paired decode. Preserve their independent bindings.
+                        surfaces: self.pool.is_none().then(|| {
+                            cache
+                                .surfaces
+                                .entry((region.k, region.output_widths().into()))
+                                .or_default()
+                                .clone()
+                        }),
                         programs: Default::default(),
                         pairing: self
                             .pool
@@ -1606,7 +1665,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         Some(pool) => pool.bind(req.node.id(), &key, candidate)?,
                         None => Arc::new(candidate),
                     };
-                    cache.insert(
+                    cache.banks.insert(
                         key,
                         LocalProgram {
                             _owners: banks,
@@ -1895,6 +1954,7 @@ mod tests {
                 &key,
                 SharedProgram {
                     banks: banks.into(),
+                    surfaces: None,
                     programs: Default::default(),
                     pairing: None,
                     tile,
@@ -1967,6 +2027,7 @@ mod tests {
         let bank = nxrt_ir::TensorBytes::from(bytes);
         let shared = Arc::new(SharedProgram {
             banks: vec![bank.clone(); 3].into(),
+            surfaces: None,
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -2141,22 +2202,38 @@ mod tests {
                 selected[2 + col % 32] = 1;
             }
         }
-        let bank = nxrt_ir::TensorBytes::from(bytes);
+        // Reverse the weight rows so stale output from another bank is observable.
+        let reverse: Vec<_> = bytes
+            .chunks_exact(stride)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let banks = [
+            nxrt_ir::TensorBytes::from(bytes),
+            nxrt_ir::TensorBytes::from(reverse),
+        ];
         for blockwise in [false, true] {
             if blockwise && format != Format::Q4_0 {
                 continue;
             }
-            let shared = Arc::new(SharedProgram {
-                banks: Arc::new([bank.clone()]),
-                programs: Default::default(),
-                pairing: None,
-                tile,
-                blockwise,
-                decode: false,
+            let surfaces = Arc::default();
+            let programs = banks.each_ref().map(|bank| {
+                Arc::new(SharedProgram {
+                    banks: Arc::new([bank.clone()]),
+                    surfaces: Some(Arc::clone(&surfaces)),
+                    programs: Default::default(),
+                    pairing: None,
+                    tile,
+                    blockwise,
+                    decode: false,
+                })
             });
             let counters = Arc::<Counters>::default();
             let lengths = [tile + 1, 32, 65, 144];
-            for rows in lengths {
+            for (index, rows) in lengths.into_iter().enumerate() {
+                let bank = &banks[index % 2];
+                let shared = &programs[index % 2];
                 let mut kernel = Projection {
                     layouts: Default::default(),
                     boundary: Boundary::Plain,
@@ -2209,23 +2286,32 @@ mod tests {
                 kernel.execute(&[x, w], &mut [y()])?;
                 assert!(out[0].is_nan() && out[rows * N + 1].is_nan());
                 for (x, y) in data.chunks_exact(K).zip(out[1..].chunks_exact(N)) {
-                    assert_eq!(&x[K / 2..K / 2 + N], y);
+                    let expected = &x[K / 2..K / 2 + N];
+                    if index % 2 == 0 {
+                        assert_eq!(expected, y);
+                    } else {
+                        assert!(expected.iter().rev().eq(y));
+                    }
                 }
             }
             let rows = lengths.iter().sum();
             let launches = lengths.iter().map(|n| n.div_ceil(tile)).sum();
-            assert_eq!(counters.snapshot(), (1, launches, rows));
+            assert_eq!(counters.snapshot(), (2, launches, rows));
             assert_eq!(counters.staged_bytes(), rows * (K + N) * 4);
+            let (allocated, reused) = counters.surface_bytes();
+            assert!(allocated > 0);
+            assert_eq!(allocated, reused);
+            let other = programs[1].programs.lock(false)?;
+            let other = &other.value.as_ref().unwrap()[0];
+            assert_ne!(other.input.base_address(), other.outputs[0].base_address());
+            let shared = &programs[0];
             let guard = shared.programs.lock(false)?;
             let programs = guard.value.as_ref().unwrap();
             for procedure in programs {
-                assert_eq!(
-                    procedure.input.base_address(),
-                    programs[0].input.base_address()
-                );
+                assert_eq!(procedure.input.base_address(), other.input.base_address());
                 assert_eq!(
                     procedure.outputs[0].base_address(),
-                    programs[0].outputs[0].base_address()
+                    other.outputs[0].base_address()
                 );
             }
         }

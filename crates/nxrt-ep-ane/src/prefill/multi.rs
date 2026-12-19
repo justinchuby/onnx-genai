@@ -437,6 +437,7 @@ mod tests {
         for blockwise in [false, true] {
             let shared = Arc::new(SharedProgram {
                 banks: banks.clone(),
+                surfaces: None,
                 programs: Default::default(),
                 pairing: None,
                 tile: 128,
