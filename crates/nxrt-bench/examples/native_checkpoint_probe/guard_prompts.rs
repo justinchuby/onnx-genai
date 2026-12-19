@@ -56,12 +56,6 @@ pub(super) fn calibrate(
     Ok(accepted)
 }
 
-#[derive(Default)]
-struct Samples {
-    wall: Vec<f64>,
-    latency: Vec<LatencySamples>,
-}
-
 /// A missing whole cost means Drift missed a latency limit. A missing
 /// guard cost disqualifies this length, even when its warmup ran on ANE.
 pub(super) struct Comparison {
@@ -108,7 +102,7 @@ pub(super) fn compare(
     let mut costs = [0.; 2];
     let mut eligible = [true; 2];
     for arrival in mix {
-        let mut pair = [Samples::default(), Samples::default()];
+        let mut pair = [RoundSamples::default(), RoundSamples::default()];
         for round in 0..config.runs.get() {
             for offset in 0..2 {
                 let side = (round + offset) % 2;
@@ -131,24 +125,14 @@ pub(super) fn compare(
                     );
                     dispatched = true;
                 }
-                let sample = &mut pair[side];
-                sample.wall.push(wall);
-                sample
-                    .latency
-                    .resize_with(workers.len(), LatencySamples::default);
-                for (stats, request) in sample.latency.iter_mut().zip(&requests) {
-                    stats.record(request);
-                }
+                pair[side].record(config, wall, &requests)?;
             }
         }
         for (i, sample) in pair.iter_mut().enumerate() {
-            costs[i] += median(&mut sample.wall) * f64::from(arrival.weight.get());
-            eligible[i] &= meets_limits(
-                config,
-                &mut sample.latency,
-                arrival.schedule,
-                ["guard_whole", "guard_trial"][i],
-            );
+            let (cost, pass) =
+                sample.summarize(config, arrival.schedule, ["guard_whole", "guard_trial"][i]);
+            costs[i] += cost * f64::from(arrival.weight.get());
+            eligible[i] &= pass;
         }
     }
     let weight: f64 = mix.iter().map(|a| f64::from(a.weight.get())).sum();
