@@ -754,6 +754,7 @@ fn assignment(
             context: config.context,
             prompt_rows: reference.rows,
             ane_blockwise: false,
+            ane_linear: split && profile.linear_prefill,
             ane_direct_input: split,
             ane_tile_rows: split.then_some(profile.tile_rows),
             decode_pair_us: None,

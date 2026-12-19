@@ -22,6 +22,7 @@ pub struct ApplePlacement {
     pub decode: bool,
     /// Preserve Q4_0 codes as blockwise constants during MIL lowering.
     pub blockwise: bool,
+    linear_prefill: bool,
     direct_input: bool,
     decode_pair_us: Option<std::num::NonZeroU16>,
     tile_rows: NonZeroUsize,
@@ -54,6 +55,7 @@ impl ApplePlacement {
     fn profile(&self) -> nxrt_ep_ane::prefill::Profile {
         nxrt_ep_ane::prefill::Profile {
             tile_rows: self.tile_rows,
+            linear_prefill: self.linear_prefill,
             ..provider::profile(self.decode)
         }
     }
@@ -66,6 +68,7 @@ impl ApplePlacement {
             decode_steps: 32,
             calibrate_projection: false,
             blockwise: false,
+            linear_prefill: false,
             direct_input: true,
             decode_pair_us: None,
             tile_rows: provider::profile(decode).tile_rows,

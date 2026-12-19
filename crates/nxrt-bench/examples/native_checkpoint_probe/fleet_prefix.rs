@@ -82,8 +82,7 @@ impl std::fmt::Debug for Prefix {
 
 impl Prefix {
     pub fn new(model: &Model, rows: NonZeroUsize, admission: Arc<Admission>) -> Self {
-        let mut profile = apple::profile(model.ane_decode);
-        profile.tile_rows = model.ane_tile_rows;
+        let profile = model.profile(model.ane_decode);
         Self {
             rows,
             profile,
