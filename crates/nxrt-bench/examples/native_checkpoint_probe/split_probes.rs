@@ -1,7 +1,7 @@
 //! Use measured primary work to prioritize independent prefill handoffs.
 //! A proposal still has to pass normal calibration and replay.
 use super::*;
-use nxrt_scheduler::fleet::workload::weighted_mean;
+use nxrt_scheduler::fleet::workload::{JointSearch, weighted_mean};
 use std::num::NonZeroU32;
 
 fn eligible<'a>(config: &'a Config, search: &'a DriftSearch) -> impl Iterator<Item = usize> + 'a {
@@ -34,10 +34,6 @@ pub(super) fn reserve(
     plans: &[Placement],
 ) -> anyhow::Result<usize> {
     let Some(limit) = search.split_probes else {
-        ensure!(
-            search.split_retries.is_none(),
-            "split_retries requires split_probes. Set a shortlist size or omit split_retries"
-        );
         return Ok(0);
     };
     ensure!(
@@ -76,11 +72,58 @@ pub(super) fn reserve(
         !sizes.is_empty(),
         "split_probes has no eligible handoff. Provide a fixed-attention model with positive decode_steps or omit split_probes"
     );
+    let extra = joint_search(config).remaining();
+    ensure!(
+        search.joint_split_probes.is_none() || extra > 0,
+        "joint_split_probes needs two eligible splits. Increase split_probes and provide two fixed-attention models with decode steps"
+    );
     sizes.sort_unstable_by(|a, b| b.cmp(a));
     Ok(sizes
         .into_iter()
         .take(limit.get())
-        .fold(0, usize::saturating_add))
+        .fold(extra, usize::saturating_add))
+}
+
+pub(super) fn joint_search(config: &Config) -> JointSearch {
+    let Some(search) = &config.drift_search else {
+        return JointSearch::new(0, 0);
+    };
+    let owners = search
+        .split_probes
+        .map_or(0, NonZeroUsize::get)
+        .min(eligible(config, search).count());
+    JointSearch::new(
+        owners,
+        search.joint_split_probes.map_or(0, NonZeroUsize::get),
+    )
+}
+
+pub(super) fn combine(search: &mut JointSearch, scores: &[(Placement, Score)]) -> Vec<Placement> {
+    // A retry changes the fleet-wide region limit. It cannot be transplanted
+    // as an independent model option. Guards and cuts have separate searches.
+    let measured = scores
+        .iter()
+        .filter(|(p, _)| p.recovery.is_none() && p.cuts.is_empty() && p.decode_guard.is_none())
+        .map(|(p, s)| (p.decode_only.as_slice(), s.total(), p));
+    search
+        .propose(measured)
+        .into_iter()
+        .map(|(anchor, extra)| {
+            let mut next = anchor.clone();
+            let i = extra.decode_only[0];
+            next.whole.retain(|&j| j != i);
+            next.decode_only.push(i);
+            next.tile_rows.extend_from_slice(&extra.tile_rows);
+            next.staged.extend_from_slice(&extra.staged);
+            next.literal.extend_from_slice(&extra.literal);
+            next.swiglu_only.extend_from_slice(&extra.swiglu_only);
+            println!(
+                "{}",
+                json!({"joint_split_anchor":anchor,"additional_split":extra})
+            );
+            next
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

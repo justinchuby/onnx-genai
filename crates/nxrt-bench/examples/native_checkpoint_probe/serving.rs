@@ -64,6 +64,8 @@ struct DriftSearch {
     include_split: bool,
     /// Probe this many single-owner splits after measuring the whole fleet.
     split_probes: Option<NonZeroUsize>,
+    /// Additional measured trials combining qualified independent splits.
+    joint_split_probes: Option<NonZeroUsize>,
     /// Additional smaller admissions per shortlisted split on prediction mismatch.
     split_retries: Option<NonZeroUsize>,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
@@ -381,6 +383,16 @@ impl Config {
             !search.eligible.is_empty(),
             "drift_search needs eligible model indices"
         );
+        if search.split_probes.is_none() {
+            ensure!(
+                search.joint_split_probes.is_none(),
+                "joint_split_probes requires split_probes. Set a shortlist of at least two models or omit joint_split_probes"
+            );
+            ensure!(
+                search.split_retries.is_none(),
+                "split_retries requires split_probes. Set a shortlist size or omit split_retries"
+            );
+        }
         #[cfg(feature = "ane")]
         for (pos, &i) in search.adaptive_prefill.iter().enumerate() {
             ensure!(
@@ -1949,10 +1961,11 @@ impl DriftSearch {
     }
 
     fn ceiling(&self, drift: &Placement, scores: &[(Placement, Score)]) -> Option<f64> {
-        // Keep the reference and all trials that may generate retries intact.
+        // Keep reference, retry and joint search measurements intact.
         if !self.prune_calibration
             || !self.whole_reference
-            || (self.split_retries.is_some() && drift.cuts.is_empty())
+            || ((self.split_retries.is_some() || self.joint_split_probes.is_some())
+                && drift.cuts.is_empty())
             || drift.decode_guard.is_some()
             || drift.whole.len() == self.eligible.len()
         {
@@ -2247,7 +2260,14 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let mut primary_setup_ms = 0.;
     #[cfg(feature = "ane")]
     let mut weighted = weighted_prompts::Mix::new(&config);
-    while let Some(drift) = pending.pop_front() {
+    let mut joint = split_probes::joint_search(&config);
+    loop {
+        if pending.is_empty() {
+            pending.extend(split_probes::combine(&mut joint, &scores));
+        }
+        let Some(drift) = pending.pop_front() else {
+            break;
+        };
         #[cfg(feature = "ane")]
         let mut approved = vec![];
         let config = config.for_candidate(&drift);
@@ -3426,6 +3446,94 @@ mod tests {
     }
 
     #[test]
+    fn joint_probes_reserve_slots_and_carry_only_compatible_winners() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1),model(1),model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1,2], "max_sessions":3,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "prune_calibration":true,"joint_split_probes":3,"max_candidates":6
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("joint_split_probes")
+        );
+        config.drift_search.as_mut().unwrap().split_probes = NonZeroUsize::new(1);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("two eligible")
+        );
+        config.drift_search.as_mut().unwrap().split_probes = NonZeroUsize::new(3);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(7).unwrap();
+        let base = config.placements()?.remove(0);
+        let single = |i| Placement {
+            whole: base.whole.iter().copied().filter(|&j| j != i).collect(),
+            decode_only: vec![i],
+            ..Default::default()
+        };
+        let mut first = single(0);
+        first.tile_rows.push((0, NonZeroUsize::new(96).unwrap()));
+        let mut next = single(2);
+        next.literal.push(2);
+        next.staged.push(2);
+        next.swiglu_only.push(2);
+        let mut guard = single(1);
+        guard.decode_guard = Some(1);
+        let score = |ms, setup| scored_cut(0, ms, setup).1;
+        let mut scores = vec![
+            (base.clone(), score(100., 0.)),
+            (single(0), score(10., 20.)),
+            (first, score(12., 2.)),
+            (single(1), score(50., 0.)),
+            (next, score(15., 0.)),
+            (guard, score(1., 0.)),
+        ];
+        assert_eq!(
+            config
+                .drift_search
+                .as_ref()
+                .unwrap()
+                .ceiling(&single(1), &scores),
+            None
+        );
+        let mut search = split_probes::joint_search(&config);
+        let pairs = split_probes::combine(&mut search, &scores);
+        assert_eq!(pairs.len(), 2);
+        let best = &pairs[0];
+        assert_eq!(best.whole, [1]);
+        assert_eq!(best.decode_only, [0, 2]);
+        assert!(split_probes::tile_owner(best).is_none());
+        let applied = config.for_candidate(best);
+        assert_eq!(applied.models[0].ane_tile_rows.get(), 96);
+        assert_eq!(best.literal, [2]);
+        assert_eq!(best.staged, [2]);
+        assert_eq!(best.swiglu_only, [2]);
+        // Only the second pair qualified for further measurement.
+        scores.push((pairs[1].clone(), score(9., 0.)));
+        let triple = split_probes::combine(&mut search, &scores);
+        assert_eq!(triple[0].decode_only, [0, 1, 2]);
+        assert!(triple[0].whole.is_empty());
+        assert_eq!(triple[0].staged, [2]);
+        assert!(split_probes::combine(&mut search, &scores).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn split_probes_rank_warm_work_and_reserve_the_largest_variant_bundle() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
@@ -3694,6 +3802,7 @@ mod tests {
                 prune_calibration: false,
                 include_split: false,
                 split_probes: None,
+                joint_split_probes: None,
                 split_retries: None,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
