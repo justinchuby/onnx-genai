@@ -2523,6 +2523,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-apple-placement"
+version = "0.1.0-dev.8"
+dependencies = [
+ "anyhow",
+ "nxrt-engine",
+ "nxrt-ep-ane",
+ "nxrt-ep-api",
+ "nxrt-ir",
+ "nxrt-scheduler",
+ "nxrt-session",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "nxrt-bench"
 version = "0.1.0-dev.8"
 dependencies = [
@@ -2531,21 +2547,29 @@ dependencies = [
  "criterion",
  "cudarc",
  "half",
+ "libc",
+ "nxrt-apple-placement",
  "nxrt-engine",
+ "nxrt-ep-ane",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
+ "nxrt-ep-qnn",
  "nxrt-hostmon",
  "nxrt-ir",
  "nxrt-kv",
  "nxrt-loader",
+ "nxrt-memory-governor",
  "nxrt-metadata",
  "nxrt-model-io",
  "nxrt-ort",
  "nxrt-runtime-config",
+ "nxrt-scheduler",
  "nxrt-session",
  "nxrt-tracer",
  "prost",
+ "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tokenizers 1.0.0",
  "tokio",
@@ -2691,11 +2715,9 @@ dependencies = [
  "libc",
  "memmap2",
  "nxrt-cuda-memory",
- "nxrt-ep-ane",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
- "nxrt-ep-qnn",
  "nxrt-fancy-regex",
  "nxrt-ir",
  "nxrt-kv",
@@ -3455,6 +3477,7 @@ dependencies = [
  "hyper-util",
  "image",
  "libc",
+ "nxrt-apple-placement",
  "nxrt-engine",
  "nxrt-fancy-regex",
  "nxrt-loader",

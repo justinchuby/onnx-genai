@@ -98,3 +98,14 @@ scripts/compare_runtimes.sh
 
 Each runtime specification is `NAME|BASE_URL|MODEL|FORMAT|SETTINGS`. Keep format and
 quantization labels exact; a comparison across unlabeled quantizations is not meaningful.
+
+## Native checkpoint probe
+
+Build the offline measurement client from the workspace root.
+
+```sh
+cargo build --release --locked -p nxrt-bench --no-default-features --features checkpoint --example native_checkpoint_probe
+```
+
+On Apple Silicon use `--features ane` for fleet plan export.
+See [Apple placement](../nxrt-apple-placement/README.md) for the planning and replay contracts.

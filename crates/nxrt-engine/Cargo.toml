@@ -63,7 +63,6 @@ name = "native_cuda_default_off_state_capture_gpu"
 required-features = ["native-cuda"]
 
 [features]
-ane = ["native-backend", "dep:nxrt-ep-ane"]
 # Deterministic observation of actual interpreted/speculative selection; no output substitution.
 workflow-test-support = []
 default = ["cuda-13000", "native-backend"]
@@ -185,14 +184,7 @@ tempfile = "3"
 # per-platform upstream -- hand-declaring it got the macOS field widths wrong.
 libc = "0.2"
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-nxrt-ep-ane = { path = "../nxrt-ep-ane", version = "=0.1.0-dev.8", optional = true }
-
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
-nxrt-ep-ane = { path = "../nxrt-ep-ane" }
-
 [dev-dependencies]
-nxrt-ep-qnn = { workspace = true }
 nxrt-virtual-memory = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 upstream-fancy-regex = { package = "fancy-regex", version = "=0.17.0" }
@@ -201,7 +193,3 @@ proptest = "1.9"
 
 [lints]
 workspace = true
-
-[[example]]
-name = "native_checkpoint_probe"
-required-features = ["native-backend"]

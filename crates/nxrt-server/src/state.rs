@@ -471,7 +471,7 @@ pub struct ServerConfig {
     /// Engine configuration, including KV cache storage dtype.
     pub engine_config: EngineConfig,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-    pub apple_plan: Option<Arc<nxrt_engine::apple::fleet::FleetPlan>>,
+    pub apple_plan: Option<Arc<nxrt_apple_placement::fleet::FleetPlan>>,
 }
 
 impl Default for ServerConfig {

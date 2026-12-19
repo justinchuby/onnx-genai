@@ -1,7 +1,8 @@
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 //! Opt-in host-owned mixed execution on Apple silicon.
 pub mod fleet;
-mod provider;
-use crate::native_decode::{HostPlacement, HostPlacementRun};
+pub mod provider;
+use nxrt_engine::native_decode::{HostPlacement, HostPlacementRun};
 
 use anyhow::{Result, ensure};
 use nxrt_ep_ane::prefill::{Admission, Counters};
@@ -38,7 +39,7 @@ pub struct ApplePlacement {
 struct Model {
     pool: Arc<nxrt_ep_ane::prefill::ProgramPool>,
     // Destroy programs before releasing the single model-level reservation.
-    funding: OnceLock<(Vec<(u32, usize)>, crate::ProcessorExternalAdmission)>,
+    funding: OnceLock<(Vec<(u32, usize)>, nxrt_engine::ProcessorExternalAdmission)>,
 }
 
 impl std::fmt::Debug for Model {
@@ -154,7 +155,7 @@ impl HostPlacementRun for PlacementRun {
     fn commit(
         &self,
         graph: &nxrt_ir::Graph,
-        scope: &crate::ProcessorAllocationScope,
+        scope: &nxrt_engine::ProcessorAllocationScope,
     ) -> Result<()> {
         let policy = &self.worker_policy;
         let regions = policy
@@ -216,8 +217,8 @@ impl HostPlacementRun for PlacementRun {
                 "ANE worker placement differs from the primary owner. Reload the original model with the same placement"
             );
         } else {
-            let grant =
-                scope.reserve_external(bytes, crate::ProcessorAllocationRole::DerivedWeights)?;
+            let grant = scope
+                .reserve_external(bytes, nxrt_engine::ProcessorAllocationRole::DerivedWeights)?;
             model.funding.set((slots, grant)).map_err(|_| {
                 anyhow::anyhow!(
                     "concurrent ANE primary admission. Start the primary before its workers"

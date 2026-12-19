@@ -3,6 +3,9 @@
 #[path = "fleet_prefix.rs"]
 mod fleet_prefix;
 #[cfg(feature = "ane")]
+#[path = "guard_cuts.rs"]
+mod guard_cuts;
+#[cfg(feature = "ane")]
 #[path = "guard_prompts.rs"]
 mod guard_prompts;
 #[cfg(feature = "ane")]
@@ -101,7 +104,7 @@ struct DriftSearch {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Combo {
     owner: Vec<(u32, NonZeroUsize)>,
-    prefix: nxrt_engine::apple::fleet::GuardPrefix,
+    prefix: nxrt_apple_placement::fleet::GuardPrefix,
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -631,6 +634,8 @@ struct Ready {
     shorter: Option<(Arc<Admission>, Arc<Counters>)>,
     #[cfg(feature = "ane")]
     residuals: usize,
+    #[cfg(feature = "ane")]
+    offer_depths: Option<Vec<NonZeroUsize>>,
     prefix: Option<Arc<std::sync::OnceLock<fleet_prefix::Prepared>>>,
     #[cfg(feature = "ane")]
     identity: Option<[u8; 32]>,
@@ -873,7 +878,7 @@ fn serve(
         pipeline.prefill_only = !model.ane_decode;
         #[cfg(feature = "ane")]
         if let Some((_, other, branch)) = &alternate {
-            pipeline.set_shorter_prefix(branch.rows.clone(), branch.cut, other.clone())?;
+            pipeline.add_prefill_route(&branch.rows, branch.cut, other.clone())?;
         }
         target.fixed_pipeline = Some(pipeline);
     }
@@ -882,6 +887,21 @@ fn serve(
     } else {
         None
     };
+    #[cfg(feature = "ane")]
+    let state_layers = engine
+        .as_ref()
+        .filter(|_| split && matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
+        .and_then(|engine| engine.metadata().decoder_io())
+        .and_then(|io| {
+            let [group] = io.state_groups.as_slice() else {
+                return None;
+            };
+            group
+                .ports
+                .iter()
+                .map(|port| Some((port.input.clone(), port.layer?)))
+                .collect::<Option<std::collections::HashMap<_, _>>>()
+        });
     let mut host;
     let mut profile = apple::profile(model.ane_decode && !split);
     profile.tile_rows = model.ane_tile_rows;
@@ -973,6 +993,16 @@ fn serve(
             identity: source.import_identity(),
             #[cfg(feature = "ane")]
             residuals: source.fixed_residual_count(),
+            #[cfg(feature = "ane")]
+            offer_depths: match state_layers {
+                Some(layers) => guard_cuts::offer_depths(
+                    native.compiled_graph(),
+                    &layers,
+                    source.fixed_residual_count(),
+                    &offers,
+                )?,
+                None => None,
+            },
             offers,
             admission,
             counters,
@@ -1797,15 +1827,18 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                             .as_ref()
                             .and_then(|s| s.guard_cut_probes)
                     {
-                        let cuts = guard_prompts::suggest_cuts(&_ready[i], &assigned[i], probes);
+                        let cuts = guard_cuts::suggest_cuts(
+                            &_ready[i],
+                            &assigned[i],
+                            probes,
+                            &config.models[i].prefill_cuts,
+                        );
                         println!(
                             "{}",
-                            json!({"guard_cut_model":i,"residuals":_ready[i].residuals,"suggested_cuts":cuts})
+                            json!({"guard_cut_model":i,"residuals":_ready[i].residuals,"offer_depths":_ready[i].offer_depths,"suggested_cuts":cuts})
                         );
                         for cut in cuts {
-                            if !config.models[i].prefill_cuts.contains(&cut) {
-                                pending.push_back(drift.with_cut(i, cut, true));
-                            }
+                            pending.push_back(drift.with_cut(i, cut, true));
                         }
                     }
                     if assigned[i].is_empty() {
@@ -2095,7 +2128,7 @@ fn with_workers<T>(
         verify(config, &ready, drift)?;
         #[cfg(feature = "ane")]
         if _validated && config.models.iter().any(|m| m.id.is_some()) {
-            use nxrt_engine::apple::fleet::{Assignment, FleetPlan, Regions, Route};
+            use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
             let drift = validation.guard.as_ref().unwrap_or(drift);
             let mut models = vec![];
             for (i, slots) in assigned.into_iter().enumerate() {
@@ -2242,6 +2275,8 @@ mod tests {
             identity: None,
             #[cfg(feature = "ane")]
             residuals: 0,
+            #[cfg(feature = "ane")]
+            offer_depths: None,
             offers: vec![RegionEstimate {
                 node: nxrt_ir::NodeId(42),
                 weight_bytes: NonZeroUsize::new(100).unwrap(),
@@ -2270,7 +2305,9 @@ mod tests {
                 ..full.offers[0].clone()
             })
             .collect();
-        use guard_prompts::suggest_cuts;
+        let suggest_cuts = |ready: &Ready, banks: &[(u32, NonZeroUsize)], count| {
+            guard_cuts::suggest_cuts(ready, banks, count, &[])
+        };
         assert_eq!(
             suggest_cuts(&full, &banks[..1], nz(3)),
             [nz(3), nz(6), nz(9)]

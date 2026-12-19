@@ -1,0 +1,25 @@
+[package]
+name = "nxrt-apple-placement"
+description = "Apple Silicon placement adapter for nxrt engine clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+anyhow.workspace = true
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false, features = ["native-backend"] }
+nxrt-ep-ane = { path = "../nxrt-ep-ane", version = "=0.1.0-dev.8" }
+nxrt-ep-api.workspace = true
+nxrt-ir.workspace = true
+nxrt-scheduler.workspace = true
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

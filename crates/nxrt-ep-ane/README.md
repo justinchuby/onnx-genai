@@ -5,6 +5,8 @@ This opt-in macOS arm64 plugin lowers a closed nxrt graph to MIL with
 It requires private AppleNeuralEngine APIs and permission to allocate IOSurfaces.
 Recheck hardware execution after OS updates.
 
+[Apple placement](../nxrt-apple-placement/README.md) owns deployment plans and mixed execution policy binding.
+
 ## Build and verify
 
 Run from the workspace root on Apple Silicon.
@@ -109,8 +111,8 @@ a single `PackedMatMul` through the trusted plugin ABI. Only the activation
 and packed matrix enter this region. The model's dynamic cache stays outside.
 
 ```sh
-cargo build --release --locked -p nxrt-engine --no-default-features \
-  --features native-backend --example native_checkpoint_probe
+cargo build --release --locked -p nxrt-bench --no-default-features \
+  --features checkpoint --example native_checkpoint_probe
 cargo build --release --locked -p nxrt-ep-drift-plugin
 # Set MODEL to the GGUF and NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend.
 target/release/examples/native_checkpoint_probe --ane-prefill-fp16 \
@@ -689,7 +691,7 @@ simultaneous arrivals. HTTP requests run independently, so the server
 cannot enforce the probe's serial or staggered start order.
 
 ```sh
-cargo build --release --locked -p nxrt-engine --no-default-features \
+cargo build --release --locked -p nxrt-bench --no-default-features \
   --features ane --example native_checkpoint_probe
 python3 - <<'PY'
 import json
@@ -896,18 +898,29 @@ small.pop("prefill_cuts", None)
 search.update(require_drift_decode=True, guard_cut_probes=4, max_candidates=6)
 ```
 
-For each full guard variant, the probe uses the importer’s residual
-count and the fraction of offered FP16 weight bytes funded by the
-residency planner. It samples evenly up to the estimated funded depth,
-rounded down and clamped to an interior boundary. For example, funding
-five sixths of a 24-block model gives cuts 5, 10, 15 and 20. The estimate
-assumes uniform weight density only to propose trials. Each prefix gets
-its own optimized graph, residency check and measured score under the
-same traffic mix. A candidate must still pass the token, latency and
-gain checks. No extra sessions are retained during serving.
+For each full guard variant, the probe traces dependencies from the
+decoder's layer-indexed KV inputs through the optimized graph. The
+deepest state input reaching a region estimates the earliest residual
+cut that can include it. Node numbers need not follow layer order.
+The `guard_cut_model` trace lists `offer_depths` in the order of the
+full graph's offers. A null value means that state provenance was
+incomplete. In that case the sampler estimates funded depth from the
+fraction of offered FP16 bytes admitted and the residual count.
 
-The `guard_cut_model` trace reports the proposed cuts. Explicit
-`prefill_cuts` are never retried by the sampler. Reserve up to
+The sampler spends the funded byte allowance in depth order and
+accumulates predicted prefill savings. A boundary is useful when it adds
+positive savings within that estimate. It includes the deepest useful
+interior boundary, then spreads trials across the remaining cost gaps.
+For example, if twenty equal-cost layers fit, four probes give cuts
+5, 10, 15 and 20. If cuts 10 and 20 are already explicit, two additional
+probes give 5 and 15. Explicit cuts are evaluated separately.
+
+These estimates only propose trials. Each prefix gets its own optimized
+graph, residency check and measured score under the same traffic mix.
+A candidate must still pass the token, latency and gain checks. No extra
+sessions are retained during serving.
+
+The `suggested_cuts` field lists only additional trials. Reserve up to
 `guard_cut_probes` additional candidates for each full guard variant,
 including wait and tile alternatives, even if the graph yields fewer
 cuts. Unfunded guards and graphs with no interior boundary yield none.

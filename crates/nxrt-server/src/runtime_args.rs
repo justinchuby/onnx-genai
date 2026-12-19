@@ -477,7 +477,7 @@ impl EngineArgs {
                 );
             }
             let mut policy =
-                nxrt_engine::apple::ApplePlacement::new(matches!(phase, AnePhase::Both));
+                nxrt_apple_placement::ApplePlacement::new(matches!(phase, AnePhase::Both));
             policy.blockwise = self.ane_blockwise;
             policy.weight_bytes = self.ane_weight_bytes.unwrap_or(policy.weight_bytes);
             policy.prompt_rows = self.ane_prompt_rows.unwrap_or(policy.prompt_rows);
@@ -831,7 +831,7 @@ mod tests {
             .to_config()?;
             let placement = cfg.host_placement.unwrap();
             let placement = (placement.as_ref() as &dyn std::any::Any)
-                .downcast_ref::<nxrt_engine::apple::ApplePlacement>()
+                .downcast_ref::<nxrt_apple_placement::ApplePlacement>()
                 .unwrap();
             assert!(placement.calibrate_projection);
             assert_eq!(placement.decode, decode);

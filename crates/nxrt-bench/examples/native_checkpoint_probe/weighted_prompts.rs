@@ -67,7 +67,7 @@ impl Mix {
     }
 
     fn combine(&self, owner: &Trial, other: &Trial) -> Option<(Placement, f64)> {
-        use nxrt_engine::apple::fleet::{GuardPrefix, Regions};
+        use nxrt_apple_placement::fleet::{GuardPrefix, Regions};
         let cut = other.placement.cut(self.model)?;
         let mut comparable = other.placement.clone();
         comparable.cuts.clone_from(&owner.placement.cuts);
