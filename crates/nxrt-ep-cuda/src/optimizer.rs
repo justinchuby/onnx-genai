@@ -48,7 +48,7 @@ pub(crate) struct PackedProjectionBiasRewrite {
     k: i64,
     n: i64,
     format: String,
-    activation_producer: Option<(NodeId, Box<Node>)>,
+    activation_source: PackedBiasActivationSource,
     weight: WeightRef,
     bias: WeightRef,
     bias_first: bool,
@@ -98,22 +98,8 @@ impl PackedProjectionBiasRewrite {
                         _ => source == actual,
                     })
         };
-        let producer_matches = match (activation.producer(), &proof.activation_producer) {
-            (None, None) => true,
-            (Some(id), Some((expected, saved))) if id == *expected => {
-                graph.try_node(id).is_some_and(|live| {
-                    live.domain() == saved.domain()
-                        && live.op_type == saved.op_type
-                        && live.version == saved.version
-                        && live.overload == saved.overload
-                        && live.inputs() == saved.inputs()
-                        && live.outputs() == saved.outputs()
-                        && same_packed_bias_producer_attributes(live, saved)
-                        && packed_bias_producer_is_stable(graph, live)
-                })
-            }
-            _ => false,
-        };
+        let producer_matches = PackedBiasActivationSource::recognize(graph, activation)
+            == Some(proof.activation_source);
         let k = node
             .attr("K")
             .and_then(Attribute::as_int)
@@ -151,31 +137,65 @@ impl PackedProjectionBiasRewrite {
     }
 }
 
-fn packed_bias_producer_is_stable(graph: &Graph, node: &Node) -> bool {
-    // The selected executor can still inline declined model functions
-    // after the last EP pass.
-    !node.has_runtime_artifact()
-        && !graph
-            .model_functions
-            .contains_key(&ModelFunctionKey::from_node(node))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackedBiasActivationSource {
+    Input,
+    RmsNorm {
+        id: NodeId,
+        opset: u64,
+        version: Option<i64>,
+        inputs: [ValueId; 2],
+        axis: Option<i64>,
+        epsilon_bits: Option<u32>,
+        stash_type: Option<i64>,
+    },
 }
 
-fn same_packed_bias_producer_attributes(a: &Node, b: &Node) -> bool {
-    a.attributes.len() == b.attributes.len()
-        && a.attributes
-            .iter()
-            .all(|(name, attr)| match (attr, b.attr(name)) {
-                (Attribute::Int(x), Some(Attribute::Int(y))) => x == y,
-                (Attribute::Float(x), Some(Attribute::Float(y))) => x.to_bits() == y.to_bits(),
-                (Attribute::String(x), Some(Attribute::String(y))) => x == y,
-                (Attribute::Ints(x), Some(Attribute::Ints(y))) => x == y,
-                (Attribute::Floats(x), Some(Attribute::Floats(y))) => x
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .eq(y.iter().map(|y| y.to_bits())),
-                (Attribute::Strings(x), Some(Attribute::Strings(y))) => x == y,
-                _ => false,
-            })
+impl PackedBiasActivationSource {
+    fn recognize(graph: &Graph, activation: &nxrt_ir::Value) -> Option<Self> {
+        // The native executor can still legalize functions and lower
+        // state updates after the EP pass. Seal only boundary inputs and
+        // direct standard RMS outputs, not arbitrary producer topology.
+        let Some(id) = activation.producer() else {
+            return (activation.is_graph_input() && graph.initializer(activation.id()).is_none())
+                .then_some(Self::Input);
+        };
+        let node = graph.try_node(id)?;
+        let [Some(x), Some(scale)] = node.inputs() else {
+            return None;
+        };
+        let opset = graph.effective_opset(node)?;
+        if !node.is_default_domain()
+            || node.op_type != "RMSNormalization"
+            || opset < 23
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || node.outputs() != [Some(activation.id())]
+            || graph
+                .model_functions
+                .contains_key(&ModelFunctionKey::from_node(node))
+        {
+            return None;
+        }
+        let (mut axis, mut epsilon_bits, mut stash_type) = (None, None, None);
+        for (name, attr) in &node.attributes {
+            match (name.as_str(), attr) {
+                ("axis", Attribute::Int(v)) => axis = Some(*v),
+                ("epsilon", Attribute::Float(v)) => epsilon_bits = Some(v.to_bits()),
+                ("stash_type", Attribute::Int(v)) => stash_type = Some(*v),
+                _ => return None,
+            }
+        }
+        Some(Self::RmsNorm {
+            id,
+            opset,
+            version: node.version,
+            inputs: [*x, *scale],
+            axis,
+            epsilon_bits,
+            stash_type,
+        })
+    }
 }
 
 fn packed_bias_geometry(
@@ -286,15 +306,11 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                 };
                 let mut fused = add.clone();
                 let inputs = [packed.activation, packed.weight, bias];
-                let activation_producer = activation
-                    .producer()
-                    .map(|id| (id, Box::new(graph.node(id).clone())));
-                if activation_producer.as_ref().is_some_and(|(_, p)| {
-                    !packed_bias_producer_is_stable(graph, p)
-                        || !same_packed_bias_producer_attributes(p, p)
-                }) {
+                let Some(activation_source) =
+                    PackedBiasActivationSource::recognize(graph, activation)
+                else {
                     return Ok(None);
-                }
+                };
                 let (Some(weight_ref), Some(bias_ref)) =
                     (graph.initializer(packed.weight), graph.initializer(bias))
                 else {
@@ -317,7 +333,7 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                     k: i64::from(k),
                     n: i64::from(n),
                     format: packed.format,
-                    activation_producer,
+                    activation_source,
                     weight: weight_ref.clone(),
                     bias: bias_ref.clone(),
                     bias_first: add.inputs()[0] == Some(bias),
@@ -5155,8 +5171,14 @@ mod tests {
             );
             graph.add_input(a);
             let x = graph.create_value(DataType::Float32, vec![seq.into(), Dim::Static(k)]);
-            let producer =
-                graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(a)], vec![x]));
+            let scale = graph.create_named_value("scale", DataType::Float32, static_shape([k]));
+            graph.add_input(scale);
+            let producer = graph.insert_node(Node::new(
+                NodeId(0),
+                "RMSNormalization",
+                vec![Some(a), Some(scale)],
+                vec![x],
+            ));
             let raw_bytes = N * 2 * bytes;
             let w = graph.create_named_value("w", DataType::Uint8, static_shape([raw_bytes]));
             graph.set_initializer(
@@ -5291,7 +5313,7 @@ mod tests {
                 rewired_producer.create_value(DataType::Float32, vec![seq.into(), Dim::Static(k)]);
             rewired_producer.add_input(other);
             let mut replacement = rewired_producer.node(producer).clone();
-            replacement.set_inputs(vec![Some(other)]);
+            replacement.set_inputs(vec![Some(other), Some(scale)]);
             rewired_producer.replace_node(producer, replacement);
             assert!(
                 PackedProjectionBiasRewrite::validate_graph(

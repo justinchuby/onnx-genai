@@ -352,13 +352,60 @@ fn packed_rhs_matches_native_cuda() {
 }
 
 #[cfg(feature = "cuda")]
+fn add_symbolic_q8_projection_bias(graph: &mut Graph, activation: ValueId) -> ValueId {
+    use nxrt_ir::{Dim, ModelFunctionKey, dequantize_packed::Format};
+    use std::sync::Arc;
+
+    graph.set_opset_import("pkg.gguf", 1);
+    let func = nxrt_ir::gguf_functions::packed_mul_mat(Format::Q8_0, 5, 32).unwrap();
+    graph.model_functions.insert(
+        ModelFunctionKey::from_function(&func),
+        nxrt_loader::build_model_function(&func, Some(10), Arc::from([])).unwrap(),
+    );
+    let weights = (1..=5)
+        .flat_map(|column| [0x00, 0x3c].into_iter().chain([column; 32]))
+        .collect();
+    let w = initializer(graph, "w", DataType::Uint8, &[5 * 34], weights);
+    let bias = initializer(
+        graph,
+        "b",
+        DataType::Float32,
+        &[5],
+        (0..5)
+            .flat_map(|i| (i as f32 - 2.0).to_le_bytes())
+            .collect(),
+    );
+    let mut shape = graph.value(activation).shape().to_vec();
+    *shape.last_mut().unwrap() = Dim::Static(5);
+    let projection = graph.create_value(DataType::Float32, shape.clone());
+    let mut mulmat = Node::new(
+        NodeId(0),
+        &func.name,
+        vec![Some(activation), Some(w)],
+        vec![projection],
+    );
+    mulmat.set_domain(&func.domain);
+    mulmat.overload = func.overload.clone();
+    graph.insert_node(mulmat);
+    let y = graph.create_named_value("y", DataType::Float32, shape);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(projection), Some(bias)],
+        vec![y],
+    ));
+    graph.add_output(y);
+    y
+}
+
+#[cfg(feature = "cuda")]
 #[cfg_attr(
     not(feature = "gpu-tests"),
     ignore = "requires a CUDA device and NVRTC"
 )]
 #[test]
 fn cuda_packed_bias_respects_selected_executor_function_legalization() {
-    use nxrt_ir::{Dim, ModelFunctionKey, dequantize_packed::Format};
+    use nxrt_ir::{Dim, ModelFunctionKey};
     use nxrt_loader::proto::onnx;
     use std::{path::Path, sync::Arc};
 
@@ -369,15 +416,12 @@ fn cuda_packed_bias_respects_selected_executor_function_legalization() {
     for local_producer in [false, true] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
-        graph.set_opset_import("pkg.gguf", 1);
         let rows = graph.intern_symbol("rows");
         let x_shape = vec![rows.into(), Dim::Static(32)];
-        let y_shape = vec![rows.into(), Dim::Static(5)];
         let x = graph.create_named_value("x", DataType::Float32, x_shape.clone());
         graph.add_input(x);
-        let relu = graph.create_value(DataType::Float32, x_shape);
-        let mut producer = Node::new(NodeId(0), "Relu", vec![Some(x)], vec![relu]);
-        if local_producer {
+        let activation = if local_producer {
+            let relu = graph.create_value(DataType::Float32, x_shape);
             let wrapper = onnx::FunctionProto {
                 name: "LocalRelu".into(),
                 domain: "test.local".into(),
@@ -396,50 +440,18 @@ fn cuda_packed_bias_respects_selected_executor_function_legalization() {
                 ..Default::default()
             };
             graph.set_opset_import(&wrapper.domain, 1);
+            let mut producer = Node::new(NodeId(0), &wrapper.name, vec![Some(x)], vec![relu]);
             producer.set_domain(&wrapper.domain);
-            producer.op_type = wrapper.name.clone();
             graph.model_functions.insert(
                 ModelFunctionKey::from_function(&wrapper),
                 nxrt_loader::build_model_function(&wrapper, Some(10), Arc::from([])).unwrap(),
             );
-        }
-        graph.insert_node(producer);
-        let func = nxrt_ir::gguf_functions::packed_mul_mat(Format::Q8_0, 5, 32).unwrap();
-        graph.model_functions.insert(
-            ModelFunctionKey::from_function(&func),
-            nxrt_loader::build_model_function(&func, Some(10), Arc::from([])).unwrap(),
-        );
-        let weights = (1..=5)
-            .flat_map(|column| [0x00, 0x3c].into_iter().chain([column; 32]))
-            .collect();
-        let w = initializer(&mut graph, "w", DataType::Uint8, &[5 * 34], weights);
-        let bias = initializer(
-            &mut graph,
-            "b",
-            DataType::Float32,
-            &[5],
-            (0..5)
-                .flat_map(|i| (i as f32 - 2.0).to_le_bytes())
-                .collect(),
-        );
-        let projection = graph.create_value(DataType::Float32, y_shape.clone());
-        let mut mulmat = Node::new(
-            NodeId(0),
-            &func.name,
-            vec![Some(relu), Some(w)],
-            vec![projection],
-        );
-        mulmat.set_domain(&func.domain);
-        mulmat.overload = func.overload.clone();
-        graph.insert_node(mulmat);
-        let y = graph.create_named_value("y", DataType::Float32, y_shape);
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "Add",
-            vec![Some(projection), Some(bias)],
-            vec![y],
-        ));
-        graph.add_output(y);
+            graph.insert_node(producer);
+            relu
+        } else {
+            x
+        };
+        add_symbolic_q8_projection_bias(&mut graph, activation);
 
         let mut session = InferenceSession::from_graph_with_provider(
             graph,
@@ -451,11 +463,12 @@ fn cuda_packed_bias_respects_selected_executor_function_legalization() {
         .unwrap();
         assert!(session.execution_provider_fallback_report().is_none());
         let compiled = session.graph();
-        assert!(
+        assert_eq!(
             compiled
                 .nodes()
                 .values()
-                .any(|node| node.is_default_domain() && node.op_type == "Relu")
+                .any(|node| node.is_default_domain() && node.op_type == "Relu"),
+            local_producer
         );
         assert!(
             !compiled
@@ -475,7 +488,12 @@ fn cuda_packed_bias_respects_selected_executor_function_legalization() {
             local_producer
         );
         for (index, m) in [1, 11].into_iter().enumerate() {
-            let values: Vec<_> = (0..m * 32).map(|i| (i % 7) as f32 - 3.0).collect();
+            let values: Vec<_> = (0..m * 32)
+                .map(|i| {
+                    let v = (i % 7) as f32 - 3.0;
+                    if local_producer { v } else { v.max(0.0) }
+                })
+                .collect();
             let input = Tensor::from_f32(&[m, 32], &values).unwrap();
             let actual = session.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
             let expected: Vec<_> = values
@@ -493,4 +511,185 @@ fn cuda_packed_bias_respects_selected_executor_function_legalization() {
             }
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device and NVRTC"
+)]
+#[test]
+fn cuda_packed_bias_does_not_seal_a_capacity_append_producer() {
+    use nxrt_ir::Dim;
+    use std::{path::Path, sync::Arc};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let mut input = |name, shape| {
+        let value = graph.create_named_value(name, DataType::Float32, static_shape(shape));
+        graph.add_input(value);
+        value
+    };
+    let mask = input("attention_mask", [1, 1, 1, 3]);
+    let past_key = input("past_key", [1, 1, 1, 2]);
+    let current_key = input("current_key", [1, 1, 1, 1]);
+    let query = input("query", [1, 1, 1, 1]);
+    let past_value = input("past_value", [1, 1, 3, 32]);
+    let current_value = input("current_value", [1, 1, 1, 32]);
+    let position_ids =
+        graph.create_named_value("position_ids", DataType::Int64, static_shape([1, 1]));
+    graph.add_input(position_ids);
+    let capacity = graph.intern_symbol("capacity");
+    let rows = graph.intern_symbol("rows");
+    graph.value_mut(past_value).set_shape(vec![
+        Dim::Static(1),
+        Dim::Static(1),
+        capacity.into(),
+        Dim::Static(32),
+    ]);
+    let present_value = graph.create_named_value(
+        "present_value",
+        DataType::Float32,
+        vec![Dim::Static(1), Dim::Static(1), rows.into(), Dim::Static(32)],
+    );
+    let mut concat_v = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past_value), Some(current_value)],
+        vec![present_value],
+    );
+    concat_v.attributes.insert("axis".into(), Attribute::Int(2));
+    let concat_v = graph.insert_node(concat_v);
+    graph.add_output(present_value);
+
+    let score_shape = static_shape([1, 1, 1, 3]);
+    let present_key =
+        graph.create_named_value("present_key", DataType::Float32, score_shape.clone());
+    let mut concat_k = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past_key), Some(current_key)],
+        vec![present_key],
+    );
+    concat_k.attributes.insert("axis".into(), Attribute::Int(3));
+    graph.insert_node(concat_k);
+    graph.add_output(present_key);
+    let score = graph.create_value(DataType::Float32, score_shape.clone());
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(query), Some(present_key)],
+        vec![score],
+    ));
+    let masked = graph.create_value(DataType::Float32, score_shape.clone());
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(score), Some(mask)],
+        vec![masked],
+    ));
+    let prob = graph.create_value(DataType::Float32, score_shape);
+    let mut softmax = Node::new(NodeId(0), "Softmax", vec![Some(masked)], vec![prob]);
+    softmax.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(softmax);
+    let attention =
+        graph.create_named_value("attention", DataType::Float32, static_shape([1, 1, 1, 32]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(prob), Some(present_value)],
+        vec![attention],
+    ));
+    graph.add_output(attention);
+    let projected_value = add_symbolic_q8_projection_bias(&mut graph, present_value);
+
+    let ep = Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA device 0"),
+    );
+    let mut session = InferenceSession::from_graph_with_provider(
+        graph,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        Path::new("."),
+        ep,
+        None,
+    )
+    .expect("select a CUDA graph with both value-cache consumers");
+    assert!(session.execution_provider_fallback_report().is_none());
+    let compiled = session.graph();
+    let append = compiled.node(concat_v);
+    assert_eq!(append.op_type, "KvCacheCapacityAppend");
+    assert_eq!(append.outputs(), [Some(present_value)]);
+    assert!(
+        compiled
+            .consumers(present_value)
+            .iter()
+            .any(|&id| compiled.node(id).op_type == "MatMul")
+    );
+    let separate_add = compiled.node(compiled.value(projected_value).producer().unwrap());
+    assert_eq!(separate_add.op_type, "Add");
+    let projection = separate_add.inputs()[0].unwrap();
+    let producer = compiled.node(compiled.value(projection).producer().unwrap());
+    assert_eq!(producer.inputs()[0], Some(present_value));
+    assert!(
+        !compiled
+            .nodes()
+            .values()
+            .any(|node| node.op_type == "PackedProjectionBias")
+    );
+
+    let backing_shape = vec![1, 1, 3, 32];
+    let mut backing = session
+        .allocate_device_binding(
+            "past_value",
+            Some("present_value"),
+            DataType::Float32,
+            backing_shape.clone(),
+            backing_shape,
+        )
+        .unwrap();
+    let initial: Vec<_> = [1.0f32, 2.0, -99.0]
+        .into_iter()
+        .flat_map(|x| [x; 32].into_iter().flat_map(f32::to_le_bytes))
+        .collect();
+    backing.write_bytes(0, &initial).unwrap();
+    let mut bindings = [backing];
+    let outputs = session
+        .run_with_device_bindings(
+            &[
+                (
+                    "attention_mask",
+                    &Tensor::from_f32(&[1, 1, 1, 3], &[0., f32::NEG_INFINITY, f32::NEG_INFINITY])
+                        .unwrap(),
+                ),
+                (
+                    "past_key",
+                    &Tensor::from_f32(&[1, 1, 1, 2], &[0.; 2]).unwrap(),
+                ),
+                (
+                    "current_key",
+                    &Tensor::from_f32(&[1, 1, 1, 1], &[0.]).unwrap(),
+                ),
+                ("query", &Tensor::from_f32(&[1, 1, 1, 1], &[1.]).unwrap()),
+                (
+                    "current_value",
+                    &Tensor::from_f32(&[1, 1, 1, 32], &[3.; 32]).unwrap(),
+                ),
+                ("position_ids", &Tensor::from_i64(&[1, 1], &[2]).unwrap()),
+            ],
+            &mut bindings,
+        )
+        .expect("execute both consumers of the in-place CUDA cache append");
+    assert!(outputs[0].is_none());
+    let attention = outputs[2].as_ref().unwrap().to_vec_f32();
+    assert_eq!(attention.len(), 32);
+    assert_eq!(attention, [1.0; 32]);
+    let expected_cache: Vec<_> = [1.0f32, 2.0, 3.0]
+        .into_iter()
+        .flat_map(|x| [x; 32].into_iter().flat_map(f32::to_le_bytes))
+        .collect();
+    assert_eq!(bindings[0].read_bytes().unwrap(), expected_cache);
+    let expected: Vec<_> = (1..=3)
+        .flat_map(|row| (1..=5).map(move |col| (32 * row * col + col - 3) as f32))
+        .collect();
+    assert_eq!(outputs[3].as_ref().unwrap().to_vec_f32(), expected);
 }
