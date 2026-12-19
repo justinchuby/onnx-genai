@@ -12,8 +12,8 @@ use nxrt_session::{InferenceSession, Tensor};
 use std::{collections::HashSet, sync::Arc};
 
 mod online;
-pub use online::FixedPipeline;
 pub(crate) use online::OnlinePipeline;
+pub use online::{FixedPipeline, PipelineScope};
 
 const HIDDEN: &str = "stage_hidden";
 

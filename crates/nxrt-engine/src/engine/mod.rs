@@ -96,7 +96,7 @@ pub use prepared_import::{ImageInputContract, PreparedModel};
 #[cfg(feature = "native-backend")]
 pub(crate) mod fixed_stage;
 #[cfg(feature = "native-backend")]
-pub use fixed_stage::{FixedPipeline, FixedPipelineStage, FixedResidual};
+pub use fixed_stage::{FixedPipeline, FixedPipelineStage, FixedResidual, PipelineScope};
 pub(crate) mod memory_plan;
 mod memory_strategy;
 mod metadata;

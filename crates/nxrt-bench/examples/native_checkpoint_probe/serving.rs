@@ -763,6 +763,15 @@ fn default_tile_rows() -> NonZeroUsize {
 }
 
 impl Model {
+    fn pipeline_scope(&self) -> nxrt_engine::engine::PipelineScope {
+        use nxrt_engine::engine::PipelineScope;
+        if self.ane_decode {
+            PipelineScope::All
+        } else {
+            PipelineScope::Prefill
+        }
+    }
+
     fn tile_probes(&self) -> usize {
         self.ane_tile_probes.unwrap_or(1)
     }
@@ -1048,7 +1057,7 @@ fn serve(
         };
         prefix = Some(policy.ready.clone());
         let mut pipeline = nxrt_engine::engine::FixedPipeline::new(cut, Arc::new(policy), false);
-        pipeline.prefill_only = !model.ane_decode;
+        pipeline.scope = model.pipeline_scope();
         #[cfg(feature = "ane")]
         for (_, other, branch) in &alternates {
             pipeline.add_prefill_route(&branch.rows, branch.cut, other.clone())?;
@@ -2696,7 +2705,7 @@ fn with_workers<T>(
                     Route::Pipeline {
                         cut,
                         regions,
-                        prefill_only: !m.ane_decode,
+                        scope: m.pipeline_scope(),
                     }
                 } else if drift.decode_only.contains(&i) {
                     if config
