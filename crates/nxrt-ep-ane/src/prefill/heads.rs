@@ -128,38 +128,42 @@ impl Heads {
         };
         let invalid = || {
             error(
-                "invalid head-major projection. Expected [batch, sequence, K] and a positive head count dividing K",
+                "invalid head-major projection. Expected [batch, sequence, K] and an integer head count",
             )
         };
         let [b, s, k] = shapes.first().ok_or_else(invalid)?.as_slice() else {
             return Err(invalid());
         };
-        let heads = attr
-            .as_int()
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(invalid)?;
-        if n.op_type != residual::LINEAR
-            || *b == 0
-            || *s == 0
-            || *k == 0
-            || heads == 0
-            || !k.is_multiple_of(heads)
-        {
+        if n.op_type != residual::LINEAR {
             return Err(invalid());
         }
-        if *s == 1 || heads == 1 {
+        Self::new(*b, *s, *k, attr.as_int().ok_or_else(invalid)?)
+    }
+
+    pub fn new(b: usize, s: usize, k: usize, count: i64) -> Result<Option<Self>> {
+        let invalid = || {
+            error(
+                "invalid head geometry. Use nonzero axes and a head count dividing the projection width",
+            )
+        };
+        let heads = usize::try_from(count).map_err(|_| invalid())?;
+        if b == 0 || s == 0 || k == 0 || heads == 0 || !k.is_multiple_of(heads) {
+            return Err(invalid());
+        }
+        if s == 1 || heads == 1 {
             return Ok(None);
         }
-        let rows = b.checked_mul(*s).ok_or_else(invalid)?;
-        rows.checked_mul(*k)
+        let rows = b.checked_mul(s).ok_or_else(invalid)?;
+        rows.checked_mul(k)
             .and_then(|v| v.checked_mul(4))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
             .ok_or_else(invalid)?;
         Ok(Some(Self {
             rows,
-            width: *k,
-            sequence: *s,
+            width: k,
+            sequence: s,
             heads,
-            dim: *k / heads,
+            dim: k / heads,
         }))
     }
 
@@ -185,7 +189,20 @@ impl Heads {
         len: usize,
         mut emit: impl FnMut(usize, &[f32]),
     ) -> Result<()> {
-        if src.len() != self.rows * self.width
+        self.visit(src.len(), start, len, |row, offset, dim| {
+            emit(row, &src[offset..offset + dim])
+        })
+    }
+
+    // Offsets in the token-major tile and the full head-major tensor.
+    pub fn visit(
+        self,
+        total: usize,
+        start: usize,
+        len: usize,
+        mut emit: impl FnMut(usize, usize, usize),
+    ) -> Result<()> {
+        if total != self.rows * self.width
             || !len.is_multiple_of(self.width)
             || start > self.rows
             || len / self.width > self.rows - start
@@ -200,10 +217,7 @@ impl Heads {
             let s = token % self.sequence;
             for h in 0..self.heads {
                 let offset = ((b * self.heads + h) * self.sequence + s) * self.dim;
-                emit(
-                    i * self.width + h * self.dim,
-                    &src[offset..offset + self.dim],
-                );
+                emit(i * self.width + h * self.dim, offset, self.dim);
             }
         }
         Ok(())

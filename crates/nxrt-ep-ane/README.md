@@ -243,9 +243,20 @@ Each tile uses the synchronous executable request cache keyed by the bound
 IOSurface IDs. The program bank stays locked until all valid outputs have
 been published. Only outputs copied without arithmetic contribute to
 `ane_staged_bytes`. A group with a mixture of plain and biased outputs
-charges only the plain widths. The cost model still prices every output.
+counts only the plain widths.
 
-The placement profile prices one input and the sum of output widths.
+When a normalized projection feeds a private head split and transpose,
+the provider can publish the bank directly in `[B,H,S,D]` order. A
+matching standard `RotaryEmbedding` can run on this four-dimensional
+view with the same position and cache inputs. Banks qualify independently.
+An exposed intermediate, mismatched head count or bank wider than the
+activation keeps its original layout. Host fallback reuses the finished
+RMS activation workspace for one bank at a time. Single-token decode
+requires no permutation.
+
+Placement prices plain transfers beyond work already needed on the host.
+A bias addition or a head permutation can consume a surface directly.
+A plain head write still contributes to the physical staged byte count.
 The host can already reuse the activation across banks. To estimate
 `host_multi_gflops`, divide twice the product of rows, input width and
 summed output widths by the host projection time, counting every group

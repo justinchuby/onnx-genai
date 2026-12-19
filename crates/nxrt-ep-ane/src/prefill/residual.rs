@@ -113,6 +113,9 @@ impl OptimizationPass for Fuse {
             if self.direct_normalization && linear {
                 heads::fold(g, id, self.profile);
             }
+            if g.node(id).op_type == norm::MULTI {
+                output_heads::fold(g, id);
+            }
             if let Some(pattern) = post {
                 let mut fused = g.node(id).clone();
                 fused.extend_inputs([Some(pattern.scale)]);
@@ -193,6 +196,7 @@ pub(super) fn plain(n: &Node) -> Node {
     .into();
     node.attributes.remove(norm::POST);
     node.attributes.remove(heads::HEADS);
+    node.attributes.remove(output_heads::ATTR);
     node.set_inputs(
         n.inputs()[..n.inputs().len() - 1 - usize::from(n.attr(norm::POST).is_some())].to_vec(),
     );
@@ -261,6 +265,7 @@ pub(super) fn add(
 pub(super) struct Host {
     pub projection: Box<dyn Kernel>,
     pub transform: Option<HostInput>,
+    pub layouts: output_heads::Layouts,
     pub post: Option<norm::Post>,
 }
 impl Host {
@@ -409,7 +414,13 @@ impl Kernel for Host {
         let residual = match &self.transform {
             Some(HostInput::Rms(rms)) if rms.kind == norm::Kind::Residual => inputs.first(),
             Some(transform @ HostInput::Rms(_)) => {
-                return transform.run_host(self.projection.as_ref(), inputs, outputs, ctx);
+                return transform.run_host(
+                    self.projection.as_ref(),
+                    inputs,
+                    outputs,
+                    ctx,
+                    &self.layouts,
+                );
             }
             _ => inputs.last(),
         };
@@ -426,6 +437,7 @@ impl Kernel for Host {
                 inputs,
                 std::slice::from_mut(out),
                 child,
+                &self.layouts,
             )?;
         } else {
             self.projection.execute_in_context(
@@ -543,6 +555,7 @@ mod tests {
         let mut host = Host {
             projection,
             transform: None,
+            layouts: Default::default(),
             post: None,
         };
         host.set_constant_inputs(&[false, true, false]);
