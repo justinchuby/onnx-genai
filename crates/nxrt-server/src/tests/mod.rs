@@ -4816,45 +4816,6 @@ fn kv_cache_dtype_rejects_garbage_values() {
     }
 }
 
-#[cfg(feature = "native-cuda")]
-#[test]
-fn native_device_parser_accepts_cuda_index() {
-    use crate::state::parse_native_device;
-    use nxrt_engine::NativeDecodeDevice;
-
-    assert_eq!(parse_native_device("cpu").unwrap(), NativeDecodeDevice::Cpu);
-    assert_eq!(
-        parse_native_device("cuda").unwrap(),
-        NativeDecodeDevice::Cuda { index: None }
-    );
-    assert_eq!(
-        parse_native_device("cuda:3").unwrap(),
-        NativeDecodeDevice::Cuda { index: Some(3) }
-    );
-    assert!(parse_native_device("webgpu").is_err());
-}
-
-#[cfg(all(feature = "native-backend", not(feature = "native-cuda")))]
-#[test]
-fn native_device_parser_rejects_cuda_without_cuda_feature() {
-    use crate::state::parse_native_device;
-
-    assert!(parse_native_device("cpu").is_ok());
-    // Assert the facts, not the sentence: the message must name the feature that
-    // actually gates this path and give a usable rebuild command. The previous
-    // assertion pinned `'cuda' feature`, a name that no longer exists, so it kept
-    // passing after the rename while the message became unactionable.
-    let message = parse_native_device("cuda:0").unwrap_err();
-    assert!(
-        message.contains("native-cuda"),
-        "message must name the real gating feature: {message}"
-    );
-    assert!(
-        message.contains("--features native-cuda"),
-        "message must give a usable rebuild command: {message}"
-    );
-}
-
 #[test]
 fn server_config_engine_config_kv_cache_dtype_defaults_to_f32() {
     use nxrt_engine::KvDType;

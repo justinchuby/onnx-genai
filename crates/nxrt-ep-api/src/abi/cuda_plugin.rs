@@ -273,7 +273,12 @@ pub fn probe_cuda_available(ordinal: u32) -> bool {
 }
 
 fn resolve_offload_telemetry() -> Option<(Arc<LoadedCudaPlugin>, NxrtOffloadTelemetryV1)> {
-    let plugin = load_cuda_plugin_extensions()?;
+    offload_telemetry(load_cuda_plugin_extensions()?)
+}
+
+fn offload_telemetry(
+    plugin: Arc<LoadedCudaPlugin>,
+) -> Option<(Arc<LoadedCudaPlugin>, NxrtOffloadTelemetryV1)> {
     let query = plugin.extensions.query_offload_telemetry?;
     let mut table = NxrtOffloadTelemetryV1::default();
     // SAFETY: `table` is a valid initialized stack buffer and `plugin` stays pinned.
@@ -287,19 +292,28 @@ fn resolve_offload_telemetry() -> Option<(Arc<LoadedCudaPlugin>, NxrtOffloadTele
 /// Returns zeroes when no CUDA plugin is loaded or telemetry is unavailable.
 #[must_use]
 pub fn query_cuda_offload_stats() -> GlobalOffloadStats {
-    let Some((_plugin, table)) = resolve_offload_telemetry() else {
-        return GlobalOffloadStats::default();
-    };
-    let Some(query_stats) = table.query_stats else {
-        return GlobalOffloadStats::default();
-    };
+    load_cuda_plugin_extensions()
+        .and_then(read_offload_stats)
+        .unwrap_or_default()
+}
+
+/// Observe the retained plugin only. A metrics scrape must never discover or
+/// load libraries. Absence and a failed query are distinct from zero activity.
+#[must_use]
+pub fn loaded_cuda_offload_stats() -> Option<GlobalOffloadStats> {
+    let plugin = loaded_cuda_plugin_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    read_offload_stats(plugin)
+}
+
+fn read_offload_stats(plugin: Arc<LoadedCudaPlugin>) -> Option<GlobalOffloadStats> {
+    let (_plugin, table) = offload_telemetry(plugin)?;
+    let query_stats = table.query_stats?;
     let mut stats = GlobalOffloadStats::default();
     // SAFETY: `stats` is valid writable stack storage; `_plugin` stays alive.
-    if unsafe { query_stats(&mut stats) } == 0 {
-        stats
-    } else {
-        GlobalOffloadStats::default()
-    }
+    (unsafe { query_stats(&mut stats) } == 0).then_some(stats)
 }
 
 /// Reset process-wide CUDA weight-offload counters via the loaded CUDA plugin.

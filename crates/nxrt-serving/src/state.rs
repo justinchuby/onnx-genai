@@ -6,8 +6,6 @@ use std::{
 };
 
 use anyhow::Context;
-#[cfg(feature = "native-backend")]
-use nxrt_engine::NativeDecodeDevice;
 use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, KvDType, MappedGrowthMetrics,
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
@@ -266,41 +264,6 @@ pub fn parse_kv_cache_dtype(s: &str) -> Result<KvDType, String> {
     })
 }
 
-/// Parse a native decoder device as `cpu`, `cuda`, or `cuda:<index>`.
-#[cfg(feature = "native-backend")]
-pub fn parse_native_device(s: &str) -> Result<NativeDecodeDevice, String> {
-    let value = s.trim().to_ascii_lowercase();
-    if value == "cpu" {
-        return Ok(NativeDecodeDevice::Cpu);
-    }
-    if value == "cuda" {
-        return parse_native_cuda_device(None);
-    }
-    if let Some(index) = value.strip_prefix("cuda:") {
-        let index = index
-            .parse::<u32>()
-            .map_err(|_| format!("invalid native device '{s}'; CUDA index must be a u32"))?;
-        return parse_native_cuda_device(Some(index));
-    }
-    Err(format!(
-        "invalid native device '{s}'; accepted values: cpu, cuda, cuda:<index>"
-    ))
-}
-
-#[cfg(feature = "native-cuda")]
-fn parse_native_cuda_device(index: Option<u32>) -> Result<NativeDecodeDevice, String> {
-    Ok(NativeDecodeDevice::Cuda { index })
-}
-
-#[cfg(all(feature = "native-backend", not(feature = "native-cuda")))]
-fn parse_native_cuda_device(_index: Option<u32>) -> Result<NativeDecodeDevice, String> {
-    Err(
-        "native CUDA requires the 'native-cuda' feature, which this build of nxrt-server \
-         does not have (it already implies 'native-backend'); rebuild with \
-         `--features native-cuda`, or use `--native-device cpu`"
-            .to_string(),
-    )
-}
 #[derive(Clone)]
 pub struct Runtime {
     pub registry: ModelRegistry,

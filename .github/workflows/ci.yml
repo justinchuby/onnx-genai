@@ -1365,14 +1365,12 @@ jobs:
       # default configuration is what ships, so it must keep being checked on
       # its own rather than being replaced by a union of both.
       #
-      # `nxrt-cli/native-cuda` pulls in `nxrt-server/native-cuda`
-      # transitively, but `-D warnings` is only enforced for packages named
-      # with `-p`, so both serving crates are listed explicitly.
+      # The CLI selects the engine provider. Lint both transports in that build.
       - name: Clippy CLI and serving crates with native CUDA
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
           -p nxrt-cli -p nxrt-serving -p nxrt-server
-          --features nxrt-cli/native-cuda,nxrt-serving/native-cuda,nxrt-server/native-cuda
+          --features nxrt-cli/native-cuda
           --all-targets -- -D warnings
 
   cuda-compile-linux:

@@ -183,65 +183,66 @@ pub(crate) fn encode_prometheus() -> String {
         "HTTP requests rejected for overload.",
         REGISTRY.rejections.load(Ordering::Relaxed),
     );
-    output.push_str(&encode_weight_offload());
+    if let Some(snapshot) = nxrt_engine::execution_metrics::provider_offload_stats() {
+        encode_weight_offload(&mut output, snapshot);
+    }
     output
 }
 
-#[cfg(all(feature = "metrics", feature = "native-cuda"))]
-fn encode_weight_offload() -> String {
-    let mut output = String::new();
-    let stats = nxrt_engine::execution_metrics::cuda_offload_stats();
-    counter(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_page_ins_total",
-        "Process-wide cumulative CUDA weight residency page-ins.",
-        stats.page_ins,
-    );
-    counter(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_hits_total",
-        "Process-wide cumulative CUDA weight residency cache hits.",
-        stats.hits,
-    );
-    counter(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_evictions_total",
-        "Process-wide cumulative CUDA weight residency evictions.",
-        stats.evictions,
-    );
-    gauge(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_content_resident_bytes",
-        "Canonical weight content bytes currently held by CUDA residency caches.",
-        stats.content_resident_bytes,
-    );
-    gauge(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_physical_owned_bytes",
-        "Authority-owned physical bytes across live CUDA VMM handle pools.",
-        stats.physical_owned_bytes,
-    );
-    gauge(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_mapped_physical_bytes",
-        "Physical bytes mapped and attributed to CUDA weight residency zones.",
-        stats.mapped_physical_bytes,
-    );
-    output.push_str("# HELP onnx_genai_cuda_weight_offload_hit_rate Process-wide CUDA weight residency hit ratio derived from cumulative hits and page-ins.\n");
-    output.push_str("# TYPE onnx_genai_cuda_weight_offload_hit_rate gauge\n");
-    let lookups = stats.hits + stats.page_ins;
+#[cfg(feature = "metrics")]
+fn encode_weight_offload(
+    output: &mut String,
+    snapshot: nxrt_engine::execution_metrics::ProviderOffloadStats,
+) {
+    let stats = snapshot.stats;
+    let prefix = format!("onnx_genai_{}_weight_offload", snapshot.provider);
+    for (suffix, help, value) in [
+        (
+            "page_ins_total",
+            "Process-wide cumulative weight residency page-ins.",
+            stats.page_ins,
+        ),
+        (
+            "hits_total",
+            "Process-wide cumulative weight residency cache hits.",
+            stats.hits,
+        ),
+        (
+            "evictions_total",
+            "Process-wide cumulative weight residency evictions.",
+            stats.evictions,
+        ),
+    ] {
+        counter(output, &format!("{prefix}_{suffix}"), help, value);
+    }
+    for (suffix, help, value) in [
+        (
+            "content_resident_bytes",
+            "Canonical weight content bytes currently held by residency caches.",
+            stats.content_resident_bytes,
+        ),
+        (
+            "physical_owned_bytes",
+            "Physical bytes owned by the provider's memory authority.",
+            stats.physical_owned_bytes,
+        ),
+        (
+            "mapped_physical_bytes",
+            "Physical bytes mapped and attributed to weight residency zones.",
+            stats.mapped_physical_bytes,
+        ),
+    ] {
+        gauge(output, &format!("{prefix}_{suffix}"), help, value);
+    }
+    let lookups = u128::from(stats.hits) + u128::from(stats.page_ins);
     let hit_rate = if lookups == 0 {
         0.0
     } else {
         stats.hits as f64 / lookups as f64
     };
-    writeln!(output, "onnx_genai_cuda_weight_offload_hit_rate {hit_rate}").expect("String write");
-    output
-}
-
-#[cfg(all(feature = "metrics", not(feature = "native-cuda")))]
-fn encode_weight_offload() -> String {
-    String::new()
+    writeln!(output, "# HELP {prefix}_hit_rate Process-wide weight residency hit ratio derived from cumulative hits and page-ins.").expect("String write");
+    writeln!(output, "# TYPE {prefix}_hit_rate gauge").expect("String write");
+    writeln!(output, "{prefix}_hit_rate {hit_rate}").expect("String write");
 }
 
 /// Name of the gauge that says whether the governor family below is real.
@@ -713,10 +714,32 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-cuda")]
     #[test]
-    fn cuda_weight_offload_metrics_are_process_activity_only() {
-        let output = encode_weight_offload();
+    fn provider_weight_offload_metrics_are_process_activity_only() {
+        use nxrt_engine::execution_metrics::{GlobalOffloadStats, ProviderOffloadStats};
+        let mut output = String::new();
+        encode_weight_offload(
+            &mut output,
+            ProviderOffloadStats {
+                provider: "test_ep",
+                stats: GlobalOffloadStats::default(),
+            },
+        );
+        assert!(output.contains("onnx_genai_test_ep_weight_offload_hit_rate 0\n"));
+        assert!(!output.contains("onnx_genai_cuda_"));
+        output.clear();
+        encode_weight_offload(
+            &mut output,
+            ProviderOffloadStats {
+                provider: "cuda",
+                stats: GlobalOffloadStats {
+                    hits: u64::MAX,
+                    page_ins: u64::MAX,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(output.contains("onnx_genai_cuda_weight_offload_hit_rate 0.5\n"));
         for expected in [
             "# TYPE onnx_genai_cuda_weight_offload_page_ins_total counter",
             "# TYPE onnx_genai_cuda_weight_offload_hits_total counter",

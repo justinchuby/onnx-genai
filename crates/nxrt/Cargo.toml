@@ -14,13 +14,13 @@ native-backend = ["nxrt-serving?/native-backend", "nxrt-engine/native-backend"]
 default = ["cuda-13000", "native-backend"]
 # Enable the ORT CUDA path. The CUDA API version is selected by exactly one
 # `cuda-*` feature; this crate defaults to CUDA 13.0.
-cuda = ["nxrt-serving?/ort-cuda", "nxrt-ort/cuda", "nxrt-engine/ort-cuda"]
+cuda = ["nxrt-ort/cuda", "nxrt-engine/ort-cuda"]
 # CUDA API version passthroughs, forwarded to all CUDA-capable dependencies.
 # Use `--no-default-features` and enable exactly one when overriding CUDA 13.0.
-cuda-12060 = ["nxrt-serving?/cuda-12060", "nxrt-ort/cuda-12060", "nxrt-engine/cuda-12060"]
-cuda-12080 = ["nxrt-serving?/cuda-12080", "nxrt-ort/cuda-12080", "nxrt-engine/cuda-12080"]
-cuda-12090 = ["nxrt-serving?/cuda-12090", "nxrt-ort/cuda-12090", "nxrt-engine/cuda-12090"]
-cuda-13000 = ["nxrt-serving?/cuda-13000", "nxrt-ort/cuda-13000", "nxrt-engine/cuda-13000"]
+cuda-12060 = ["nxrt-ort/cuda-12060", "nxrt-engine/cuda-12060"]
+cuda-12080 = ["nxrt-ort/cuda-12080", "nxrt-engine/cuda-12080"]
+cuda-12090 = ["nxrt-ort/cuda-12090", "nxrt-engine/cuda-12090"]
+cuda-13000 = ["nxrt-ort/cuda-13000", "nxrt-engine/cuda-13000"]
 
 [dependencies]
 nxrt-serving = { workspace = true, optional = true }

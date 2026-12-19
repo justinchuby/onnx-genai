@@ -2,8 +2,6 @@ use crate::{EvictionPolicy, ModelSpec};
 use nxrt_engine::EngineConfig;
 #[cfg(test)]
 use nxrt_engine::FimConfig;
-#[cfg(feature = "native-backend")]
-pub use nxrt_serving::state::parse_native_device;
 pub use nxrt_serving::state::{ParallelWorkerCount, parse_kv_cache_dtype};
 #[cfg(test)]
 pub use nxrt_serving::state::{ServerMemoryAuthorities, build_handle_with_authorities};
