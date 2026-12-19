@@ -67,6 +67,18 @@ pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
             detail: "activation input must have rank ≥ 1".into(),
         });
     };
+    if ctx.node.op_type == "RmsNormalizedBlockQuantizedMatMul" {
+        let k = packed_positive_i64_attr(ctx, "K")?;
+        if let Some(actual_k) = last.as_const()
+            && actual_k != k
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: format!("activation K={actual_k} must equal attribute K={k}"),
+            });
+        }
+        validate_projection_scale(ctx, dtype, k, 2)?;
+    }
     *last = DimExpr::constant(n);
     if ctx.node.op_type == "BlockQuantizedMatMulResidual" {
         validate_projection_residual(ctx, dtype, &shape, 2)?;
@@ -385,11 +397,16 @@ fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
         });
     }
     *last = DimExpr::constant(n);
-    if ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual" {
-        if !has_down || k != n {
+    if matches!(
+        ctx.node.op_type.as_str(),
+        "RmsNormalizedBlockQuantizedSwiGLU" | "RmsNormalizedBlockQuantizedSwiGLUResidual"
+    ) {
+        if !has_down || (ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual" && k != n)
+        {
             return Err(ShapeInferError::Invalid {
                 op: ctx.node.op_type.clone(),
-                detail: "expected matching residual width and down projection".into(),
+                detail: "expected a down projection and matching widths for residual addition"
+                    .into(),
             });
         }
         validate_projection_scale(ctx, dtype, k, 4)?;
@@ -1918,6 +1935,18 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedMultiMatMul",
         1,
         packed_quantized_multi_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedMatMul",
+        1,
+        packed_quantized_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedSwiGLU",
+        1,
+        packed_quantized_swiglu,
     );
     reg.register(
         "pkg.nxrt._private",

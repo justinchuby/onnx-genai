@@ -8,6 +8,8 @@ use ep::{
 use std::alloc::Layout;
 
 pub(super) const OP: &str = "RmsNormalizedBlockQuantizedSwiGLUResidual";
+pub(super) const SWIGLU: &str = "RmsNormalizedBlockQuantizedSwiGLU";
+pub(super) const LINEAR: &str = "RmsNormalizedBlockQuantizedMatMul";
 pub(super) const MULTI: &str = "RmsNormalizedBlockQuantizedMultiMatMul";
 pub(super) const EPS: &str = "rms_epsilon";
 
@@ -17,7 +19,13 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
     };
     let skip = match n.op_type.as_str() {
         residual::OP if n.inputs().len() == 5 => Some(n.inputs()[4]?),
-        multi::OP => None,
+        multi::OP | "BlockQuantizedMatMul" => None,
+        "BlockQuantizedSwiGLU"
+            if (4..=7).contains(&n.inputs().len())
+                && n.inputs()[4..].iter().all(Option::is_none) =>
+        {
+            None
+        }
         _ => return None,
     };
     let id = g.value(*y).producer()?;
@@ -27,7 +35,9 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
     };
     let shape = g.value(*x).shape();
     let k = shape.last()?.as_static()?;
-    if skip.is_some_and(|id| id != *x || n.attr("N").and_then(Attribute::as_int) != Some(k as i64))
+    if !n.overload.is_empty()
+        || skip
+            .is_some_and(|id| id != *x || n.attr("N").and_then(Attribute::as_int) != Some(k as i64))
         || g.value(*x).dtype() != DataType::Float32
         || g.value(*y).dtype() != DataType::Float32
         || !norm.is_default_domain()
@@ -66,7 +76,15 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
         fused.op_type = OP.into();
         fused.set_input(4, Some(*scale));
     } else {
-        fused.op_type = MULTI.into();
+        fused.op_type = match n.op_type.as_str() {
+            multi::OP => MULTI,
+            "BlockQuantizedSwiGLU" => {
+                fused.set_inputs(fused.inputs()[..4].to_vec());
+                SWIGLU
+            }
+            _ => LINEAR,
+        }
+        .into();
         fused.extend_inputs([Some(*scale)]);
     }
     fused
@@ -75,9 +93,16 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
     Some((fused, id))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Residual,
+    SwiGlu,
+    Linear,
+    Multi,
+}
 pub(super) struct Norm {
     kernel: Box<dyn Kernel>,
-    residual: bool,
+    pub(super) kind: Kind,
     width: usize,
     rows: usize,
 }
@@ -88,9 +113,13 @@ impl Norm {
         shapes: &[Vec<usize>],
         tile: Option<usize>,
     ) -> Result<Option<Self>> {
-        if !matches!(n.op_type.as_str(), OP | MULTI) {
-            return Ok(None);
-        }
+        let kind = match n.op_type.as_str() {
+            OP => Kind::Residual,
+            SWIGLU => Kind::SwiGlu,
+            LINEAR => Kind::Linear,
+            MULTI => Kind::Multi,
+            _ => return Ok(None),
+        };
         let ([x, .., scale], [Some(input), .., Some(weight)]) = (shapes, n.inputs()) else {
             return Err(error(
                 "normalized projection requires an activation, banks and a scale",
@@ -129,7 +158,7 @@ impl Norm {
         let kernel = host.get_kernel(&rms, &[vec![rows, width], vec![width]], 23)?;
         Ok(Some(Self {
             kernel,
-            residual: n.op_type == OP,
+            kind,
             width,
             rows,
         }))
@@ -205,41 +234,53 @@ impl Norm {
 // The CPU fallback retains the normalized tensor while running the projection.
 // The two kernels execute sequentially and can use the same scratch region.
 impl Norm {
-    fn layout(
-        &self,
-        projection: &dyn Kernel,
-        inputs: &[TensorMetadata<'_>],
-        outputs: &[OutputMetadata<'_>],
-    ) -> Result<WorkspaceLayout<2>> {
-        let a = self.requirement()?;
-        let (_, args) = inputs
-            .split_last()
-            .ok_or_else(|| error("missing normalization scale"))?;
-        let b = projection
-            .workspace_requirement(args, outputs)?
-            .require_ready()?;
-        let bytes = usize::try_from(a.capacity.preferred().max(b.capacity.preferred()))
-            .map_err(|_| error("host projection scratch overflow"))?;
-        let scratch =
-            Layout::from_size_align(bytes, a.alignment.max(b.alignment)).map_err(error)?;
+    fn activation(&self) -> Result<Layout> {
         let count = self
             .rows
             .checked_mul(self.width)
             .ok_or_else(|| error("host projection activation size overflow"))?;
-        WorkspaceLayout::new([Layout::array::<f32>(count).map_err(error)?, scratch])
+        Layout::array::<f32>(count).map_err(error)
     }
+
+    // Put scratch first so even a preferred upgrade can change alignment
+    // without moving its origin. RMS and projection run sequentially.
+    pub(super) fn combined(
+        &self,
+        projection: WorkspaceRequirement,
+    ) -> Result<WorkspaceRequirement> {
+        let rms = self.requirement()?;
+        let bytes = usize::try_from(
+            rms.capacity
+                .preferred()
+                .max(projection.capacity.preferred()),
+        )
+        .map_err(|_| error("host projection scratch overflow"))?;
+        let scratch = Layout::from_size_align(bytes, rms.alignment.max(projection.alignment))
+            .map_err(error)?;
+        let layout = WorkspaceLayout::new([scratch, self.activation()?])?;
+        Ok(WorkspaceRequirement {
+            capacity: ep::CapacityRange::exact(layout.bytes() as u64),
+            alignment: layout.alignment(),
+            ..projection
+        })
+    }
+
     pub(super) fn host_workspace(
         &self,
         projection: &dyn Kernel,
         inputs: &[TensorMetadata<'_>],
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
-        let layout = self.layout(projection, inputs, outputs)?;
-        Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-            capacity: ep::CapacityRange::exact(layout.bytes() as u64),
-            alignment: layout.alignment(),
-            ..WorkspaceRequirement::NONE
-        }))
+        if self.kind == Kind::Linear {
+            return Ok(WorkspacePreparation::Deferred);
+        }
+        let (_, args) = inputs
+            .split_last()
+            .ok_or_else(|| error("missing normalization scale"))?;
+        let requirement = projection
+            .workspace_requirement(args, outputs)?
+            .require_ready()?;
+        Ok(WorkspacePreparation::Ready(self.combined(requirement)?))
     }
     pub(super) fn run_host(
         &self,
@@ -257,8 +298,10 @@ impl Norm {
                 "normalized host projection requires activation and scale",
             ));
         };
-        let valid = if self.residual {
+        let valid = if matches!(self.kind, Kind::Residual | Kind::SwiGlu) {
             args.len() == 4 && outputs.len() == 1
+        } else if self.kind == Kind::Linear {
+            args.len() == 2 && outputs.len() == 1
         } else {
             multi::supports_arity(args.len(), outputs.len())
         };
@@ -267,22 +310,18 @@ impl Norm {
                 "invalid normalized projection arity; check weight and bias slots",
             ));
         }
-        let src = if self.residual {
+        let src = if self.kind == Kind::Residual {
             residual::skip(x, &outputs[0])?
         } else {
             host::contiguous_f32_slice(x)?
         };
-        let mut meta = [TensorMetadata::new(DataType::Float32, &[], false); PORTS + 1];
-        for (slot, v) in meta.iter_mut().zip(inputs) {
-            *slot = TensorMetadata::new(v.dtype, v.shape, !v.is_absent());
-        }
-        let mut out = [const { OutputMetadata::Absent }; BANKS];
-        for (slot, v) in out.iter_mut().zip(outputs.iter()) {
-            *slot = OutputMetadata::from_view(v);
-        }
-        let [tmp, scratch] = self
-            .layout(projection, &meta[..inputs.len()], &out[..outputs.len()])?
-            .bind(ctx.workspace())?;
+        // An optional host upgrade may have been declined. Use the actual
+        // loan, keeping the last whole F32 rows live across both kernels.
+        let tmp = self.activation()?;
+        let bytes = ctx.workspace().map_or(0, |w| w.bytes()).checked_sub(tmp.size())
+            .ok_or_else(|| error("missing normalized activation workspace. Prepare the host projection before execution"))?;
+        let scratch = Layout::from_size_align(bytes - bytes % tmp.align(), 1).map_err(error)?;
+        let [scratch, tmp] = WorkspaceLayout::new([scratch, tmp])?.bind(ctx.workspace())?;
         if std::mem::size_of_val(src) != tmp.bytes() || x.shape.last() != Some(&self.width) {
             return Err(error(
                 "normalized host projection input differs from its prepared shape",
@@ -300,7 +339,7 @@ impl Norm {
             DeviceId::cpu(),
         );
         projection.execute_in_context(views, outputs, ctx.for_workspace(Some(scratch)))?;
-        if self.residual {
+        if self.kind == Kind::Residual {
             residual::add(&mut outputs[0], src, None)?;
         }
         Ok(())
@@ -364,6 +403,100 @@ mod tests {
         }
         assert!(dst[src.len()].is_nan());
         assert!(scratch.iter().all(|&w| w == 0xA5A5A5A5));
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_rms_folds_keep_the_original_banks_and_admission_identity() -> Result<()> {
+        for linear in [true, false] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 23);
+            g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+            let shape = || static_shape([128, 32]);
+            let x = g.create_value(DataType::Float32, shape());
+            g.add_input(x);
+            let y = g.create_value(DataType::Float32, shape());
+            let z = g.create_value(DataType::Float32, shape());
+            g.add_output(z);
+            let scale = g.create_value(DataType::Float32, static_shape([32]));
+            g.set_initializer(
+                scale,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![32],
+                    vec![0; 128],
+                ))),
+            );
+            g.insert_node(Node::new(
+                NodeId(0),
+                "RMSNormalization",
+                vec![Some(x), Some(scale)],
+                vec![y],
+            ));
+            let w = g.create_value(DataType::Uint8, static_shape([32, 1, 18]));
+            g.set_initializer(
+                w,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![32, 1, 18],
+                    vec![0; 32 * 18],
+                ))),
+            );
+            let mut node = Node::new(
+                NodeId(0),
+                if linear {
+                    "BlockQuantizedMatMul"
+                } else {
+                    "BlockQuantizedSwiGLU"
+                },
+                if linear {
+                    vec![Some(y), Some(w)]
+                } else {
+                    vec![Some(y), Some(w), Some(w), Some(w), None]
+                },
+                vec![z],
+            )
+            .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+            for key in ["K", "N"] {
+                node.attributes.insert(key.into(), Attribute::Int(32));
+            }
+            let format = b"gguf:q4_0".to_vec();
+            if linear {
+                node.attributes
+                    .insert("format".into(), Attribute::String(format));
+            } else {
+                node.attributes.insert("N_ff".into(), Attribute::Int(32));
+                node.attributes
+                    .insert("formats".into(), Attribute::Strings(vec![format; 3]));
+            }
+            let id = g.insert_node(node);
+            let profile = Profile {
+                linear_prefill: true,
+                host_gflops: 0.1,
+                ..super::super::tests::profile()
+            };
+            let rows = std::num::NonZeroUsize::new(128).unwrap();
+            let before = profile.estimate_regions(&g, rows)?;
+            assert_eq!(before.len(), 1);
+            for direct in [false, true] {
+                residual::Fuse {
+                    profile,
+                    packed: None,
+                    direct_normalization: direct,
+                }
+                .run(&mut g, &nxrt_ir::graph_rewrite::PassContext::new())
+                .unwrap();
+                assert_eq!(g.try_value(y).is_none(), direct);
+            }
+            let fused = g.node(id);
+            assert_eq!(fused.op_type, if linear { LINEAR } else { SWIGLU });
+            assert_eq!(fused.inputs().last(), Some(&Some(scale)));
+            assert_eq!(residual::plain(fused).inputs()[0], Some(x));
+            let after = profile.estimate_regions(&g, rows)?;
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].node, id);
+            assert_eq!(after[0].weight_bytes, before[0].weight_bytes);
+        }
         Ok(())
     }
 

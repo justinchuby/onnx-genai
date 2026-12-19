@@ -73,12 +73,16 @@ impl Profile {
         }
     }
     fn candidate(self, g: &Graph, n: &Node) -> bool {
-        if n.op_type == norm::MULTI {
+        if matches!(n.op_type.as_str(), norm::MULTI | norm::LINEAR) {
             return self.linear_prefill
                 && residual::projection_inputs(n).is_some_and(|slot| {
                     n.inputs()[slot].is_some_and(|id| {
                         g.is_constant_initializer(id) && g.value(id).dtype() == DataType::Float32
-                    }) && multi::candidate(g, &residual::plain(n))
+                    }) && if n.op_type == norm::LINEAR {
+                        packed::candidate(g, &residual::plain(n))
+                    } else {
+                        multi::candidate(g, &residual::plain(n))
+                    }
                 });
         }
         if n.op_type == residual::LINEAR {
@@ -1052,7 +1056,7 @@ impl Kernel for Projection {
                 (args, Some(residual::skip(skip, out)?), None)
             }
             (Boundary::Normalized(norm), [args @ .., scale], _)
-                if matches!(self.region.op, Operation::Multi(_)) =>
+                if norm.kind != norm::Kind::Residual =>
             {
                 (args, None, Some((norm, *scale)))
             }
@@ -1568,7 +1572,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
 }
 fn candidate(g: &Graph, n: &Node) -> bool {
-    if matches!(n.op_type.as_str(), residual::OP | norm::OP)
+    if matches!(n.op_type.as_str(), residual::OP | norm::OP | norm::SWIGLU)
         && residual::projection_inputs(n) == Some(4)
     {
         return matches!(n.inputs(),[_,_,_,_,Some(skip)] if g.value(*skip).dtype()==DataType::Float32)

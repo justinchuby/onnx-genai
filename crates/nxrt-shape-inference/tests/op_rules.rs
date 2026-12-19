@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        348,
+        350,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        413,
+        415,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -2134,6 +2134,38 @@ fn assert_quantized_matmul_shapes(n: &Node, n_in: usize) {
 fn block_quantized_matmul_uses_n_and_preserves_leading_dims() {
     let n = quantized_matmul_node("BlockQuantizedMatMul", "pkg.nxrt._private", 2, 4864);
     assert_quantized_matmul_shapes(&n, 2);
+}
+
+#[test]
+fn normalized_projections_use_input_width_for_scale_and_output_width_for_shape() {
+    for (op, banks) in [
+        ("RmsNormalizedBlockQuantizedMatMul", 1),
+        ("RmsNormalizedBlockQuantizedSwiGLU", 3),
+    ] {
+        let mut n = quantized_matmul_node(op, "pkg.nxrt._private", banks + 2, 32);
+        n.attributes.insert("K".into(), Attribute::Int(64));
+        n.attributes
+            .insert("rms_epsilon".into(), Attribute::Float(1e-5));
+        if banks == 3 {
+            n.attributes.insert("N_ff".into(), Attribute::Int(64));
+            n.attributes.insert(
+                "formats".into(),
+                Attribute::Strings(vec![b"gguf:q4_0".to_vec(); 3]),
+            );
+        }
+        let inputs = |scale| {
+            let mut values = vec![f32in(vec![sym(0), c(64)])];
+            values.extend((0..banks).map(|_| tin(DataType::Uint8, vec![c(64), c(2), c(18)])));
+            values.push(f32in(vec![c(scale)]));
+            values
+        };
+        assert_eq!(out_shape(&run(&n, inputs(64), 1)), vec![sym(0), c(32)]);
+        assert_invalid(
+            try_run(&n, inputs(32), 1).unwrap_err(),
+            op,
+            "rank-one F32 scale",
+        );
+    }
 }
 
 #[test]
@@ -9465,11 +9497,13 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "RmsNorm", 1),
     ("pkg.nxrt._private", "RmsNormBack", 1),
     ("pkg.nxrt._private", "RmsNormMul", 1),
+    ("pkg.nxrt._private", "RmsNormalizedBlockQuantizedMatMul", 1),
     (
         "pkg.nxrt._private",
         "RmsNormalizedBlockQuantizedMultiMatMul",
         1,
     ),
+    ("pkg.nxrt._private", "RmsNormalizedBlockQuantizedSwiGLU", 1),
     (
         "pkg.nxrt._private",
         "RmsNormalizedBlockQuantizedSwiGLUResidual",
