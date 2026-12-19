@@ -477,6 +477,35 @@ fn rotary_kernel_from_node(node: &Node, contrib: bool) -> Result<Box<dyn Kernel>
     }))
 }
 
+/// Partition native `[B,H,S,D]` planes or `[B,S,H*D]` rows identically for
+/// initialized in-place storage and disjoint, possibly uninitialized outputs.
+fn for_each_head<T: Send>(
+    y: &mut [T],
+    heads: usize,
+    seq: usize,
+    head_size: usize,
+    is_4d: bool,
+    cache_rows: &[usize],
+    rotate: impl Fn(usize, &mut [T], usize) + Sync,
+) {
+    let unit = if is_4d { seq } else { heads } * head_size;
+    let fill = |index: usize, out: &mut [T]| {
+        let base = index * unit;
+        let row = if is_4d { index / heads * seq } else { index };
+        for (i, head) in out.chunks_exact_mut(head_size).enumerate() {
+            let position = if is_4d { row + i } else { row };
+            rotate(base + i * head_size, head, cache_rows[position]);
+        }
+    };
+    if y.len() >= MIN_PARALLEL_ROTARY_ELEMENTS {
+        task_runtime::chunks_mut(y, unit, rotary_min_units_per_task(unit), fill);
+    } else {
+        for (index, out) in y.chunks_exact_mut(unit).enumerate() {
+            fill(index, out);
+        }
+    }
+}
+
 impl Kernel for RotaryEmbeddingKernel {
     fn uses_workspace(&self) -> bool {
         false
@@ -675,10 +704,55 @@ impl Kernel for RotaryEmbeddingKernel {
         }
 
         let interleaved = self.interleaved;
-        // One head's rotation, given its `head_size`-long input and output
-        // runs and the (cos, sin) row for its position. Layout-independent:
-        // both callers below hand it contiguous per-head slices.
-        let rotate_head = |src: &[f32], dst: &mut [MaybeUninit<f32>], crow: usize| {
+        drop(position_ids);
+        let len = x.len();
+        let read_ranges = [
+            slice_byte_range(&x),
+            slice_byte_range(&cos_cache),
+            slice_byte_range(&sin_cache),
+        ];
+        if matches!(x, std::borrow::Cow::Borrowed(_))
+            && x.as_ptr() == outputs[0].data_ptr_mut::<f32>().cast_const()
+            && output_direct_write_eligible(&outputs[0], len, &read_ranges[1..])
+        {
+            drop(x);
+            // SAFETY: the output exactly spans the initialized, borrowed f32
+            // input. Its shared borrow ended above, position IDs are consumed
+            // and neither cache overlaps the aligned contiguous output.
+            let y =
+                unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), len) };
+            for_each_head(
+                y,
+                heads,
+                seq,
+                head_size,
+                is_4d,
+                cache_rows,
+                |_, head, crow| {
+                    let cos = &cos_cache[crow..crow + half];
+                    let sin = &sin_cache[crow..crow + half];
+                    let prefix = &mut head[..rotary_dim];
+                    if interleaved {
+                        for (i, pair) in prefix.chunks_exact_mut(2).enumerate() {
+                            let (a, b) = (pair[0], pair[1]);
+                            pair[0] = cos[i] * a - sin[i] * b;
+                            pair[1] = sin[i] * a + cos[i] * b;
+                        }
+                    } else {
+                        let (lo, hi) = prefix.split_at_mut(half);
+                        for i in 0..half {
+                            let (a, b) = (lo[i], hi[i]);
+                            lo[i] = cos[i] * a - sin[i] * b;
+                            hi[i] = sin[i] * a + cos[i] * b;
+                        }
+                    }
+                },
+            );
+            return Ok(());
+        }
+
+        let rotate_head = |offset: usize, dst: &mut [MaybeUninit<f32>], crow: usize| {
+            let src = &x[offset..offset + head_size];
             let cos_row = &cos_cache[crow..crow + half];
             let sin_row = &sin_cache[crow..crow + half];
             if interleaved {
@@ -724,11 +798,6 @@ impl Kernel for RotaryEmbeddingKernel {
         // zeroing a full-tensor scratch buffer *and* copying it out - together
         // the dominant cost of this kernel, which is otherwise two multiplies
         // and an add per element.
-        let read_ranges = [
-            slice_byte_range(&x),
-            slice_byte_range(&cos_cache),
-            slice_byte_range(&sin_cache),
-        ];
         let direct = output_direct_write_eligible(&outputs[0], x.len(), &read_ranges);
         let mut owned: Vec<f32> = if direct {
             Vec::new()
@@ -750,63 +819,7 @@ impl Kernel for RotaryEmbeddingKernel {
         } else {
             &mut owned.spare_capacity_mut()[..x.len()]
         };
-        // Chunk the output so each task owns a disjoint, contiguous run in the
-        // tensor's *native* layout - `[B, H, S, D]` splits naturally per
-        // (b, h) plane, `[B, S, H·D]` per (b, s) row. That removes the
-        // per-element layout branch the old flat-index closure carried, and
-        // lets the outer loop fan out across the shared Rayon pool. ORT
-        // parallelizes the same transform.
-        // Below this the fan-out cannot pay for itself, and the runtime is told
-        // so by asking for one task's worth of units per task.
-        let splittable = y.len() >= MIN_PARALLEL_ROTARY_ELEMENTS;
-        if is_4d {
-            // [B, H, S, D]: plane (b, h) is `seq * head_size` contiguous.
-            let plane = seq * head_size;
-            let fill = |bh: usize, out: &mut [MaybeUninit<f32>]| {
-                let b = bh / heads;
-                let base = bh * plane;
-                for s in 0..seq {
-                    let off = s * head_size;
-                    rotate_head(
-                        &x[base + off..base + off + head_size],
-                        &mut out[off..off + head_size],
-                        cache_rows[b * seq + s],
-                    );
-                }
-            };
-            if splittable {
-                let min_units = rotary_min_units_per_task(plane);
-                task_runtime::chunks_mut(y, plane, min_units, fill);
-            } else {
-                for (bh, out) in y.chunks_exact_mut(plane).enumerate() {
-                    fill(bh, out);
-                }
-            }
-        } else {
-            // [B, S, H·D]: row (b, s) is `heads * head_size` contiguous.
-            let row_len = heads * head_size;
-            let fill = |bs: usize, out: &mut [MaybeUninit<f32>]| {
-                let base = bs * row_len;
-                let crow = cache_rows[bs];
-                for h in 0..heads {
-                    let off = h * head_size;
-                    rotate_head(
-                        &x[base + off..base + off + head_size],
-                        &mut out[off..off + head_size],
-                        crow,
-                    );
-                }
-            };
-            if splittable {
-                let min_units = rotary_min_units_per_task(row_len);
-                task_runtime::chunks_mut(y, row_len, min_units, fill);
-            } else {
-                for (bs, out) in y.chunks_exact_mut(row_len).enumerate() {
-                    fill(bs, out);
-                }
-            }
-        }
-
+        for_each_head(y, heads, seq, head_size, is_4d, cache_rows, rotate_head);
         if direct {
             Ok(())
         } else {
@@ -816,6 +829,10 @@ impl Kernel for RotaryEmbeddingKernel {
             }
             write_dense_f32_narrow("RotaryEmbedding", &mut outputs[0], &owned)
         }
+    }
+
+    fn can_run_in_place(&self, input_index: usize) -> bool {
+        input_index == 0
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -1490,27 +1507,34 @@ mod parallel_tests {
         }
     }
 
-    /// RoPE's output binding may alias its `X` input. Every rotated pair reads
-    /// both halves before writing either, so an aliased output would corrupt
-    /// the second half; the direct-write guard must decline here.
     #[test]
     fn an_output_aliasing_its_input_matches_the_disjoint_result() {
+        for head_major in [false, true] {
+            for interleaved in [false, true] {
+                check_aliased_rotation(head_major, interleaved);
+            }
+        }
+    }
+
+    fn check_aliased_rotation(head_major: bool, interleaved: bool) {
         use nxrt_ep_api::{DevicePtr, DevicePtrMut};
         use nxrt_ir::{DataType, DeviceId, compute_contiguous_strides};
 
-        let (batch, seq, heads, head_size) = (1usize, 64usize, 8usize, 64usize);
+        let (batch, seq, heads, head_size) = (2usize, 65usize, 8usize, 64usize);
         let n = batch * seq * heads * head_size;
         let x = synthetic(n, 5);
         let pos: Vec<i64> = (0..(batch * seq) as i64).collect();
-        let shape = [batch, seq, heads * head_size];
+        let shape: &[usize] = if head_major {
+            &[batch, heads, seq, head_size]
+        } else {
+            &[batch, seq, heads * head_size]
+        };
         let f32c = DataType::Float32;
         let cpu = DeviceId::cpu();
-        let strides = compute_contiguous_strides(&shape)
+        let strides = compute_contiguous_strides(shape)
             .expect("fixture shape has representable contiguous strides");
 
-        // Full rotation is elementwise alias-safe on its own; partial rotary
-        // adds a pass-through `copy_from_slice`, which is only sound when the
-        // guard has declined. Both are covered.
+        // The unrotated suffix must survive without copying over itself.
         for rotary_dim in [head_size, head_size / 2] {
             let half = rotary_dim / 2;
             let cos = synthetic(batch * seq * half, 6);
@@ -1518,8 +1542,8 @@ mod parallel_tests {
             let post = Owned::i64(&[batch, seq], &pos);
             let cost = Owned::f32(&[batch * seq, half], &cos);
             let sint = Owned::f32(&[batch * seq, half], &sin);
-            let kernel = || RotaryEmbeddingKernel {
-                interleaved: false,
+            let kernel = RotaryEmbeddingKernel {
+                interleaved,
                 num_heads: heads,
                 rotary_embedding_dim: if rotary_dim == head_size {
                     0
@@ -1529,10 +1553,12 @@ mod parallel_tests {
                 contrib: true,
             };
 
+            assert!(kernel.can_run_in_place(0));
+            assert!((1..4).all(|i| !kernel.can_run_in_place(i)));
             let disjoint = {
-                let xt = Owned::f32(&shape, &x);
-                let mut out = Owned::zeros_f32(&shape);
-                kernel()
+                let xt = Owned::f32(shape, &x);
+                let mut out = Owned::zeros_f32(shape);
+                kernel
                     .execute(
                         &[xt.view(), post.view(), cost.view(), sint.view()],
                         &mut [out.view_mut()],
@@ -1542,16 +1568,43 @@ mod parallel_tests {
             };
 
             let mut shared = x.clone();
-            let in_ptr = shared.as_ptr() as *const std::ffi::c_void;
             let out_ptr = shared.as_mut_ptr() as *mut std::ffi::c_void;
-            let xv = TensorView::new(DevicePtr(in_ptr), f32c, &shape, &strides, cpu);
-            let outv = TensorMut::new(DevicePtrMut(out_ptr), f32c, &shape, &strides, cpu);
-            kernel()
+            let xv = TensorView::new(DevicePtr(out_ptr.cast_const()), f32c, shape, &strides, cpu);
+            let outv = TensorMut::new(DevicePtrMut(out_ptr), f32c, shape, &strides, cpu);
+            kernel
                 .execute(&[xv, post.view(), cost.view(), sint.view()], &mut [outv])
                 .unwrap();
 
             assert_eq!(shared, disjoint, "rotary_dim={rotary_dim}");
         }
+    }
+
+    #[test]
+    fn aliased_rotation_preserves_cache_values_needed_by_later_heads() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::{DataType, DeviceId};
+
+        // Both heads read the first element as cosine. The first rotation
+        // overwrites it, so even an exact X alias needs scratch here.
+        let mut storage = [2.0_f32, 3.0, 4.0, 5.0];
+        let ptr = storage.as_mut_ptr().cast();
+        let cpu = DeviceId::cpu();
+        let dtype = DataType::Float32;
+        let shape = &[1, 2, 1, 2];
+        let strides = &[4, 2, 2, 1];
+        let x = TensorView::new(DevicePtr(ptr), dtype, shape, strides, cpu);
+        let cos = TensorView::new(DevicePtr(ptr), dtype, &[1, 1, 1], &[1, 1, 1], cpu);
+        let sin = Owned::f32(&[1, 1, 1], &[1.0]);
+        let out = TensorMut::new(DevicePtrMut(ptr), dtype, shape, strides, cpu);
+        RotaryEmbeddingKernel {
+            interleaved: false,
+            num_heads: 2,
+            rotary_embedding_dim: 0,
+            contrib: false,
+        }
+        .execute(&[x, cos, sin.view()], &mut [out])
+        .unwrap();
+        assert_eq!(storage, [1.0, 8.0, 3.0, 14.0]);
     }
 
     #[test]
