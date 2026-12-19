@@ -33,7 +33,7 @@ Reproduce from this directory, substituting the selected compiler and fixture:
 
 ```sh
 awk -F '\t' '!/^#/ { print $1 }' oracle.tsv > /tmp/llama-collation-patterns.hex
-clang++ -std=c++17 oracle.cpp -o /tmp/llama-collation-oracle
+clang++ -std=c++20 oracle.cpp -o /tmp/llama-collation-oracle
 /tmp/llama-collation-oracle < /tmp/llama-collation-patterns.hex > /tmp/llama-collation-actual.tsv
 grep -v '^#' oracle.tsv > /tmp/llama-collation-expected.tsv
 diff -u /tmp/llama-collation-expected.tsv /tmp/llama-collation-actual.tsv

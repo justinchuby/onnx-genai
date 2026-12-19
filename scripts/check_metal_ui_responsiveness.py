@@ -120,7 +120,8 @@ def _assert_private_owned(path: str, *, expect_dir: bool) -> None:
 
 
 def cached_probe_binary() -> str:
-    digest = hashlib.sha256(PROBE_SOURCE.encode("utf-8")).hexdigest()[:12]
+    standard = "-std=c++20"
+    digest = hashlib.sha256((standard + "\0" + PROBE_SOURCE).encode("utf-8")).hexdigest()[:12]
     home = os.path.expanduser("~")
     cache_dir = os.path.join(home, ".cache", "nxrt", "metal-ui-probe")
     os.makedirs(cache_dir, mode=0o700, exist_ok=True)
@@ -139,6 +140,7 @@ def cached_probe_binary() -> str:
         subprocess.run(
             [
                 "clang++",
+                standard,
                 "-O2",
                 "-fobjc-arc",
                 "-framework",

@@ -53,8 +53,10 @@ nxrt version
 ```
 
 If there is no wheel for your platform, build from source using the repository's
-pinned Rust toolchain. A C/C++ build toolchain and libclang are needed by native
-dependencies and binding generation.
+pinned Rust toolchain. Native dependencies and binding generation may need
+a C compiler and libclang. The CPU EP uses Rust for
+[`RegexFullMatch`](docs/architecture/STRING_TENSOR_RUNTIME.md) and requires no C++ compiler of its own.
+Drift and C++ conformance tools use C++20.
 
 ```bash
 git clone --recurse-submodules https://github.com/justinchuby/nxrt.git

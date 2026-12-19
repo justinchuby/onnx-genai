@@ -400,6 +400,11 @@ broaden an operator schema.
   device bindings or the EP plugin ABI. `StringSplit` determines its added axis
   from the current input values, not the previous run's output. String sequence
   elements and string-valued control-flow boundaries are not supported.
+- The CPU EP implements ONNX `RegexFullMatch` with Rust `regex`. It supports
+  common RE2 conventions including ASCII shorthand classes and word boundaries,
+  `\C` byte matching and `\Q…\E` literal quoting. Other syntax follows Rust
+  `regex`, so some patterns may differ from Google RE2. Unsupported expressions
+  such as lookaround and backreferences fail during kernel creation.
 - Standard-domain `StringNormalizer` remains separate from this family;
 - `ai.onnx.ml::CategoryMapper` and `ai.onnx.ml::LabelEncoder` for label maps;
 - `com.microsoft` tokenizer/string contrib operators used by exported text pipelines.

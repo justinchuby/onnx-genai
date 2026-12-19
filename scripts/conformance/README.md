@@ -3,9 +3,9 @@
 Run from the workspace root with Cargo, Bash, Clang and Python 3. CI uses
 Linux x86-64 and ARM64, Apple Silicon macOS and Windows x64. On Windows
 use Git Bash, the MSVC Rust toolchain, Visual Studio C++ tools and LLVM
-on PATH. The drivers
-use the Windows CRT and Win32 handles on Windows and pthreads elsewhere. The CPU suites use the checked-in
-tiny model and explicitly disable the ORT reference backend.
+on PATH. The C11 and C++20 drivers use the Windows CRT and Win32 handles
+on Windows and pthreads elsewhere. The CPU suites use the checked-in tiny
+model and explicitly disable the ORT reference backend.
 
 ```sh
 bash scripts/conformance/run.sh all

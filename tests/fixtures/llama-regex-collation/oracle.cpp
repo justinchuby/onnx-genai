@@ -1,5 +1,5 @@
 // Reproduce the C-locale std::regex<char> bracket-expression oracle.
-// Build: clang++ -std=c++17 oracle.cpp -o /tmp/llama-collation-oracle
+// Build: clang++ -std=c++20 oracle.cpp -o /tmp/llama-collation-oracle
 // Input: one hex-encoded pattern per line. Output: pattern, valid/invalid,
 // and the hex bytes whose one-byte strings match. No runtime C++ dependency.
 #include <iomanip>

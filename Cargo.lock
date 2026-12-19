@@ -2821,7 +2821,6 @@ name = "nxrt-ep-cpu"
 version = "0.1.0-dev.8"
 dependencies = [
  "atomic-wait",
- "cc",
  "criterion",
  "half",
  "libc",
@@ -2840,6 +2839,7 @@ dependencies = [
  "nxrt-quantization",
  "nxrt-tracer",
  "rayon",
+ "regex",
  "smallvec",
  "thiserror 2.0.21",
  "tracing",
