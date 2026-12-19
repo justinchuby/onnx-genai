@@ -2029,6 +2029,18 @@ where
     fused_fp32::run_bounded_tiles(shard_limit, num_tiles, f);
 }
 
+pub(super) use fused_fp32::run_indexed_tiles;
+const STRIP_STACK_VALUES: usize = 4096;
+
+/// A four-column tile can borrow unused staging if it exceeds stack capacity.
+pub(super) fn strip_scratch_width(rows: usize, k: usize) -> usize {
+    if cfg!(target_arch = "aarch64") && rows >= 8 && k > STRIP_STACK_VALUES / 4 {
+        k.checked_mul(4).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Project columns `col_start..col_start + col_len` for `rows` tokens into
 /// `dst_ptr` (row stride `dst_stride`, column offset `dst_col_offset`) on the
 /// current worker thread, using 0-ULP fused AVX2+FMA when available and portable
@@ -2045,7 +2057,7 @@ pub(super) unsafe fn project_col_strip_serial(
     input: &[f32],
     rows: usize,
     force_multirow: bool,
-    in_features: usize,
+    scratch: &mut [f32],
     bias: Option<&[f32]>,
     col_start: usize,
     col_len: usize,
@@ -2053,6 +2065,9 @@ pub(super) unsafe fn project_col_strip_serial(
     dst_col_offset: usize,
     dst_ptr: *mut f32,
 ) -> Result<()> {
+    let in_features = rows_meta.in_features;
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = scratch;
     if rows == 0 || col_len == 0 {
         return Ok(());
     }
@@ -2097,19 +2112,25 @@ pub(super) unsafe fn project_col_strip_serial(
     }
 
     let mut decode_row = rows_meta.decoder();
-    let mut stack_w = [0.0f32; 4096];
+    let mut stack_w = [0.0f32; STRIP_STACK_VALUES];
     let mut stack_col = [0.0f32; 256];
 
     // Feed the NEON 8x4 kernel without growing per-worker scratch. Decode each
     // weight row once and borrow successive token windows from the input.
     #[cfg(target_arch = "aarch64")]
-    if rows >= 8 && col_len >= 4 && in_features <= stack_w.len() / 4 {
+    let tile = if scratch.len() > stack_w.len() {
+        scratch
+    } else {
+        &mut stack_w[..]
+    };
+    #[cfg(target_arch = "aarch64")]
+    if rows >= 8 && col_len >= 4 && in_features <= tile.len() / 4 {
         let window = stack_col.len() / 4;
         let input = &input[..rows * in_features];
         for local in (0..col_len).step_by(4) {
             let width = (col_len - local).min(4);
             let col = col_start + local;
-            let weights = &mut stack_w[..width * in_features];
+            let weights = &mut tile[..width * in_features];
             for (j, weight) in weights.chunks_exact_mut(in_features).enumerate() {
                 decode_row(col + j, weight)?;
             }
@@ -5001,7 +5022,7 @@ mod tests {
                                 &input,
                                 rows,
                                 false,
-                                k,
+                                &mut [],
                                 offsets,
                                 2 + col,
                                 step,

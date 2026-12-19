@@ -1022,8 +1022,26 @@ impl BlockQuantizedMultiMatMulKernel {
                 )?),
             });
         }
-        // Determine per-output direct write eligibility; only allocate/touch
-        // staging for outputs that are non-f32, strided, or input-aliased.
+        // On aarch64, standalone Float32 Q8_0 routes through `project_q8_0_f32_neon`
+        // (15-bit SDOT8/SDOT4 reductions whose rounding depends on bank width and
+        // chunk partition) whenever it does not take the dense weight cache
+        // (`workspace.is_none()`, non-constant weights, or `K * N >= 16_384`).
+        // Mirror that exact selection rule so fused multi-matmul preserves
+        // standalone `BlockQuantizedMatMul` arithmetic bit for bit.
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+        let mut neon_bank = [false; MAX_MULTI_BANKS];
+        #[cfg(target_arch = "aarch64")]
+        for b in 0..num_banks {
+            let weight_slot = 1 + 2 * b;
+            let standalone_uses_neon = workspace.is_none()
+                || !constant_slot(&self.constant_inputs, weight_slot)
+                || self.k.saturating_mul(self.ns[b]) >= 16 * 1024;
+            neon_bank[b] = self.integer[b].is_none()
+                && standalone_uses_neon
+                && super::block_quantized_matmul::uses_q8_0_f32_neon(self.formats[b], self.k);
+        }
+
+        // Reserve staging first for outputs that cannot be written directly.
         let mut direct_flags = [false; MAX_MULTI_BANKS];
         let mut staged_elems = 0usize;
         for b in 0..num_banks {
@@ -1039,13 +1057,26 @@ impl BlockQuantizedMultiMatMulKernel {
         let quantized_len = quantized_bytes(OP_MULTI, &self.integer, rows, self.k)?;
         let mut fallback_staging = Vec::new();
         let mut fallback_quantized = Vec::new();
-        let (staging_base, quantized_storage): (*mut f32, &mut [u8]) = if let Some(ws) = workspace {
+        let shard_limit = current_shard_limit();
+        // Lend complete four-column tiles from unused direct-output staging.
+        // Workers without a slot keep the stack path and can still steal work.
+        let width = super::block_quantized_matmul::strip_scratch_width(rows, self.k);
+        let slot_count = if workspace.is_some()
+            && width != 0
+            && (0..num_banks).any(|b| rows_metas[b].is_some() && !neon_bank[b] && self.ns[b] >= 4)
+        {
+            shard_limit.min((rows * self.total_n - staged_elems) / width)
+        } else {
+            0
+        };
+        let (staging, quantized_storage): (&mut [f32], &mut [u8]) = if let Some(ws) = workspace {
             let [staging, quantized] = ws_layout.bind(Some(ws))?;
             // SAFETY: both regions are disjoint, exclusively owned for this call,
-            // and hold `rows * total_n >= staged_elems` floats and `quantized_len` bytes.
+            // and hold rows * total_n floats and quantized_len bytes. Slot
+            // count is bounded by the floats remaining after staged outputs.
             unsafe {
                 (
-                    init_workspace_f32(staging, staged_elems).as_mut_ptr(),
+                    init_workspace_f32(staging, staged_elems + width * slot_count),
                     init_workspace_bytes(quantized, quantized_len),
                 )
             }
@@ -1053,15 +1084,13 @@ impl BlockQuantizedMultiMatMulKernel {
             fallback_staging.resize(staged_elems, 0.0);
             fallback_quantized.resize(quantized_len, 0);
             (
-                fallback_staging.as_mut_ptr(),
+                fallback_staging.as_mut_slice(),
                 fallback_quantized.as_mut_slice(),
             )
         };
-        let staging_base = if staged_elems == 0 {
-            std::ptr::NonNull::<f32>::dangling().as_ptr()
-        } else {
-            staging_base
-        };
+        let (outputs_stage, scratch) = staging.split_at_mut(staged_elems);
+        let staging_base = outputs_stage.as_mut_ptr();
+        let slots = crate::scoped_scratch::ScratchSlots::new(OP_MULTI, scratch, width, slot_count)?;
         let quantized = QuantizedActivations::new(
             OP_MULTI,
             &self.integer,
@@ -1087,7 +1116,7 @@ impl BlockQuantizedMultiMatMulKernel {
 
         // One bank column strip: float32 banks use the shared FP32 strip,
         // integer banks reuse the operator's quantize-once activation rows.
-        let project_tile = |b: usize, col_start: usize, col_len: usize| -> Result<()> {
+        let project_tile = |shard: usize, b: usize, col_start: usize, col_len: usize| {
             let ptr = bank_ptrs[b];
             match (self.integer[b], rows_metas[b]) {
                 (Some(dot), _) => {
@@ -1121,14 +1150,14 @@ impl BlockQuantizedMultiMatMulKernel {
                     // SAFETY: Every `(b, col_start, col_len)` tile writes exclusively to
                     // `col_start..col_start + col_len` of `bank_ptrs[b]`, with interior
                     // boundaries aligned to 16 floats (64-byte cache lines).
-                    unsafe {
+                    let project = |scratch: &mut [f32]| unsafe {
                         project_col_strip_serial(
                             self.formats[b],
                             rows_meta,
                             &x,
                             rows,
                             false,
-                            self.k,
+                            scratch,
                             biases[b].as_deref(),
                             col_start,
                             col_len,
@@ -1136,30 +1165,22 @@ impl BlockQuantizedMultiMatMulKernel {
                             col_start,
                             ptr.0,
                         )
+                    };
+                    if shard < slot_count {
+                        // SAFETY: joined shards exclusively drain their tiles
+                        // in sequence. Serial execution uses slot zero alone.
+                        unsafe { slots.with_slot(shard, project) }
+                    } else {
+                        project(&mut [])
                     }
                 }
                 (None, None) => unreachable!("float32 banks always have projection rows"),
             }
         };
 
-        // On aarch64, standalone Float32 Q8_0 routes through `project_q8_0_f32_neon`
-        // (15-bit SDOT8/SDOT4 reductions whose rounding depends on bank width and
-        // chunk partition) whenever it does not take the dense weight cache
-        // (`workspace.is_none()`, non-constant weights, or `K * N >= 16_384`).
-        // Mirror that exact selection rule so fused multi-matmul preserves
-        // standalone `BlockQuantizedMatMul` arithmetic bit for bit.
-        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
-        let mut neon_done = [false; MAX_MULTI_BANKS];
         #[cfg(target_arch = "aarch64")]
         for b in 0..num_banks {
-            let weight_slot = 1 + 2 * b;
-            let standalone_uses_neon = workspace.is_none()
-                || !constant_slot(&self.constant_inputs, weight_slot)
-                || self.k.saturating_mul(self.ns[b]) >= 16 * 1024;
-            if self.integer[b].is_none()
-                && standalone_uses_neon
-                && super::block_quantized_matmul::uses_q8_0_f32_neon(self.formats[b], self.k)
-            {
+            if neon_bank[b] {
                 let out_slice =
                     unsafe { std::slice::from_raw_parts_mut(bank_ptrs[b].0, rows * self.ns[b]) };
                 unsafe {
@@ -1173,13 +1194,11 @@ impl BlockQuantizedMultiMatMulKernel {
                         out_slice,
                     );
                 }
-                neon_done[b] = true;
             }
         }
 
-        let shard_limit = current_shard_limit();
         let remaining_n: usize = (0..num_banks)
-            .filter(|&b| !neon_done[b])
+            .filter(|&b| !neon_bank[b])
             .map(|b| self.ns[b])
             .sum();
         let chunk_cols = if remaining_n > 0 {
@@ -1191,7 +1210,7 @@ impl BlockQuantizedMultiMatMulKernel {
         if let Some(tile_width) = chunk_cols {
             let mut tiles = Vec::with_capacity(remaining_n.div_ceil(tile_width) + num_banks);
             for (b, &n_b) in self.ns.iter().enumerate() {
-                if neon_done[b] {
+                if neon_bank[b] {
                     continue;
                 }
                 let mut col = 0usize;
@@ -1201,25 +1220,22 @@ impl BlockQuantizedMultiMatMulKernel {
                     col += len;
                 }
             }
-            let err_slot = std::sync::Mutex::new(None::<EpError>);
-            run_bounded_fused_tiles(shard_limit, tiles.len(), |t_idx| {
-                let (b, col_start, col_len) = tiles[t_idx];
-                if let Err(e) = project_tile(b, col_start, col_len) {
-                    let mut guard = err_slot.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(e);
-                    }
-                }
-            });
-            if let Some(e) = err_slot.into_inner().unwrap() {
-                return Err(e);
-            }
+            let failure = crate::scoped_scratch::DispatchFailure::new();
+            super::block_quantized_matmul::run_indexed_tiles(
+                shard_limit,
+                tiles.len(),
+                |shard, idx| {
+                    let (b, col, len) = tiles[idx];
+                    failure.record(project_tile(shard, b, col, len));
+                },
+            );
+            failure.finish()?;
         } else {
             for (b, &n) in self.ns.iter().enumerate() {
-                if neon_done[b] {
+                if neon_bank[b] {
                     continue;
                 }
-                project_tile(b, 0, n)?;
+                project_tile(0, b, 0, n)?;
             }
         }
         if self.integer.iter().any(Option::is_some) {
@@ -1753,7 +1769,7 @@ impl BlockQuantizedSwiGluKernel {
                             x_sub,
                             mr,
                             force_multirow,
-                            self.k,
+                            &mut [],
                             bias,
                             c0,
                             sub,
@@ -1982,7 +1998,7 @@ impl BlockQuantizedSwiGluKernel {
                             hidden_slice,
                             rows,
                             false,
-                            self.n_ff,
+                            &mut [],
                             b_down.as_deref(),
                             col_start,
                             col_len,
@@ -2010,7 +2026,7 @@ impl BlockQuantizedSwiGluKernel {
                         hidden_slice,
                         rows,
                         false,
-                        self.n_ff,
+                        &mut [],
                         b_down.as_deref(),
                         0,
                         self.n,
@@ -2699,7 +2715,7 @@ impl BlockQuantizedShortConvKernel {
                         &x,
                         rows,
                         false,
-                        self.k,
+                        &mut [],
                         b_in.as_deref(),
                         col_start,
                         col_len,
@@ -2727,7 +2743,7 @@ impl BlockQuantizedShortConvKernel {
                     &x,
                     rows,
                     false,
-                    self.k,
+                    &mut [],
                     b_in.as_deref(),
                     0,
                     three_h,
@@ -2979,7 +2995,7 @@ impl BlockQuantizedShortConvKernel {
                             gated_slice,
                             rows,
                             false,
-                            self.h,
+                            &mut [],
                             b_out.as_deref(),
                             col_start,
                             col_len,
@@ -3007,7 +3023,7 @@ impl BlockQuantizedShortConvKernel {
                         gated_slice,
                         rows,
                         false,
-                        self.h,
+                        &mut [],
                         b_out.as_deref(),
                         0,
                         self.n_out,
@@ -3185,7 +3201,7 @@ mod tests {
                 x,
                 rows,
                 false,
-                k,
+                &mut [],
                 bias,
                 0,
                 n,
@@ -4000,6 +4016,85 @@ mod tests {
             assert_eq!(run(&kernel), streamed, "rows={rows}");
             assert!(short.used(Tier::Host) < rows8_total as u64);
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn wide_projection_borrows_only_unused_staging() {
+        // Two shards need 8*K floats. The second output has a padded stride
+        // and keeps its staging even when the direct bank lends its space.
+        let k = 1025usize;
+        let mut attrs = integer_node_attrs(ActivationArithmetic::Float32, &["float32"; 2]);
+        attrs.insert("K".into(), Attribute::Int(k as i64));
+        attrs.insert("ns".into(), Attribute::Ints(vec![128, 7]));
+        attrs.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"gguf:q4_0".to_vec(); 2]),
+        );
+        let kernel = BlockQuantizedMultiMatMulFactory::default()
+            .build(&make_node(OP_MULTI, attrs))
+            .unwrap();
+        let format = BlockFormat::Onnx(Format::Q4_0);
+        let a = rand_packed(format, k, 128, 97);
+        let b = rand_packed(format, k, 7, 98);
+        let bias = rand_f32(128, 99);
+        let blocks = k.div_ceil(format.qk());
+        let bytes = format.block_bytes();
+        let strides = [(blocks * bytes) as i64, bytes as i64, 1];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for rows in [32, 64, 65] {
+                let x = rand_f32(rows * k, 123);
+                let shape = [rows, k];
+                let x_strides = [k as i64, 1];
+                let a_shape = [128, blocks, bytes];
+                let b_shape = [7, blocks, bytes];
+                let inputs = [
+                    test_view(&x, &shape, &x_strides),
+                    test_view(&a, &a_shape, &strides),
+                    test_view(&bias, &[128], &[1]),
+                    test_view(&b, &b_shape, &strides),
+                ];
+                let run = |workspace| {
+                    let mut direct = vec![f32::NAN; rows * 128];
+                    let mut padded = vec![42.0; rows * 8];
+                    kernel
+                        .execute_impl(
+                            &inputs,
+                            &mut [
+                                mut_f32(&mut direct, &[rows, 128], &[128, 1]),
+                                mut_f32(&mut padded, &[rows, 7], &[8, 1]),
+                            ],
+                            workspace,
+                        )
+                        .unwrap();
+                    assert!(padded.chunks_exact(8).all(|r| r[7] == 42.));
+                    direct
+                        .into_iter()
+                        .chain(padded)
+                        .map(f32::to_bits)
+                        .collect::<Vec<_>>()
+                };
+                let bytes = kernel.workspace_for_rows(rows).unwrap().bytes();
+                let mut backing = vec![f32::NAN; bytes.div_ceil(4)];
+                let ws = WorkspaceView::new(
+                    nxrt_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                    bytes,
+                );
+                assert_eq!(run(None), run(Some(ws)));
+                let spare = &backing[rows * 7..];
+                let borrowed = (rows * 128 / (4 * k)).min(2) * 4 * k;
+                assert!(spare[..borrowed].iter().all(|v| v.is_finite()));
+                assert!(spare[borrowed..].iter().all(|v| v.is_nan()));
+                if borrowed == 8 * k {
+                    // A decoded tile must have replaced the zero initialization.
+                    assert!(spare[..borrowed].iter().any(|&v| v != 0.0));
+                }
+            }
+        });
     }
 
     /// Quantized activations live in the declared workspace region: a bound
