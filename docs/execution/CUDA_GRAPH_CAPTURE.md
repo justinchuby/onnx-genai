@@ -24,13 +24,39 @@ and run the intervening operations normally, preserving their order. If no
 region qualifies or a graph-level binding requirement is not met, execution
 continues without capture on the selected provider.
 
+## Fixed-capacity attention
+
+A KV cache can keep the same physical capacity while its valid prefix grows.
+On the supported capacity-form CUDA `Attention` path, the kernel finds the
+valid prefix from the attention mask on the device. It does not need the
+past-KV input's shape to shrink or grow with the prefix.
+
+Before capture, the executor can resolve the present-KV shape from the
+matching past-KV binding. The capacity must already be pinned, and each
+present-KV binding must accept a logical subshape of the same physical
+capacity. The past-KV binding can expose that capacity directly; it does not
+have to accept subshapes. This keeps eligible attention layers in the captured
+region instead of making them eager simply because their output shape was
+unresolved. Kernel warmup and the other capture checks still apply.
+
+CUDA `StorageAttention` with narrow KV storage still needs logical-length KV
+bindings and runs eagerly. If an attention layer splits the graph, look for
+“data-dependent output shape was unresolved before capture” in the segment
+log. Check the cache and mask bindings before treating the seam as a kernel
+limitation. See the [fixed-capacity capture change](https://github.com/justinchuby/nxrt/pull/3881)
+for the original regression and hardware results.
+
+## Replay lifetime
+
 Each installed executable is named by an immutable executor owner, graph slot,
 and monotonically increasing installation generation. Models sharing a device
 or provider can keep independent graphs for their own sessions and stages.
-Replay, liveness checks, reset, and invalidation require the exact token; physical
-capacity, logical shape, logical-shape exposure policy, address, or I/O identity
-changes invalidate replay. Reset first retires the published generation and
-waits only for readers already admitted to enqueue, so after reset returns no
+Replay, liveness checks, reset, and invalidation require the exact token.
+Changes to captured bindings, including physical capacity, address, or a logical
+shape that the captured kernels observe, invalidate replay. Advancing a valid
+prefix inside an unchanged capacity binding does not by itself invalidate it.
+Reset first retires the published generation and waits only for readers
+already admitted to enqueue, so after reset returns no
 stale generation can be newly submitted. The warmed replay path uses atomics,
 not the capture/reset lifecycle mutex. Reset, rewind, multi-token/prefill shape
 changes, incompatible bindings, and session drop destroy graphs before their
