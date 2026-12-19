@@ -279,136 +279,100 @@ fn tensor_scatter_typed<T: NumericElem>(
         && past.is_contiguous()
         && present.is_contiguous()
         && past.data_ptr::<u8>() == present.data_ptr_mut::<u8>().cast_const();
+    let inner: usize = past.shape[axis + 1..].iter().product();
+    let layout = ScatterLayout {
+        starts: starts.as_deref(),
+        slabs_per_batch: cache_elements / (batch * capacity * inner),
+        cache_slab: capacity * inner,
+        update_slab: rows * inner,
+        inner,
+    };
     if exact_alias {
-        return write_aliased_rows::<T>(past, update, present, axis, starts.as_deref());
+        return write_aliased_rows::<T>(update, present, &layout);
     }
 
-    let bytes_per_element = std::mem::size_of::<T>();
-    let inner: usize = past.shape[axis + 1..].iter().product();
-    let cache_slab = capacity * inner;
-    let update_slab = rows * inner;
-    let slabs_per_batch = cache_elements / (batch * cache_slab);
-
-    // Zero-allocation direct-write fast path when `present` is contiguous, aligned,
-    // and disjoint from both `past` and `update`: copy `past` once straight into
-    // `present` and scatter `update` rows directly in place without allocating a
-    // full cache-sized staging buffer.
-    let mut staged: Vec<T> = Vec::new();
-    let wrote_direct;
+    let staged;
     {
         let past_cow = to_dense_borrowed::<T>("TensorScatter", past)?;
         let update_cow = to_dense_borrowed::<T>("TensorScatter", update)?;
-        let mut read_ranges = Vec::with_capacity(2);
-        if let Cow::Borrowed(s) = &past_cow {
-            read_ranges.push(slice_byte_range(s));
-        }
-        if let Cow::Borrowed(s) = &update_cow {
-            read_ranges.push(slice_byte_range(s));
-        }
-        wrote_direct =
-            output_direct_write_eligible_typed::<T>(present, cache_elements, &read_ranges);
-        if wrote_direct {
-            let dst = present.data_ptr_mut::<u8>();
-            // SAFETY: `output_direct_write_eligible_typed` proved aligned, contiguous
-            // host output of `cache_elements` `T`s disjoint from borrowed reads.
+        let read_ranges = [slice_byte_range(&past_cow), slice_byte_range(&update_cow)];
+        if output_direct_write_eligible_typed::<T>(present, cache_elements, &read_ranges) {
+            // SAFETY: the contiguous output covers the entire cache and is
+            // disjoint from both dense sources. No initialized output is required.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    past_cow.as_ptr().cast::<u8>(),
-                    dst,
-                    cache_elements * bytes_per_element,
-                );
-                if rows > 0 {
-                    scatter_into_raw_bytes(
-                        &update_cow,
-                        dst,
-                        batch,
-                        starts.as_deref(),
-                        slabs_per_batch,
-                        cache_slab,
-                        update_slab,
-                        inner,
-                        rows,
-                        capacity,
-                        bytes_per_element,
-                    );
-                }
+                layout.write_raw(present.data_ptr_mut::<u8>(), Some(&past_cow), &update_cow);
             }
-        } else {
-            staged = past_cow.into_owned();
-            if rows > 0 {
-                let update_slice: &[T] = &update_cow;
-                for batch_idx in 0..batch {
-                    let start = starts.as_deref().map_or(0, |s| s[batch_idx]);
-                    let first_rows = (capacity - start).min(rows);
-                    let wrap_rows = rows - first_rows;
-                    for slab in 0..slabs_per_batch {
-                        let prefix = batch_idx * slabs_per_batch + slab;
-                        let src_base = prefix * update_slab;
-                        let dst_base = prefix * cache_slab;
-                        let first_elems = first_rows * inner;
-                        staged[dst_base + start * inner..dst_base + start * inner + first_elems]
-                            .copy_from_slice(&update_slice[src_base..src_base + first_elems]);
-                        if wrap_rows > 0 {
-                            let wrap_elems = wrap_rows * inner;
-                            staged[dst_base..dst_base + wrap_elems].copy_from_slice(
-                                &update_slice
-                                    [src_base + first_elems..src_base + first_elems + wrap_elems],
-                            );
-                        }
-                    }
-                }
-            }
+            return Ok(());
         }
-    }
-    if wrote_direct {
-        return Ok(());
+        // Stage overlapping or strided outputs before publishing any bytes.
+        let mut buffer = past_cow.into_owned();
+        layout.visit(None, &update_cow, |offset, src| {
+            buffer[offset..offset + src.len()].copy_from_slice(src);
+        });
+        staged = buffer;
     }
     write_dense::<T>(present, &staged)
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn scatter_into_raw_bytes<T>(
-    update_values: &[T],
-    destination: *mut u8,
-    batch: usize,
-    starts: Option<&[usize]>,
+/// Contiguous slab lengths and offsets are in elements. Each validated
+/// update spans at most one revolution of its slab.
+struct ScatterLayout<'a> {
+    starts: Option<&'a [usize]>,
     slabs_per_batch: usize,
     cache_slab: usize,
     update_slab: usize,
     inner: usize,
-    rows: usize,
-    capacity: usize,
-    bytes_per_element: usize,
-) {
-    for batch_idx in 0..batch {
-        let start = starts.map_or(0, |s| s[batch_idx]);
-        let first_rows = (capacity - start).min(rows);
-        let wrap_rows = rows - first_rows;
-        let first_elems = first_rows * inner;
-        let wrap_elems = wrap_rows * inner;
-        for slab in 0..slabs_per_batch {
-            let prefix = batch_idx * slabs_per_batch + slab;
-            let src_base = prefix * update_slab;
-            let dst_base = prefix * cache_slab;
-            // SAFETY: caller proved `destination` covers the full cache byte range and
-            // does not overlap `update_values`; byte copies support unaligned origins.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    update_values[src_base..].as_ptr().cast::<u8>(),
-                    destination.add((dst_base + start * inner) * bytes_per_element),
-                    first_elems * bytes_per_element,
+}
+
+impl ScatterLayout<'_> {
+    /// An independent destination needs only retained portions of the past.
+    /// In-place or staged destinations already contain those portions.
+    fn visit<T>(&self, past: Option<&[T]>, update: &[T], mut write: impl FnMut(usize, &[T])) {
+        if self.update_slab == 0 {
+            if let Some(past) = past {
+                write(0, past);
+            }
+            return;
+        }
+        for (slab, values) in update.chunks_exact(self.update_slab).enumerate() {
+            let start = self.starts.map_or(0, |s| s[slab / self.slabs_per_batch]) * self.inner;
+            let base = slab * self.cache_slab;
+            let (first, wrapped) = values.split_at((self.cache_slab - start).min(values.len()));
+            if !wrapped.is_empty() {
+                write(base, wrapped);
+            }
+            if let Some(past) = past
+                && wrapped.len() < start
+            {
+                write(
+                    base + wrapped.len(),
+                    &past[base + wrapped.len()..base + start],
                 );
-                if wrap_elems > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        update_values[src_base + first_elems..]
-                            .as_ptr()
-                            .cast::<u8>(),
-                        destination.add(dst_base * bytes_per_element),
-                        wrap_elems * bytes_per_element,
-                    );
-                }
+            }
+            write(base + start, first);
+            let end = start + first.len();
+            if let Some(past) = past
+                && end < self.cache_slab
+            {
+                write(base + end, &past[base + end..base + self.cache_slab]);
             }
         }
+    }
+
+    /// SAFETY: destination must cover the validated cache, disjoint from
+    /// both sources. When past is absent it must already hold the old cache.
+    unsafe fn write_raw<T: Copy>(&self, destination: *mut u8, past: Option<&[T]>, update: &[T]) {
+        self.visit(past, update, |offset, src| {
+            // SAFETY: validated starts and slab lengths bound each segment.
+            // Byte copies also support unaligned in-place caches.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().cast::<u8>(),
+                    destination.add(offset * std::mem::size_of::<T>()),
+                    std::mem::size_of_val(src),
+                );
+            }
+        });
     }
 }
 
@@ -471,15 +435,12 @@ fn resolve_batch_starts(
 /// `update` directly when it is disjoint from `present`, or stage `update` into
 /// an owned buffer when it overlaps the live cache.
 fn write_aliased_rows<T: NumericElem>(
-    past: &TensorView,
     update: &TensorView,
     present: &mut TensorMut,
-    axis: usize,
-    starts: Option<&[usize]>,
+    layout: &ScatterLayout<'_>,
 ) -> Result<()> {
     let elements = present.validate()?;
-    let rows = update.shape[axis];
-    if rows == 0 {
+    if layout.update_slab == 0 {
         return Ok(());
     }
     let bytes_per_element = std::mem::size_of::<T>();
@@ -505,29 +466,9 @@ fn write_aliased_rows<T: NumericElem>(
         Cow::Owned(owned) => Cow::Owned(owned),
     };
 
-    let capacity = past.shape[axis];
-    let inner: usize = past.shape[axis + 1..].iter().product();
-    let cache_slab = capacity * inner;
-    let update_slab = rows * inner;
-    let slabs_per_batch = elements / (past.shape[0] * cache_slab);
-    let destination = present.data_ptr_mut::<u8>();
-    // SAFETY: `destination` covers `elements` contiguous `T`s; `update_values` is
-    // strictly disjoint from `destination` (either non-overlapping borrow or owned Vec).
-    unsafe {
-        scatter_into_raw_bytes(
-            &update_values,
-            destination,
-            past.shape[0],
-            starts,
-            slabs_per_batch,
-            cache_slab,
-            update_slab,
-            inner,
-            rows,
-            capacity,
-            bytes_per_element,
-        );
-    }
+    // SAFETY: the validated in-place cache already contains past and
+    // update_values is either a disjoint borrow or an owned copy.
+    unsafe { layout.write_raw(present.data_ptr_mut::<u8>(), None, &update_values) };
     Ok(())
 }
 
@@ -571,6 +512,112 @@ fn normalize_sequence_axis(axis: i64, rank: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scatter_segments_write_each_required_element_once() {
+        let past: Vec<_> = (0..40).collect();
+        for rows in 0..=5 {
+            let update: Vec<_> = (100..100 + rows * 8).collect();
+            for start in 0..5 {
+                let starts = [start, (start + 2) % 5];
+                let layout = ScatterLayout {
+                    starts: Some(&starts),
+                    slabs_per_batch: 2,
+                    cache_slab: 10,
+                    update_slab: rows * 2,
+                    inner: 2,
+                };
+                let mut expected = past.clone();
+                for (i, &value) in update.iter().enumerate() {
+                    let slab = i / (rows * 2);
+                    let row = (starts[slab / 2] + i / 2 % rows) % 5;
+                    expected[slab * 10 + row * 2 + i % 2] = value;
+                }
+                for source in [Some(past.as_slice()), None] {
+                    let mut result = if source.is_some() {
+                        vec![usize::MAX; 40]
+                    } else {
+                        past.clone()
+                    };
+                    let mut written = [false; 40];
+                    layout.visit(source, &update, |offset, values| {
+                        for (i, &value) in values.iter().enumerate() {
+                            assert!(!written[offset + i], "duplicate write at {}", offset + i);
+                            written[offset + i] = true;
+                            result[offset + i] = value;
+                        }
+                    });
+                    assert_eq!(result, expected, "rows={rows}, starts={starts:?}");
+                    assert_eq!(
+                        written.iter().filter(|&&w| w).count(),
+                        if source.is_some() {
+                            past.len()
+                        } else {
+                            update.len()
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn circular_scatter_preserves_neighbors_for_disjoint_and_shifted_outputs() {
+        use nxrt_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+
+        let kernel = TensorScatterKernel {
+            axis: 1,
+            mode: WriteMode::Circular,
+        };
+        let cpu = DeviceId::cpu();
+        let update = [20u8, 21, 22, 30, 31, 32];
+        let indices = [9i64, 1];
+        for overlap in [false, true] {
+            let mut past = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 99];
+            let mut separate = [99u8; 12];
+            let src = past.as_mut_ptr();
+            let dst = if overlap { src } else { separate.as_mut_ptr() };
+            kernel
+                .execute(
+                    &[
+                        TensorView::new(
+                            DevicePtr(src.cast()),
+                            DataType::Uint8,
+                            &[2, 5],
+                            &[5, 1],
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(update.as_ptr().cast()),
+                            DataType::Uint8,
+                            &[2, 3],
+                            &[3, 1],
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(indices.as_ptr().cast()),
+                            DataType::Int64,
+                            &[2],
+                            &[1],
+                            cpu,
+                        ),
+                    ],
+                    &mut [TensorMut::new(
+                        DevicePtrMut(dst.cast()),
+                        DataType::Uint8,
+                        &[2, 5],
+                        &[5, 1],
+                        cpu,
+                    )
+                    .with_byte_offset(1)],
+                )
+                .unwrap();
+            let result = if overlap { past } else { separate };
+            assert_eq!(result[0], if overlap { 0 } else { 99 });
+            assert_eq!(result[11], 99);
+            assert_eq!(&result[1..11], &[21, 22, 2, 3, 20, 5, 30, 31, 32, 9]);
+        }
+    }
 
     #[test]
     fn a_negative_axis_resolves_from_the_back() {
