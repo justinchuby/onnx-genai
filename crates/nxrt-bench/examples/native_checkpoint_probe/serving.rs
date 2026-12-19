@@ -1,4 +1,4 @@
-//! Exercise independent decoder sessions under one resident FP16 weight limit.
+//! Exercise independent decoder sessions under shared residency limits.
 //! Each thread owns its decoder and KV state. Only plans and timings cross threads.
 #[path = "fleet_prefix.rs"]
 mod fleet_prefix;
@@ -16,7 +16,7 @@ use anyhow::{Context, ensure};
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
 use nxrt_ep_ane::prefill::{Admission, Counters, RegionEstimate};
 use nxrt_scheduler::fleet::workload::{LatencySample, round_cost_ms};
-use nxrt_scheduler::residency::{ResidencyOffer, plan_residency};
+use nxrt_scheduler::residency::{ResidencyBudget, ResidencyOffer, plan_residency};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -37,6 +37,7 @@ struct Config {
     #[serde(default)]
     cpu_core_candidates: Vec<NonZeroUsize>,
     ane_weight_bytes: u64,
+    ane_max_regions: Option<NonZeroUsize>,
     setup_us_per_region: u64,
     runs: NonZeroUsize,
     models: Vec<Model>,
@@ -1207,7 +1208,7 @@ fn serve(
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "model {0} has no funded pipeline regions. Increase ane_weight_bytes or choose a different cut"
+    "model {0} has no funded pipeline regions. Check ane_weight_bytes and ane_max_regions or choose a different cut"
 )]
 struct UnfundedCut(usize);
 
@@ -1231,9 +1232,15 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
             regions.push((i, r));
         }
     }
-    let plan = plan_residency(&offers, config.ane_weight_bytes);
+    let plan = plan_residency(
+        &offers,
+        ResidencyBudget {
+            bytes: config.ane_weight_bytes,
+            max_regions: config.ane_max_regions,
+        },
+    );
     let mut selected = vec![vec![]; ready.len()];
-    for idx in plan.selected {
+    for &idx in &plan.selected {
         let (i, r) = regions[idx];
         selected[i].push(r);
     }
@@ -1272,7 +1279,7 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
     }
     println!(
         "{}",
-        json!({"budget":config.ane_weight_bytes,"assigned":plan.bytes,"estimated_savings_ms":plan.savings_ns as f64/1e6})
+        json!({"budget":config.ane_weight_bytes,"assigned":plan.bytes,"region_limit":config.ane_max_regions,"assigned_regions":plan.selected.len(),"estimated_savings_ms":plan.savings_ns as f64/1e6})
     );
     Ok(assigned)
 }
@@ -2388,6 +2395,7 @@ fn with_workers<T>(
                 cpu_cores: config.cpu_cores,
                 load: Default::default(),
                 ane_weight_bytes: config.ane_weight_bytes,
+                ane_max_regions: config.ane_max_regions,
                 models,
             };
             plan.validate()?;
@@ -2518,6 +2526,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 0,
             runs: NonZeroUsize::MIN,
             models: vec![model(1), model(1)],
@@ -2537,6 +2546,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![cores(2), cores(4)],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 10,
             runs: cores(1),
             models: vec![model(2)],
@@ -2571,6 +2581,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 20_000,
             runs: NonZeroUsize::MIN,
             models: vec![model(2), model(10), model(1)],
@@ -2652,6 +2663,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 10,
             runs: NonZeroUsize::MIN,
             models: vec![model(1), model(20)],
@@ -2665,6 +2677,12 @@ mod tests {
         assert!(sessions[0].admission.verify_bindings().is_ok());
         assert!(sessions[1].admission.verify_bindings().is_err());
         let mut config = config;
+        config.ane_weight_bytes = 200;
+        config.setup_us_per_region = 0;
+        let both = assign(&config, &[ready(), ready()]).unwrap();
+        assert!(both.iter().all(|regions| regions.len() == 1));
+        config.ane_max_regions = Some(NonZeroUsize::MIN);
+        assert_eq!(assign(&config, &[ready(), ready()]).unwrap(), slots);
         config.models[0].setup_us_per_region = Some(0);
         config.models[1].setup_us_per_region = Some(200);
         let slots = assign(&config, &[ready(), ready()]).unwrap();
@@ -3025,6 +3043,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 0,
             runs: NonZeroUsize::MIN,
             models: vec![model(1), model(2), model(3)],
@@ -3417,6 +3436,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 0,
             runs: NonZeroUsize::MIN,
             models: vec![model(1)],
@@ -3475,6 +3495,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 0,
             runs: NonZeroUsize::new(2).unwrap(),
             models: vec![model(1)],
@@ -3581,6 +3602,7 @@ mod tests {
             cpu_cores: None,
             cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
+            ane_max_regions: None,
             setup_us_per_region: 0,
             runs: NonZeroUsize::new(3).unwrap(),
             models: vec![model(1), model(2)],

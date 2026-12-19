@@ -57,6 +57,16 @@ exported plan through the server with the same catalog and verify client
 outputs separately. A shared weight budget can change the precise set
 of regions in a split as soon as a second model also uses the ANE.
 
+For deployments constrained by resident program count, set a positive
+`ane_max_regions` alongside `ane_weight_bytes` in the `--serve-plan` input.
+For example, `plan["ane_max_regions"] = 64` admits at most 64 regions
+across the entire fleet. Omit it for byte-only admission. The planner
+compares savings per byte, per region and relative to the larger share
+of the two budgets. Inspect `assigned_regions` and `region_limit` in the
+search log. Replay checks both limits and charges shared banks once across
+phases, workers and guard prefixes. One region may require multiple programs,
+so calibrate the cap on the target device and workload.
+
 ## Startup warmup
 
 For a split or adaptive deployment with funded regions, the adapter supplies

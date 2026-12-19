@@ -436,6 +436,7 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
         cpu_cores: None,
         cpu_core_candidates: vec![],
         ane_weight_bytes: 8,
+        ane_max_regions: None,
         setup_us_per_region: 0,
         runs: n(1),
         models: vec![],

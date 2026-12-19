@@ -7,7 +7,7 @@ use nxrt_engine::native_decode::{HostPlacement, HostPlacementRun};
 use anyhow::{Result, ensure};
 use nxrt_ep_ane::prefill::{Admission, Counters};
 use nxrt_ep_api::ExecutionProvider;
-use nxrt_scheduler::residency::{ResidencyOffer, plan_residency};
+use nxrt_scheduler::residency::{ResidencyBudget, ResidencyOffer, plan_residency};
 use std::sync::OnceLock;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
@@ -189,7 +189,13 @@ impl HostPlacementRun for PlacementRun {
                     setup_ns: 0,
                 })
                 .collect::<Vec<_>>();
-            let plan = plan_residency(&offers, policy.weight_bytes.get());
+            let plan = plan_residency(
+                &offers,
+                ResidencyBudget {
+                    bytes: policy.weight_bytes.get(),
+                    max_regions: None,
+                },
+            );
             ensure!(
                 !plan.selected.is_empty(),
                 "no profitable immutable ANE regions fit {} bytes for the expected workload. Increase the ANE weight budget, adjust the prompt estimate or disable ANE",

@@ -744,6 +744,7 @@ fn assignment(
     Ok(FleetPlan {
         cpu_cores: config.cpu_cores,
         ane_weight_bytes: bytes,
+        ane_max_regions: None,
         load: Default::default(),
         models: vec![Assignment {
             id: id.into(),
