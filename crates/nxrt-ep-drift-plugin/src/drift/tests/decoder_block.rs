@@ -6360,6 +6360,28 @@ fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
         ],
     }])?;
 
+    // At this geometry standalone SwiGLU uses two subgroups. Adding the
+    // router must preserve its Q8 block accumulation and activation exactly.
+    g.set_outputs(vec![sw_out]);
+    g.set_inputs(vec![x, wg, wu]);
+    for id in (0..5).rev() {
+        g.remove_node(NodeId(id));
+    }
+    g.gc_value_if_orphan(wr);
+    g.gc_value_if_orphan(ws);
+    let standalone = crate::drift::graph::compile(&device, &g)?;
+    let mut reference = device.allocate(sw_cols * 4, true)?;
+    device.execute(&[Dispatch {
+        executable: &standalone,
+        inputs: &[
+            bx.span(0..x_in.len() * 4)?,
+            bwg.span(0..p_gate.len())?,
+            bwu.span(0..p_up.len())?,
+        ],
+        outputs: &[reference.span(0..sw_cols * 4)?],
+    }])?;
+    assert_eq!(o_sw.host_bytes()?, reference.host_bytes()?);
+
     let ref_g = q8_reference(&p_gate, &x_in);
     let ref_u = q8_reference(&p_up, &x_in);
     let exp_sw: Vec<f32> = ref_g
