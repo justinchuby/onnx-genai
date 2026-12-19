@@ -17,6 +17,7 @@ use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
+use crate::rotary_embedding::{self, RotaryEmbedding};
 use crate::rotary_phase::{self, RotaryPhase};
 use crate::{
     PackedGeometry,
@@ -37,6 +38,7 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
@@ -64,6 +66,7 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
+            rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
         })
     }
@@ -265,6 +268,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if rotary_embedding::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU RotaryEmbedding compiler is unavailable: {error}"
+                ));
+            }
+            return match rotary_embedding::Spec::parse(node, opset)
+                .and_then(|spec| spec.check_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -325,7 +341,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
-        if attention::matches(node) {
+        if attention::matches(node) || rotary_embedding::matches(node) {
             let inputs = view.node_inputs(index);
             return self.supports_op(
                 node,
@@ -384,6 +400,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             attention::Spec::parse(node, opset)?;
         } else if rms_norm::matches(node) {
             rms_norm::Spec::parse(node, opset)?;
+        } else if rotary_embedding::matches(node) {
+            rotary_embedding::Spec::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -416,6 +434,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &self.rms_norm_module,
                     concat!(include_str!("rms_norm.hip"), "\0"),
                     c"rms_norm",
+                )?,
+                device: self.device,
+            }));
+        }
+        if rotary_embedding::matches(node) {
+            return Ok(Box::new(RotaryEmbedding {
+                spec: rotary_embedding::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.rotary_embedding_module,
+                    concat!(include_str!("rotary_embedding.hip"), "\0"),
+                    c"rotary_embedding",
                 )?,
                 device: self.device,
             }));

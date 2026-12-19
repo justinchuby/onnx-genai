@@ -36,7 +36,12 @@ vector, and writes distinct FP32 cosine and sine buffers. The rewrite proves
 the final-axis Unsqueeze from bound immutable axes at compilation without
 reading device metadata or requiring the axes at execution. The complete
 partition retains the original device frequency initializer. Direct provider
-sessions do not perform this rewrite; rotary application is a separate op.
+sessions do not perform this rewrite. The separate opset-29 `RotaryEmbedding`
+kernel accepts dense rank-3 FP32 activations and matching preindexed
+cosine/sine on device, with interleaved or split-half channels and a full or
+partial rotary width. It does not gather phase rows from `position_ids`.
+Strict Device invocations require nonempty outputs; use positive batch and
+sequence extents with the plugin.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified packed projections without
