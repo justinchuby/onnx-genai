@@ -9,7 +9,7 @@ mod packed;
 mod pair;
 mod residual;
 use super::{error, probe};
-pub use admission::{Admission, RegionEstimate, TileProposal};
+pub use admission::{Admission, RegionEstimate};
 use half::f16;
 use nxrt_ep_api::{
     self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,

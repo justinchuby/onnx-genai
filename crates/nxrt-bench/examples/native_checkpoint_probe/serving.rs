@@ -329,7 +329,7 @@ impl Config {
                 );
             }
             if let Some(max) = m.ane_tile_search_max {
-                nxrt_ep_ane::prefill::TileProposal::validate_limit(max)
+                nxrt_ep_ane::prefill::Profile::validate_prefill_tile_limit(max)
                     .with_context(|| format!("model {i} ane_tile_search_max={max}"))?;
                 ensure!(
                     m.supports_split()
@@ -787,6 +787,7 @@ struct Ready {
     prefix: Option<Arc<std::sync::OnceLock<fleet_prefix::Prepared>>>,
     #[cfg(feature = "ane")]
     identity: Option<[u8; 32]>,
+    tile_offers: Vec<(NonZeroUsize, Vec<RegionEstimate>)>,
     offers: Vec<RegionEstimate>,
     admission: Arc<Admission>,
     counters: Arc<Counters>,
@@ -873,6 +874,7 @@ struct Target<'a> {
     anchor: Option<NonZeroUsize>,
     drift: Option<&'a Path>,
     split: bool,
+    tile_search: Option<NonZeroUsize>,
     cut: Option<NonZeroUsize>,
 }
 
@@ -881,6 +883,7 @@ fn serve(
     Target {
         drift,
         split,
+        tile_search,
         cut,
         #[cfg(feature = "ane")]
         anchor,
@@ -1129,8 +1132,22 @@ fn serve(
             counters,
         )
     };
+    let mut tile_offers = Vec::new();
+    if let Some(max) = tile_search {
+        for tile_rows in profile.prefill_tile_candidates(admission_rows, max)? {
+            let alternative = nxrt_ep_ane::prefill::Profile {
+                tile_rows,
+                ..profile
+            };
+            tile_offers.push((
+                tile_rows,
+                alternative.estimate_regions(native.compiled_graph(), admission_rows)?,
+            ));
+        }
+    }
     if ready
         .send(Ok(Ready {
+            tile_offers,
             #[cfg(feature = "ane")]
             branches: alternates
                 .into_iter()
@@ -1297,11 +1314,21 @@ fn serve(
 struct UnfundedCut(usize);
 
 type Assigned = Vec<Vec<(u32, NonZeroUsize)>>;
-fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<(Assigned, Option<NonZeroUsize>)> {
+
+struct Allocation<'a> {
+    offers: Vec<ResidencyOffer>,
+    regions: Vec<(usize, &'a RegionEstimate)>,
+    plan: nxrt_scheduler::residency::ResidencyPlan,
+}
+
+fn residency<'a>(
+    config: &Config,
+    owners: impl Iterator<Item = &'a [RegionEstimate]>,
+) -> anyhow::Result<Allocation<'a>> {
     let mut offers = vec![];
     let mut regions = vec![];
-    for (i, (entry, model)) in ready.iter().zip(&config.models).enumerate() {
-        for r in &entry.offers {
+    for (i, (estimates, model)) in owners.zip(&config.models).enumerate() {
+        for r in estimates {
             offers.push(model.offer(config, r)?);
             regions.push((i, r));
         }
@@ -1313,6 +1340,19 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<(Assigned, Option<
             max_regions: config.ane_max_regions,
         },
     );
+    Ok(Allocation {
+        offers,
+        regions,
+        plan,
+    })
+}
+
+fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<(Assigned, Option<NonZeroUsize>)> {
+    let Allocation {
+        offers,
+        regions,
+        plan,
+    } = residency(config, ready.iter().map(|entry| entry.offers.as_slice()))?;
     let mut selected = vec![vec![]; ready.len()];
     for &idx in &plan.selected {
         let (i, r) = regions[idx];
@@ -2220,9 +2260,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             config.drift_search.is_none(),
             |workers, assigned, admission, _ready| {
                 smaller = admission.smaller;
-                if let Some(candidate) =
-                    split_probes::tile_candidate(&config, &drift, _ready, assigned)?
-                {
+                if let Some(candidate) = split_probes::tile_candidate(&config, &drift, _ready)? {
                     pending.push_back(candidate);
                 }
                 #[cfg(feature = "ane")]
@@ -2457,7 +2495,7 @@ struct Validation {
 fn with_workers<T>(
     config: &Config,
     drift: &Placement,
-    _validated: bool,
+    validated: bool,
     run: impl FnOnce(&[Worker], &Assigned, &mut Validation, &[Ready]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
@@ -2501,6 +2539,9 @@ fn with_workers<T>(
                             .filter(|_| drift.decode_guard == Some(i)),
                         drift: library,
                         split: drift.decode_only.contains(&i),
+                        tile_search: model
+                            .ane_tile_search_max
+                            .filter(|_| !validated && split_probes::tile_owner(drift) == Some(i)),
                         cut: drift.cut(i),
                     },
                     replay,
@@ -2537,7 +2578,7 @@ fn with_workers<T>(
         let result = run(&workers, &assigned, &mut validation, &ready)?;
         verify(config, &ready, drift)?;
         #[cfg(feature = "ane")]
-        if _validated && config.models.iter().any(|m| m.id.is_some()) {
+        if validated && config.models.iter().any(|m| m.id.is_some()) {
             use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
             let drift = validation.guard.as_ref().unwrap_or(drift);
             let mut models = vec![];
@@ -2707,6 +2748,7 @@ mod tests {
             residuals: 0,
             #[cfg(feature = "ane")]
             offer_depths: None,
+            tile_offers: vec![],
             offers: vec![RegionEstimate {
                 node: nxrt_ir::NodeId(42),
                 weight_bytes: NonZeroUsize::new(100).unwrap(),
@@ -3200,7 +3242,7 @@ mod tests {
         assert!(retry(&split, 1, 5).is_none());
         assert!(retry(&split, 0, 0).is_none());
         let first = retry(&split, 0, 5).unwrap();
-        assert!(split_probes::tile_candidate(&config, &first, &[], &vec![])?.is_none());
+        assert!(split_probes::tile_candidate(&config, &first, &[])?.is_none());
         assert_eq!(config.for_candidate(&first).ane_max_regions, Some(nz(5)));
         assert_eq!(config.ane_max_regions, Some(nz(12)));
         assert!(retry(&retry(&first, 0, 3).unwrap(), 0, 1).is_none());
@@ -3221,8 +3263,39 @@ mod tests {
     }
 
     #[test]
-    fn split_tile_probe_reserves_one_extra_slot_and_uses_only_funded_regions() -> anyhow::Result<()>
-    {
+    fn tile_search_scores_the_whole_budget_and_only_measures_one_winner() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 300, "ane_max_regions": 1, "setup_us_per_region": 0,
+            "runs": 3, "models": [model(1), model(2)]
+        }))?;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut inputs = [ready(), ready()];
+        let split = Placement {
+            decode_only: vec![0],
+            ..Default::default()
+        };
+        let mut offer = inputs[0].offers[0].clone();
+        offer.decode_saved_us = 0.;
+        inputs[0].offers.clear();
+        // The peer saves 2 * (5 + 4) us. A local win that cannot beat it
+        // under a single slot must not consume the extra calibration run.
+        for (width, gain) in [(160, 16.), (192, 18.), (224, 17.)] {
+            offer.prefill_saved_us = gain;
+            inputs[0].tile_offers.push((nz(width), vec![offer.clone()]));
+        }
+        assert!(split_probes::tile_candidate(&config, &split, &inputs)?.is_none());
+        config.ane_max_regions = Some(nz(2));
+        let winner = split_probes::tile_candidate(&config, &split, &inputs)?.unwrap();
+        assert_eq!(winner.tile_rows, [(0, nz(192))]);
+        // Scoring never commits the baseline admission.
+        let (assigned, _) = assign(&config, &inputs)?;
+        assert!(assigned[0].is_empty());
+        assert_eq!(assigned[1], [(42, nz(100))]);
+        Ok(())
+    }
+
+    #[test]
+    fn split_tile_probe_reserves_one_extra_slot_and_replans_residency() -> anyhow::Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
@@ -3257,15 +3330,24 @@ mod tests {
         };
         let mut inputs = [ready()];
         inputs[0].tokens = 379;
-        let probe =
-            |p: &Placement, a: Assigned| split_probes::tile_candidate(&config, p, &inputs, &a);
-        assert!(probe(&split, vec![vec![]])?.is_none());
-        let funded = vec![vec![(42, nz(100))]];
-        let alternative = probe(&split, funded.clone())?.unwrap();
+        let mut better = inputs[0].offers[0].clone();
+        better.prefill_saved_us = 20.;
+        inputs[0].tile_offers.push((nz(192), vec![better]));
+        let probe = |c: &Config, p: &Placement| split_probes::tile_candidate(c, p, &inputs);
+        let alternative = probe(&config, &split)?.unwrap();
         assert_eq!(alternative.tile_rows, [(0, nz(192))]);
-        assert!(probe(&alternative, funded.clone())?.is_none());
+        assert!(probe(&config, &alternative)?.is_none());
+        // Only the alternative pays for setup. It still needs to fit the budget.
+        config.setup_us_per_region = 12;
+        assert!(probe(&config, &split)?.is_some());
+        config.ane_weight_bytes = 99;
+        assert!(probe(&config, &split)?.is_none());
+        config.ane_weight_bytes = 1024;
+        config.setup_us_per_region = 24;
+        assert!(probe(&config, &split)?.is_none());
+        config.setup_us_per_region = 0;
         split.decode_guard = Some(0);
-        assert!(probe(&split, funded)?.is_none());
+        assert!(probe(&config, &split)?.is_none());
         config.models[0].ane_tile_candidates.push(nz(64));
         assert!(config.placements().is_err());
         Ok(())
