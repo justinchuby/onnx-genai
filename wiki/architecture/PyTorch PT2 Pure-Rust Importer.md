@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-18
 ---
 
 # PyTorch PT2 Pure-Rust Importer
@@ -57,7 +57,7 @@ PyTorch `ExportedProgram` 通过 `OutputSpec::BufferMutation` 与 `OutputSpec::P
 1. **图层面（ONNX IR >= 4 可覆盖初始化器）**：
    - 为每个被修改的 buffer/parameter 经清洗与去重后生成一对唯一状态端口（记录在 `StatePortPair` 的 `input_name` / `output_name` 中，默认形态为 `state_in_*` / `state_out_*`），调用方应以 `StatePortPair` 暴露的实际名称为准；导入器同时将该输入注册为图输入（`graph.add_input`）并挂载初始权重（`graph.set_initializer`）。
    - 由于 `ir_version = 14 >= 4`，`Graph::is_constant_initializer` 对该值返回 `false`，保证 `ConstantFolding` 绝不内联或抹除状态输入。
-   - 在 `nxrt-session` 执行时（`executor/initializer_defaults.rs`），第 0 步省略状态输入会自动回填初始张量，第 1..N 步则由调用方把上一步的状态输出传回覆盖。
+   - 执行第一步时，可以省略状态输入，由运行时使用图中的初始张量。后续每一步把上一次的状态输出传回来，即可接着运行。
 2. **元数据层面（`metadata.rs` → 统一 `v1` `InferenceMetadata`）**：
    - 当图包含有状态 I/O（或启用 `MetadataPolicy::Always`）时，自动合成单组件 `WorkflowSpec`、`WorkflowStateCell`（`Semantic` / `Session` / `Runtime` / `Exclusive` 租约）以及针对 rank `>= 1` 状态单元的 `serving.state_service.groups`。
    - 初始状态编码方面，均匀初值压缩为 `LiteralValue::Scalar`，非均匀初值仅在不超过 65,536 元素且数据类型/值可无损表示为元数据字面量时内联为 `LiteralValue::Elements`（超出上限或不可无损表达时会拒绝合成；若仅需在图中保留 IR >= 4 初始化器而跳过元数据合成，可设置 `ImportOptions::metadata_policy = MetadataPolicy::Never`）。
