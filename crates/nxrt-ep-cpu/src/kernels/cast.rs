@@ -1072,6 +1072,19 @@ fn cast_contiguous_float(
         return false;
     }
     match from {
+        // LLVM can fold f32 -> f64 -> f32 into a byte copy. Preserve the
+        // generic conversion's quiet bit even when the casts disappear.
+        DataType::Float32 if to == DataType::Float32 => {
+            for (input, output) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                let bits = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+                let quiet = if bits & 0x7fff_ffff > f32::INFINITY.to_bits() {
+                    bits | 0x0040_0000
+                } else {
+                    bits
+                };
+                copy_to_uninit(output, &quiet.to_le_bytes());
+            }
+        }
         DataType::Float32 => cast_float_target::<lane::F32>(to, src, dst),
         DataType::Float64 => cast_float_target::<lane::F64>(to, src, dst),
         DataType::Float16 => cast_float_target::<lane::F16>(to, src, dst),
@@ -2225,7 +2238,11 @@ mod contiguous_fast_path_tests {
         // partial final chunk without relying on the host SIMD instruction set.
         for from in floats {
             let size = elem_size(from).unwrap();
-            let src: Vec<u8> = (0..257 * size).map(|i| (i * 37 + 11) as u8).collect();
+            let mut src: Vec<u8> = (0..257 * size).map(|i| (i * 37 + 11) as u8).collect();
+            if from == DataType::Float32 {
+                src[..4].copy_from_slice(&0x7f80_0001u32.to_le_bytes());
+                src[256 * 4..].copy_from_slice(&0xff80_0001u32.to_le_bytes());
+            }
             for to in floats {
                 let expected = reference_bytes(from, to, &src);
                 let mut source = vec![0xa5; src.len() + 2];
