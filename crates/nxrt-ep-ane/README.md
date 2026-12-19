@@ -121,12 +121,13 @@ into the selected view, clears its unused tail and publishes only valid rows.
 Direct normalization and residual addition can eliminate both explicit
 activation copies for matching regions.
 The cache retains the original byte owners for the provider lifetime and
-serializes access to the same bank. Without a `ProgramPool`, banks with
-the same input and ordered output widths also share activation storage.
+serializes access to each binding. Within a worker, banks with the
+same input and ordered output widths share activation storage.
 Each port and allocation size has a distinct slot. The provider locks
 that group from input preparation through synchronous execution and
-output publication. Worker pools keep independent storage per bank so
-different stages can overlap and paired requests can rendezvous.
+output publication. A `ProgramPool` shares compiled procedures across
+workers. Banks participating in paired decode retain independent
+storage per bank shared by both workers for the rendezvous.
 `Counters::surface_bytes()` reports cumulative full-tile bytes allocated
 and reused across banks, excluding allocator rounding and smaller views.
 Use a separate provider per loaded model.
@@ -691,9 +692,13 @@ driver allocations and IOSurfaces. Actual dispatch checks each input shape.
 
 Independent workers share the primary model's program pool and reservation.
 The first binding of a different address verifies the original packed bytes
-before reuse. A per-bank lock protects both IOSurfaces and the ANE request.
-Different layers can run concurrently. Each worker owns its own KV and
-Drift bindings. Shutdown logs report per-worker compilations, calls and
+before reuse. Each unpaired worker binds its own IOSurface views once
+per bank. Different workers can prepare independent requests even when
+they use the same compiled procedure. Storage scales with worker count
+and distinct port geometries. A single bank used by multiple workers
+can therefore allocate more surface memory than a serialized binding.
+Each worker owns its own KV and Drift bindings. Shutdown logs report
+per-worker compilations, calls, surface allocation and reuse, and
 logical activation bytes staged. Unfused boundaries copy valid F32 rows.
 
 ### Local HTTP measurements

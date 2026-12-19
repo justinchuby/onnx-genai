@@ -438,6 +438,7 @@ mod tests {
             let shared = Arc::new(SharedProgram {
                 banks: banks.clone(),
                 surfaces: None,
+                compiled: Arc::default(),
                 programs: Default::default(),
                 pairing: None,
                 tile: 128,
