@@ -10,7 +10,10 @@ struct Sample {
     whole_ms: Option<f64>,
 }
 
+#[derive(Clone)]
 struct Trial {
+    // All offers in dependency order, before the residency budget is applied.
+    layout: Vec<(u32, NonZeroUsize)>,
     placement: Placement,
     regions: Vec<(u32, NonZeroUsize)>,
     costs: Vec<(NonZeroUsize, Option<f64>)>,
@@ -47,6 +50,63 @@ impl Mix {
         self.samples.iter().any(|s| s.whole_ms.is_none())
     }
 
+    // A shorter graph can afford banks the deeper graph omitted. Use the
+    // standalone timings only to choose one probe. Its new measurements
+    // must qualify independently before entering the ranked combinations.
+    pub(super) fn shared_probe(&self, scores: &[(Placement, Score)]) -> Option<Placement> {
+        let mut best = scores
+            .iter()
+            .map(|(_, s)| s.total())
+            .fold(f64::INFINITY, f64::min);
+        // A compatible combination already costs no additional search slot.
+        for owner in &self.trials {
+            if let Some((_, work, setup)) = self.combine(owner, &self.trials) {
+                best = best.min(work + setup);
+            }
+        }
+        let mut probe = None;
+        for owner in &self.trials {
+            let mut selected = owner.regions.iter().peekable();
+            let mask: Vec<_> = owner
+                .layout
+                .iter()
+                .map(|bank| selected.next_if_eq(&bank).is_some())
+                .collect();
+            for local in &self.trials {
+                if local.placement.cut(self.model) >= owner.placement.cut(self.model)
+                    || local.layout.len() > owner.layout.len()
+                    || !local
+                        .layout
+                        .iter()
+                        .zip(&owner.layout)
+                        .all(|(a, b)| a.1 == b.1)
+                {
+                    continue;
+                }
+                let mut projected = local.clone();
+                projected.regions = local
+                    .layout
+                    .iter()
+                    .zip(&mask)
+                    .filter_map(|(&bank, &keep)| keep.then_some(bank))
+                    .collect();
+                if projected.regions == local.regions || projected.regions.is_empty() {
+                    continue;
+                }
+                if let Some((_, work, setup)) =
+                    self.combine(owner, std::slice::from_ref(&projected))
+                    && work + setup < best
+                {
+                    best = work + setup;
+                    projected.placement.prefix_banks =
+                        Some(nxrt_apple_placement::fleet::Regions(projected.regions));
+                    probe = Some(projected.placement);
+                }
+            }
+        }
+        probe
+    }
+
     // Evaluate each measured owner without opening more sessions. Only one
     // proposed combination consumes a replay slot, regardless of its depth count.
     pub(super) fn combined(&self, config: &Config) -> Option<(Placement, Score)> {
@@ -68,6 +128,9 @@ impl Mix {
 
     fn combine(&self, owner: &Trial, others: &[Trial]) -> Option<(Placement, f64, f64)> {
         use nxrt_apple_placement::fleet::{GuardPrefix, Regions};
+        if owner.placement.prefix_banks.is_some() {
+            return None;
+        }
         let depth = owner.placement.cut(self.model)?;
         let pool = nxrt_ep_ane::prefill::ProgramPool::default();
         let mut trials = vec![owner];
@@ -75,10 +138,15 @@ impl Mix {
             let Some(cut) = other.placement.cut(self.model) else {
                 continue;
             };
-            if cut >= depth {
+            if cut >= depth
+                || trials
+                    .iter()
+                    .any(|t| t.placement.cut(self.model) == Some(cut))
+            {
                 continue;
             }
             let mut comparable = other.placement.clone();
+            comparable.prefix_banks = None;
             for (model, value) in &mut comparable.cuts {
                 if *model == self.model {
                     *value = depth;
@@ -174,6 +242,12 @@ impl Mix {
             ensure!(
                 assigned[self.model] == combo.owner,
                 NoPlacement("reopened guard funding changed")
+            );
+        }
+        if validating && let Some(banks) = &placement.prefix_banks {
+            ensure!(
+                assigned[self.model] == banks.0,
+                NoPlacement("restricted prefix funding changed during replay")
             );
         }
         let mut eligible = vec![];
@@ -330,7 +404,18 @@ impl Mix {
                 .as_ref()
                 .is_some_and(|s| s.combine_guard_cuts)
         {
+            let prepared = entry
+                .prefix
+                .as_ref()
+                .and_then(|p| p.get())
+                .context("missing measured prefix graph. Reopen the guard")?;
+            let mut offers = prepared.offers.iter().collect::<Vec<_>>();
+            fleet_prefix::order_banks(&mut offers, &prepared.order);
             self.trials.push(Trial {
+                layout: offers
+                    .into_iter()
+                    .map(|r| (r.node.0, r.weight_bytes))
+                    .collect(),
                 placement: placement.clone(),
                 regions: assigned[self.model].clone(),
                 costs: eligible,
@@ -365,6 +450,79 @@ fn a_rare_length_can_veto_a_cut_but_cannot_dominate_its_score() {
 }
 
 #[test]
+fn sharing_requires_a_new_measurement_when_the_short_graph_funds_extra_banks() {
+    let n = |v| NonZeroUsize::new(v).unwrap();
+    let mut mix = Mix {
+        model: 0,
+        whole_setup_ms: 0.,
+        trials: vec![],
+        samples: (0..2)
+            .map(|_| Sample {
+                weight: NonZeroU32::MIN,
+                reference: vec![],
+                whole_ms: None,
+            })
+            .collect(),
+    };
+    let placement = |depth| {
+        Placement {
+            decode_guard: Some(0),
+            ..Default::default()
+        }
+        .with_cut(0, n(depth), true)
+    };
+    let owner = Trial {
+        placement: placement(4),
+        layout: vec![(2, n(8)), (7, n(4)), (9, n(8))],
+        regions: vec![(2, n(8)), (9, n(8))],
+        costs: vec![(n(10), None), (n(20), Some(80.))],
+        setup: SetupCharge::default(),
+    };
+    let short = Trial {
+        placement: placement(2),
+        layout: vec![(12, n(8)), (1, n(4))],
+        regions: vec![(12, n(8)), (1, n(4))],
+        costs: vec![(n(10), Some(40.)), (n(20), None)],
+        setup: SetupCharge::default(),
+    };
+    mix.trials = vec![owner, short];
+    let fast = Score {
+        schedules: vec![],
+        workload_ms: 59.,
+        setup_ms: 0.,
+    };
+    assert!(mix.shared_probe(&[(Placement::default(), fast)]).is_none());
+    mix.trials[1].layout[0].1 = n(7);
+    assert!(mix.shared_probe(&[]).is_none());
+    mix.trials[1].layout[0].1 = n(8);
+    mix.trials[1].placement.staged.push(0);
+    assert!(mix.shared_probe(&[]).is_none());
+    mix.trials[1].placement.staged.clear();
+    let probe = mix.shared_probe(&[]).unwrap();
+    assert_eq!(probe.cut(0), Some(n(2)));
+    assert_eq!(probe.prefix_banks.as_ref().unwrap().0, [(12, n(8))]);
+    let combined = |m: &Mix| m.combine(&m.trials[0], &m.trials);
+    assert!(combined(&mix).is_none());
+    let mut retry = mix.trials[1].clone();
+    retry.placement = probe;
+    retry.regions.truncate(1);
+    retry.costs[0].1 = None;
+    mix.trials.push(retry);
+    assert!(combined(&mix).is_none());
+    mix.trials[2].costs[0].1 = Some(50.);
+    let (result, cost, _) = combined(&mix).unwrap();
+    assert_eq!(cost, 65.);
+    // A faster compatible route removes the need for an extra probe.
+    mix.trials[2].costs[0].1 = Some(35.);
+    assert!(mix.shared_probe(&[]).is_none());
+    assert!(result.prefix_banks.is_none());
+    assert_eq!(
+        result.combination.unwrap().prefixes[0].regions.0,
+        [(12, n(8))]
+    );
+}
+
+#[test]
 fn combine_only_compatible_depths_with_distinct_winning_lengths() {
     let n = |i| NonZeroUsize::new(i).unwrap();
     let mut mix = Mix {
@@ -385,6 +543,7 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
             ..Default::default()
         }
         .with_cut(0, n(depth), true),
+        layout: vec![(last, n(8))],
         regions: vec![(last, n(8))],
         costs: [n(4), n(8), n(6)].into_iter().zip(prices).collect(),
         setup: SetupCharge::default(),

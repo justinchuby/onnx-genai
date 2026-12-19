@@ -129,6 +129,9 @@ struct Placement {
     #[serde(skip_serializing_if = "Option::is_none")]
     combination: Option<Combo>,
     #[cfg(feature = "ane")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_banks: Option<nxrt_apple_placement::fleet::Regions>,
+    #[cfg(feature = "ane")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_rows: Vec<NonZeroUsize>,
     whole: Vec<usize>,
@@ -1767,7 +1770,7 @@ impl SetupBasis {
     }
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 struct SetupCharge {
     total_ms: f64,
     // A compatible prefix borrows both the primary and the funded bank.
@@ -2514,14 +2517,33 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let mut weighted = weighted_prompts::Mix::new(&config);
     #[cfg(feature = "ane")]
     let mut refinements = prefix_cuts::Refinements::default();
+    #[cfg(feature = "ane")]
+    // Reserve the combination itself before spending any slack on a
+    // shared-bank measurement. Count failed and dynamic trials too.
+    let mut shared_budget = config
+        .drift_search
+        .as_ref()
+        .filter(|search| search.combine_guard_cuts)
+        .map(|search| search.max_candidates.get() - 1);
     let mut joint = split_probes::joint_search(&config);
     loop {
         if pending.is_empty() {
             pending.extend(split_probes::combine(&mut joint, &scores));
         }
+        #[cfg(feature = "ane")]
+        if pending.is_empty()
+            && shared_budget.take().is_some_and(|left| left > 0)
+            && let Some(probe) = weighted.as_ref().and_then(|mix| mix.shared_probe(&scores))
+        {
+            pending.push_back(probe);
+        }
         let Some(drift) = pending.pop_front() else {
             break;
         };
+        #[cfg(feature = "ane")]
+        if let Some(left) = &mut shared_budget {
+            *left = left.saturating_sub(1);
+        }
         #[cfg(feature = "ane")]
         let mut approved = vec![];
         let config = config.for_candidate(&drift);
@@ -2833,6 +2855,19 @@ fn with_workers<T>(
             .iter()
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
+        #[cfg(feature = "ane")]
+        let ready = {
+            let mut ready = ready;
+            if let (Some(i), Some(banks)) = (drift.decode_guard, &drift.prefix_banks) {
+                let offers = &mut ready[i].offers;
+                *offers = banks
+                    .resolve(offers)?
+                    .into_iter()
+                    .map(|j| offers[j].clone())
+                    .collect();
+            }
+            ready
+        };
         let (assigned, smaller) = assign(config, &ready)?;
         let mut validation = Validation {
             smaller,
@@ -4644,19 +4679,9 @@ mod tests {
             config.models[0].id = Some("first".into());
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
-                recovery: None,
-                combination: None,
-                guarded_rows: vec![],
-                cuts: vec![],
-                prefill_only: vec![],
                 whole: vec![0],
                 decode_only: vec![2],
-                decode_guard: None,
-                peer_wait_us: None,
-                literal: vec![],
-                swiglu_only: vec![],
-                staged: vec![],
-                tile_rows: vec![],
+                ..Default::default()
             };
             let adapted = selected.with_adaptive(&[0, 1, 2]);
             assert_eq!(adapted.decode_only, [2, 0]);

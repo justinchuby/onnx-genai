@@ -1416,6 +1416,20 @@ saves more weighted time than its setup. One combination competes for replay
 alongside the single-depth candidates. Each participating depth must retain
 a length after replay with all its peers resident.
 
+A shallow cut measured alone can fund additional regions that the
+deeper graph cannot afford. With `combine_guard_cuts` enabled and at
+least one spare slot after reserving the combined candidate, the probe
+can remeasure one shallow cut with just the corresponding banks of a
+deeper owner. For example, increase `max_candidates` from seven to
+eight in the example above to allow this measurement even if all four
+cuts run. The probe matches offers in dependency order and requires
+matching sizes. It uses standalone timings to prioritize a possible
+improvement over the best measured placement or compatible combination.
+Only fresh measurements with the restricted bank list enter the
+combination score. The probe
+logs that list as `prefix_banks` and still checks the actual programs
+on replay. The original single-depth candidates remain available.
+
 The `decode_guard.prefixes` array records each alternate cut, its exact
 lengths and its funded regions. Regenerate older multi-depth plans with
 `--serve-plan`. The primary cut serves the remaining approved lengths.
