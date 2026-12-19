@@ -9,7 +9,7 @@ use crate::{ExternalMemorySpec, InferenceSession, Result, Tensor};
 enum Access<'a> {
     Read(&'a dyn ExternalDeviceAllocation),
     Write(&'a mut dyn ExternalDeviceAllocation),
-    Alias(&'a str, &'a mut Tensor),
+    Host(Option<&'a str>, &'a mut Tensor),
 }
 
 /// Loan a caller-owned tensor to one synchronous execution.
@@ -56,7 +56,18 @@ impl<'a> ExternalTensorBinding<'a> {
             name: past,
             dtype: state.dtype,
             shape: &[],
-            access: Access::Alias(present, state),
+            access: Access::Host(Some(present), state),
+        }
+    }
+
+    /// Publish into an exclusively owned contiguous Host tensor. A failed
+    /// run may leave partial writes. The owner must discard that result.
+    pub fn output_host(name: &'a str, state: &'a mut Tensor) -> Self {
+        Self {
+            name,
+            dtype: state.dtype,
+            shape: &[],
+            access: Access::Host(None, state),
         }
     }
 
@@ -70,13 +81,13 @@ impl<'a> ExternalTensorBinding<'a> {
 
     pub fn shape(&self) -> &[usize] {
         match &self.access {
-            Access::Alias(_, state) => &state.shape,
+            Access::Host(_, state) => &state.shape,
             _ => self.shape,
         }
     }
 
     pub fn is_output(&self) -> bool {
-        matches!(self.access, Access::Write(_))
+        matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
     fn memory_spec(&mut self, session: &InferenceSession) -> Result<ExternalMemorySpec> {
@@ -87,7 +98,7 @@ impl<'a> ExternalTensorBinding<'a> {
             Access::Write(owner) => {
                 ExternalMemorySpec::dense_output(self.name, self.dtype, self.shape, *owner)
             }
-            Access::Alias(present, state) => {
+            Access::Host(present, state) => {
                 if state.device() != session.device_id()
                     || !state.layout.is_contiguous(&state.shape)
                 {
@@ -98,15 +109,28 @@ impl<'a> ExternalTensorBinding<'a> {
                 }
                 let shape = state.shape.clone();
                 let bytes = state.unique_host_bytes_mut()?;
-                ExternalMemorySpec::input(
-                    self.name,
-                    Some(*present),
-                    self.dtype,
-                    shape.clone(),
-                    shape,
-                    bytes.as_mut_ptr().cast(),
-                    bytes.len(),
-                )
+                let ptr = bytes.as_mut_ptr().cast();
+                let len = bytes.len();
+                if let Some(output) = present {
+                    ExternalMemorySpec::input(
+                        self.name,
+                        Some(*output),
+                        self.dtype,
+                        shape.clone(),
+                        shape,
+                        ptr,
+                        len,
+                    )
+                } else {
+                    ExternalMemorySpec::output(
+                        self.name,
+                        self.dtype,
+                        shape.clone(),
+                        shape,
+                        ptr,
+                        len,
+                    )
+                }
             }
         })
     }
@@ -134,7 +158,7 @@ impl InferenceSession {
             // alignment and synchronous completion for all of these allocations.
             let mut loan =
                 unsafe { self.device_binding_from_external_memory(binding.memory_spec(self)?) }?;
-            if let Access::Alias(_, state) = &binding.access
+            if let Access::Host(Some(_), state) = &binding.access
                 && let Some(owner) = state.retained_host_owner()
             {
                 // SAFETY: this loan was created above from this exact state's
@@ -154,5 +178,53 @@ impl InferenceSession {
             .map(|binding| binding.transfer_stats())
             .collect();
         Ok((outputs, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Dim, Graph, Node, NodeId};
+
+    #[test]
+    fn output_host_reuses_distinct_storage_and_checks_geometry() -> Result<()> {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 18);
+        let [x, y] = ["x", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, vec![Dim::Static(2)]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let mut session = InferenceSession::builder()
+            .model_graph(
+                graph,
+                std::sync::Arc::new(nxrt_loader::WeightStore::default()),
+            )
+            .build()?;
+        let mut run = |input: &Tensor, output: &mut Tensor| {
+            let binding = ExternalTensorBinding::output_host("y", output);
+            assert!(binding.is_output());
+            // SAFETY: exclusive Host output of a synchronous CPU graph.
+            unsafe { session.run_with_external_tensor_bindings(&[("x", input)], &mut [binding]) }
+        };
+        let mut past = Tensor::from_f32(&[2], &[1., -2.])?;
+        let mut next = Tensor::from_f32(&[2], &[99., 99.])?;
+        let addr = past.as_bytes().as_ptr();
+        let (out, stats) = run(&past, &mut next)?;
+        assert!(out[0].is_none());
+        assert_eq!(stats[0].host_upload_bytes + stats[0].host_download_bytes, 0);
+        assert_eq!(
+            past.as_bytes(),
+            Tensor::from_f32(&[2], &[1., -2.])?.as_bytes()
+        );
+        run(&next, &mut past)?;
+        assert_eq!(past.as_bytes().as_ptr(), addr);
+        assert_eq!(
+            past.as_bytes(),
+            Tensor::from_f32(&[2], &[4., -8.])?.as_bytes()
+        );
+        let mut short = Tensor::from_f32(&[1], &[7.])?;
+        assert!(run(&past, &mut short).is_err());
+        Ok(())
     }
 }
