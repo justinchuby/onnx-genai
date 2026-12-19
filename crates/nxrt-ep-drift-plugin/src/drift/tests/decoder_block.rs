@@ -3996,13 +3996,21 @@ fn metal_v5_paired_projection_reads_flat_weight_rows() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_stream_writeback_fuses_exclusive_block_add() -> anyhow::Result<()> {
+    check_stream_writeback_add(Some(metal_device()?))
+}
+
+#[test]
+fn stream_writeback_fuses_only_private_block_add() -> anyhow::Result<()> {
+    check_stream_writeback_add(None)
+}
+
+fn check_stream_writeback_add(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{
         DataType, Node, NodeId, TensorData, WeightRef, graph_rewrite::OptimizationPass,
         static_shape,
     };
     use std::sync::Arc;
 
-    let device = metal_device()?;
     for expose_block in [false, true] {
         let mut graph = ir();
         let original = graph.create_value(DataType::Float32, static_shape([1, 16]));
@@ -4058,7 +4066,13 @@ fn metal_v5_stream_writeback_fuses_exclusive_block_add() -> anyhow::Result<()> {
             !expose_block
         );
 
-        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let Some(device) = &device else {
+            if !expose_block {
+                super::assert_single_shader(&graph)?;
+            }
+            continue;
+        };
+        let executable = crate::drift::graph::compile(device, &graph)?;
         let mut values = vec![
             vec![1.0; 16],
             vec![1.0, 2.0, 3.0, 4.0],
@@ -5350,28 +5364,29 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape};
-
     let device = metal_device()?;
+    check_writeback_grouped_rms(Some(&device))?;
+    check_q8_input_gate(Some(&device))
+}
+
+#[test]
+fn stream_writeback_fuses_grouped_rms_with_both_outputs() -> anyhow::Result<()> {
+    check_writeback_grouped_rms(None)
+}
+
+#[test]
+fn q8_fuses_vector_input_gate_after_head_views() -> anyhow::Result<()> {
+    check_q8_input_gate(None)
+}
+
+fn check_writeback_grouped_rms(device: Option<&Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+
     let streams = 4usize;
     let width = 16usize;
     let flat = streams * width;
     let eps = 1e-5_f32;
-    let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
-        let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.set_initializer(
-            id,
-            WeightRef::Inline(std::sync::Arc::new(nxrt_ir::TensorData::from_raw(
-                DataType::Int64,
-                vec![vals.len()],
-                bytes,
-            ))),
-        );
-        id
-    };
 
-    // 1) StreamWriteback fused with flat_grouped_rms (both raw and norm observable).
     let mut g_wb = ir();
     g_wb.set_opset_import(String::new(), 29);
     g_wb.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
@@ -5434,7 +5449,10 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
     g_wb.add_output(wb_out);
     g_wb.add_output(rms_flat);
 
-    let exec_wb = crate::drift::graph::compile(&device, &g_wb)?;
+    let Some(device) = device else {
+        return super::assert_single_shader(&g_wb);
+    };
+    let exec_wb = crate::drift::graph::compile(device, &g_wb)?;
     let orig_v: Vec<f32> = (0..flat)
         .map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.25)
         .collect();
@@ -5443,10 +5461,10 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
         .collect();
     let gates_v = [0.25_f32, 0.5, 0.75, 1.25];
     let scale_v: Vec<f32> = (0..flat).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
-    let b_orig = shared(&device, &orig_v)?;
-    let b_blk = shared(&device, &blk_v)?;
-    let b_gates = shared(&device, &gates_v)?;
-    let b_scale = shared(&device, &scale_v)?;
+    let b_orig = shared(device, &orig_v)?;
+    let b_blk = shared(device, &blk_v)?;
+    let b_gates = shared(device, &gates_v)?;
+    let b_scale = shared(device, &scale_v)?;
     let mut out_raw = device.allocate(flat * 4, true)?;
     let mut out_rms = device.allocate(flat * 4, true)?;
     device.execute(&[Dispatch {
@@ -5485,7 +5503,12 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
         "Fused writeback grouped RMS output mismatch"
     );
 
-    // 2) Q8VectorInputGate: Transpose([0,2,1,3]) -> Reshape -> Mul(gate) -> PackedMatMul(Q8_0).
+    Ok(())
+}
+
+fn check_q8_input_gate(device: Option<&Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
+    // Q8VectorInputGate: Transpose([0,2,1,3]) -> Reshape -> Mul(gate) -> PackedMatMul(Q8_0).
     let heads = 4usize;
     let head_w = 128usize;
     let depth = heads * head_w;
@@ -5548,13 +5571,16 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
     g_ig.insert_node(mm);
     g_ig.add_output(proj_y);
 
-    let exec_ig = crate::drift::graph::compile(&device, &g_ig)?;
+    let Some(device) = device else {
+        return super::assert_single_shader(&g_ig);
+    };
+    let exec_ig = crate::drift::graph::compile(device, &g_ig)?;
     let attn_v: Vec<f32> = (0..depth)
         .map(|i| ((i * 7 % 23) as f32 - 11.0) / 32.0)
         .collect();
     let gate_vec: Vec<f32> = (0..depth).map(|i| 0.2 + (i % 13) as f32 * 0.05).collect();
-    let b_attn = shared(&device, &attn_v)?;
-    let b_gate = shared(&device, &gate_vec)?;
+    let b_attn = shared(device, &attn_v)?;
+    let b_gate = shared(device, &gate_vec)?;
     let mut b_w = device.allocate(packed.len(), true)?;
     b_w.host_bytes()?.copy_from_slice(&packed);
     let mut out_ig = device.allocate(out_cols * 4, true)?;
@@ -6411,8 +6437,26 @@ fn check_swiglu_router(
         g.add_output(o);
     }
 
+    let separate = |g: &mut nxrt_ir::Graph, outputs: &[nxrt_ir::ValueId]| {
+        let input = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
+        g.add_input(input);
+        for &output in outputs {
+            g.replace_input(g.value(output).producer().unwrap(), 0, Some(input));
+        }
+    };
     let Some(device) = device else {
-        return super::assert_single_shader(&g);
+        super::assert_single_shader(&g)?;
+        separate(&mut g, &[rt_out, sc_raw]);
+        // A distinct activation prevents the triple fusion but keeps the
+        // router and scalar gate paired, independent of submission order.
+        let mut ports = super::record_shader_ports(|api| {
+            let device = Device::open_device(api, 0)?;
+            crate::drift::graph::compile(&device, &g)?;
+            Ok(())
+        })?;
+        ports.sort_unstable();
+        assert_eq!(ports, [(3, 1), (3, 2)]);
+        return Ok(());
     };
     let bx = shared(&device, &x_in)?;
     let mut bwg = device.allocate(p_gate.len(), true)?;
@@ -6452,11 +6496,7 @@ fn check_swiglu_router(
     // First isolate SwiGLU, leaving the two projections paired. Then
     // isolate the scalar gate as well to exercise all three schedules.
     for outputs in [&[rt_out, sc_raw][..], &[sc_raw][..]] {
-        let input = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
-        g.add_input(input);
-        for &output in outputs {
-            g.replace_input(g.value(output).producer().unwrap(), 0, Some(input));
-        }
+        separate(&mut g, outputs);
         let (mut ref_sw, mut ref_rt, mut ref_sc) = run(&g)?;
         assert_eq!(o_sw.host_bytes()?, ref_sw.host_bytes()?, "SwiGLU");
         if !transpose {
@@ -6732,12 +6772,21 @@ fn check_rotary_pair(device: Option<Device>) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
+    let _ = metal_device()?;
+    check_grouped_shared_down(true)
+}
+
+#[test]
+fn grouped_shared_down_fuses_only_for_private_shared_output() -> anyhow::Result<()> {
+    check_grouped_shared_down(false)
+}
+
+fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, dequantize_packed::Format,
         quantized_grouped::PACKED_EXPERT_MLP_OP, static_shape,
     };
 
-    let _ = metal_device()?;
     let groups = 4usize;
     let selections = 2usize;
     let k = 256usize;
@@ -6903,6 +6952,26 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
     g.insert_node(wb);
     g.add_output(wb_out);
 
+    let mut g_ref = g.clone();
+    g_ref.add_output(sh_out);
+    if !run_metal {
+        let ports = |graph: &nxrt_ir::Graph| {
+            super::record_shader_ports(|api| {
+                crate::drift::graph::prepare(api, graph)?;
+                Ok(())
+            })
+        };
+        // Three shared inputs move into the down shader, leaving only
+        // the combined block, residual and gates for writeback.
+        let mut fused = ports(&g)?;
+        let mut separate = ports(&g_ref)?;
+        fused.sort_unstable();
+        separate.sort_unstable();
+        assert_eq!(fused, [(1, 2), (3, 1), (4, 1), (7, 1)]);
+        assert_eq!(separate, [(1, 2), (3, 1), (4, 1), (4, 1), (4, 1)]);
+        return Ok(());
+    }
+
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &g)?;
@@ -6920,9 +6989,6 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
     let sc_gate_v = [0.75_f32];
     let mut actual = vec![0.0_f32; flat];
 
-    // Reference: run a second graph where `sh_out` is ALSO an output so fusion is disabled.
-    let mut g_ref = g.clone();
-    g_ref.add_output(sh_out);
     let kernel_ref = crate::drift::graph::prepare(backend.primitive_api.clone(), &g_ref)?;
     let mut expected = vec![0.0_f32; flat];
     let mut ref_sh_out = vec![0.0_f32; width];

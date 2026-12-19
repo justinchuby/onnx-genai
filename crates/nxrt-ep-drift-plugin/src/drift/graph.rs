@@ -4185,14 +4185,16 @@ fn compile_graph(
                     anchor_pos_by_val.insert(gate.output, pos);
                 }
             }
-            let val_pos = |vid: ValueId| -> Option<usize> {
-                if let Some(&p) = anchor_pos_by_val.get(&vid) {
-                    return Some(p);
+            let ready_before = |vid: ValueId, position: usize| {
+                if let Some(&anchor) = anchor_pos_by_val.get(&vid) {
+                    return anchor < position;
                 }
-                match graph.value(vid).producer() {
-                    None => Some(0),
-                    Some(pid) => order_pos.get(&pid).copied(),
-                }
+                // Inputs and initializers are available even to the first node.
+                graph.value(vid).producer().is_none_or(|pid| {
+                    order_pos
+                        .get(&pid)
+                        .is_some_and(|&producer| producer < position)
+                })
             };
             let mut matched_sd = Vec::new();
             for &wb_id in &order {
@@ -4292,9 +4294,9 @@ fn compile_graph(
                     if !(1..=8).contains(&sel) {
                         continue;
                     }
-                    if val_pos(sh_gated.activation).is_none_or(|p| p >= pg_pos)
-                        || val_pos(sh_gated.weights).is_none_or(|p| p >= pg_pos)
-                        || val_pos(sh_gated.gate_scalar).is_none_or(|p| p >= pg_pos)
+                    if ![sh_gated.activation, sh_gated.weights, sh_gated.gate_scalar]
+                        .into_iter()
+                        .all(|value| ready_before(value, pg_pos))
                     {
                         continue;
                     }
