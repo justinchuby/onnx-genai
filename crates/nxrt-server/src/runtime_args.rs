@@ -495,6 +495,7 @@ impl EngineArgs {
                 config.host_prefill = Some(nxrt_engine::native_decode::HostPrefill {
                     placement: std::sync::Arc::new(policy),
                     calibrate: self.calibrate_prefill,
+                    warmup_rows: None,
                     min_tokens: self
                         .ane_prefill_min_tokens
                         .unwrap_or(std::num::NonZeroUsize::new(2).unwrap()),

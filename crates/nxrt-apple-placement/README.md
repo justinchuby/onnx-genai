@@ -24,6 +24,21 @@ file, device options, program sharing checks and binding to engine policies.
    on the primary path, subject to the caller's admission policy. All routes
    use the caller's KV and append journal.
 
+## Startup warmup
+
+For a split or adaptive deployment with funded regions, the adapter supplies
+the calibrated `prompt_rows` to the Host prefill worker. During plugin
+startup the worker exercises that shape directly if it meets the route
+minimum. This moves compilation and allocation ahead of readiness. Include
+time to readiness when comparing cold deployments. A different request
+shape can still trigger specialization.
+
+Guarded routes keep their own list of prompt lengths. Warmup resets the
+worker, skips the handoff to the live decoder and leaves adaptive trials
+untouched. Forward failures are logged. Reset failures stop startup.
+Whole Drift and unfunded splits receive no additional warmup request.
+`ONNX_GENAI_SKIP_WARMUP=1` disables plugin warmup, including the Host worker.
+
 ## Selecting prefill projections
 
 Set `ane_linear: true` on a model in the serving probe to include standalone

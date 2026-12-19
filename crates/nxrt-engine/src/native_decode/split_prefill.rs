@@ -139,6 +139,9 @@ pub struct HostPrefill {
     pub placement: Arc<dyn HostPlacement>,
     /// Minimum number of prompt rows needed to use the Host executor.
     pub min_tokens: NonZeroUsize,
+    /// Representative prompt for startup warmup. Explicit guard lengths
+    /// take precedence. No synthetic state is handed to the primary.
+    pub warmup_rows: Option<NonZeroUsize>,
     /// Compare successful live forwards of equal row count and output mode.
     pub calibrate: bool,
 }
@@ -146,6 +149,7 @@ pub struct HostPrefill {
 pub(super) struct Worker {
     session: NativeDecodeSession,
     min_tokens: NonZeroUsize,
+    warmup_rows: Option<NonZeroUsize>,
     calibration: Option<Calibration>,
 }
 
@@ -315,6 +319,7 @@ impl NativeDecodeSession {
                         .context("split prefill has no reusable Host placement")?
                         .worker_policy(),
                     min_tokens: worker.min_tokens,
+                    warmup_rows: worker.warmup_rows,
                     calibrate: worker.calibration.is_some(),
                 })
             })
@@ -334,6 +339,7 @@ impl NativeDecodeSession {
         self.prefill_worker = Some(Box::new(Worker {
             session,
             min_tokens: policy.min_tokens,
+            warmup_rows: policy.warmup_rows,
             calibration: policy.calibrate.then(Calibration::default),
         }));
         Ok(())
@@ -341,19 +347,26 @@ impl NativeDecodeSession {
 
     /// Exercise the calibrated alternate directly. Startup has no peer
     /// pressure and must never hand a synthetic prefix to the live decoder.
-    pub(crate) fn warmup_decode_guard(
+    pub(crate) fn warmup_prefill_routes(
         &mut self,
         mut make_tokens: impl FnMut(usize) -> Vec<TokenId>,
     ) -> anyhow::Result<()> {
-        if let Some(peer) = self.prefill_load.clone() {
+        if let Some(peer) = self.prefill_load.clone()
+            && !peer.decode_guard_rows.is_empty()
+        {
             for rows in &peer.decode_guard_rows {
-                self.warmup_guard_shape(rows.get(), &mut make_tokens)?;
+                self.warmup_prefill_shape(rows.get(), &mut make_tokens)?;
             }
+        } else if let Some(worker) = &self.prefill_worker
+            && let Some(rows) = worker.warmup_rows
+            && rows >= worker.min_tokens
+        {
+            self.warmup_prefill_shape(rows.get(), make_tokens)?;
         }
         Ok(())
     }
 
-    fn warmup_guard_shape(
+    fn warmup_prefill_shape(
         &mut self,
         rows: usize,
         make_tokens: impl FnOnce(usize) -> Vec<TokenId>,
@@ -382,7 +395,7 @@ impl NativeDecodeSession {
             return Ok(());
         }
         let worker = self.prefill_worker.as_mut().context(
-            "decode guard requires a Host prefill executor. Reload the calibrated placement",
+            "prefill warmup requires a Host prefill executor. Reload the calibrated placement",
         )?;
         let source = &mut worker.session;
         let started = std::time::Instant::now();
@@ -392,15 +405,15 @@ impl NativeDecodeSession {
         let result = source.decode_argmax(&tokens, 0);
         source
             .reset()
-            .context("reset Host state after decode guard warmup")?;
+            .context("reset Host state after prefill warmup")?;
         match result {
             Ok(_) => tracing::info!(
                 rows,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                "warmed decode guard prefill"
+                "warmed Host prefill executor"
             ),
             Err(error) => {
-                tracing::warn!(rows, error = %error, "decode guard warmup failed. Check the Host placement before sending overlapping requests")
+                tracing::warn!(rows, error = %error, "prefill warmup failed. Check the Host placement and prompt shape before serving requests")
             }
         }
         Ok(())
@@ -612,9 +625,31 @@ mod tests {
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
             min_tokens: NonZeroUsize::new(2).unwrap(),
+            warmup_rows: None,
             calibration: None,
         }));
-        target.warmup_decode_guard(|_| panic!("fixed split has no guard"))?;
+        target.warmup_prefill_routes(|_| panic!("no warmup requested"))?;
+        target.prefill_worker.as_mut().unwrap().warmup_rows = NonZeroUsize::MIN.into();
+        target.warmup_prefill_routes(|_| panic!("below minimum"))?;
+        target.prefill_worker.as_mut().unwrap().warmup_rows = NonZeroUsize::new(4);
+        let mut fixed = vec![];
+        target.warmup_prefill_routes(|rows| {
+            fixed.push(rows);
+            vec![7; rows]
+        })?;
+        assert_eq!(fixed, [4]);
+        assert_eq!(target.current_len(), 0);
+        assert_eq!(
+            target
+                .prefill_worker
+                .as_ref()
+                .unwrap()
+                .session
+                .current_len(),
+            0
+        );
+        assert_eq!(target.decode_next_logits(&[1, 2], 0)?[0][0], 3.);
+        target.reset()?;
         let load = Arc::new(PrefillLoad::default());
         target.prefill_load = Some(Arc::new(PrefillParticipant {
             model: "test".into(),
@@ -624,7 +659,7 @@ mod tests {
             decode_guard_rows: vec![NonZeroUsize::new(2).unwrap(), NonZeroUsize::new(3).unwrap()],
         }));
         let mut observed = vec![];
-        target.warmup_decode_guard(|rows| {
+        target.warmup_prefill_routes(|rows| {
             observed.push(rows);
             vec![7; rows]
         })?;
@@ -685,6 +720,7 @@ mod tests {
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
             min_tokens: NonZeroUsize::new(2).unwrap(),
+            warmup_rows: None,
             calibration: None,
         }));
         let mut primary = |rows| {
@@ -747,6 +783,7 @@ mod tests {
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
             min_tokens: NonZeroUsize::MIN,
+            warmup_rows: None,
             calibration: Some(c),
         }));
         let competing = group.try_host().unwrap();
@@ -858,6 +895,7 @@ mod tests {
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
             min_tokens: NonZeroUsize::new(2).unwrap(),
+            warmup_rows: None,
             calibration: None,
         }));
         assert!(!target.route_prefill(1));
