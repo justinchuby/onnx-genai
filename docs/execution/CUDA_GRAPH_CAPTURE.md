@@ -1,31 +1,33 @@
 # Native CUDA decode graph capture
 
-Native decode enables CUDA graph capture only when `ONNX_GENAI_CUDA_GRAPH=1`.
-`NativeDecodeCudaOptions::graph_capture` can explicitly override the environment
-for an individual session. The default remains eager execution.
+CUDA Graph replay reduces CPU launch overhead when a decoder repeats the same
+device work. Native decode tries it by default when the device is CUDA and the
+decoder owns its KV state. `ONNX_GENAI_CUDA_GRAPH=0` disables the attempt;
+`NativeDecodeCudaOptions::graph_capture` takes precedence for an individual
+session. Requesting capture still requires compatible bindings and kernels.
+Pointer-unstable weight offload prevents capture even with an explicit request.
 
-Only the steady one-token shape is eligible: fixed `[1,1]` input/position
-buffers, a fixed-capacity attention mask, fixed-address shared KV, and a
-persistent `[1,1,vocab]` logits output. The first one-token step warms kernels
-and buffers; the next eligible step records and immediately launches the graph;
-later steps update the scalar device inputs and mask delta before replay. Logits
-are copied to the host only after capture or replay.
+The usual case is steady single-token decode. A compatible decoder keeps
+working buffers and outputs at fixed addresses, writes the next token and
+position into its input buffers, then replays the recorded work. Kernel and
+buffer preparation happen before capture. Eligible speculative verification
+can also use a separate graph with a fixed verify width.
 
 Set `ONNX_GENAI_LOG_CAPTURE_SEGMENTS=1` to print each eager seam's structural
 path kind (`host-seam` or `eager-device-seam`) alongside its existing detailed
 capture-decline reason.
 
-Every compiled kernel is passed through `subgraph_graph_capturable` before stream
-capture. Any kernel that can allocate/free, compile lazily, perform D2H
-validation, or synchronize the stream rejects the whole step and native decode
-continues eagerly without changing tokens. The current Qwen int4 decode graph
-still falls back because kernels including `MatMulNBits`, GQA, Gather, and
-broadcast elementwise operations are deliberately marked non-capturable.
+Capture eligibility is separate from device placement. A kernel that needs
+allocation, compilation, or synchronization during execution may not be
+safe to record. The selected executor can replay eligible contiguous regions
+and run the intervening operations normally, preserving their order. If no
+region qualifies or a graph-level binding requirement is not met, execution
+continues without capture on the selected provider.
 
 Each installed executable is named by an immutable executor owner, graph slot,
-and monotonically increasing installation generation. Providers shared by
-multiple sessions therefore keep independent `Primary`/`Verify` graphs. Replay,
-liveness checks, reset, and invalidation require the exact token; physical
+and monotonically increasing installation generation. Models sharing a device
+or provider can keep independent graphs for their own sessions and stages.
+Replay, liveness checks, reset, and invalidation require the exact token; physical
 capacity, logical shape, logical-shape exposure policy, address, or I/O identity
 changes invalidate replay. Reset first retires the published generation and
 waits only for readers already admitted to enqueue, so after reset returns no
@@ -64,15 +66,10 @@ hatch**:
 - unset (or any truthy/unrecognized value) — capture-on (the default);
 - `0` / `false` / `no` / `off` — force the eager owned-input path.
 
-The structural eligibility gates still apply: a decoder whose bindings expose a
-growing logical prefix, or whose attention mask is exposed to a non-capacity-aware
-consumer (e.g. a GLM-style indexer), clears `graph_enabled` and **auto-declines
-to the eager path** regardless of this flag, so default-on never captures an
-ineligible decoder and never changes tokens. Recurrent Scan / LinearAttention
-hybrids decline through the same structural gate until their capture lane lands.
-The process-global counter `NATIVE_DECODER_CAPTURED_STEP_INPUT_DECODES`
-increments once per captured routed decode step, providing a non-vacuous
-capture-hit signal for tests.
+The same eligibility checks apply to routed inputs. For example, exposing a
+growing logical KV prefix or a mask that depends on a changing shape can make
+the binding unsuitable for replay. Read the capture and replay counters rather
+than inferring capture from the setting alone.
 
 ## Interaction with weight offload and VMM remap
 

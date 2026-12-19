@@ -108,7 +108,7 @@ The user authorized upgrading ORT to PyPI's latest stable release. Both
 uses SHA-256-pinned official PyPI wheels and the matching Microsoft C API 32
 headers from NuGet, bundled with license and provenance. GitHub availability no
 longer blocks default bootstrap. Python package floors and the producer CI pin
-are updated to 1.32 as well. See the [bootstrap documentation](../../crates/nxrt-ort/ort-sys/README.md).
+are updated to 1.32 as well. See the [bootstrap documentation](../../crates/nxrt-ort-sys/README.md).
 
 Full compilation exposed missing imports/visibility for the extracted
 `PIN_PROBE_GRANULE_BYTES`, eviction-order parser and test refill environment name.

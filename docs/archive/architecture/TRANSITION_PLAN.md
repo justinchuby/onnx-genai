@@ -1,8 +1,13 @@
 # Transition plan — evolving ONNX Runtime and OGA toward a Rust, agent-native runtime
 
+> **Archived proposal.** This proposal describes a possible ORT and ORT
+> GenAI transition, not the current nxrt roadmap. Start with
+> [nxrt inference architecture](../../architecture/DESIGN.md).
+
 **Audience:** the ONNX Runtime and ONNX Runtime GenAI (OGA) teams at Microsoft.
-**Companion:** [`CPP_VS_RUST.md`](CPP_VS_RUST.md) (the honest C++/Rust technical case),
-[`ORT2.md`](ORT2.md) (runtime design), [`DESIGN.md`](DESIGN.md) (GenAI layer).
+**Companion:** [`CPP_VS_RUST.md`](../../architecture/CPP_VS_RUST.md),
+[`ORT2.md`](../../architecture/ORT2.md),
+[`DESIGN.md`](../../architecture/DESIGN.md).
 
 This is a proposal for *how* we could move, incrementally and low-risk, toward a Rust,
 agent-native inference stack — **without a big-bang rewrite, without throwing away the kernels, and
