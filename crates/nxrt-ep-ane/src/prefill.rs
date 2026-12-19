@@ -73,6 +73,11 @@ impl Profile {
         }
     }
     fn candidate(self, g: &Graph, n: &Node) -> bool {
+        if n.attr(norm::POST).is_some()
+            && !matches!(n.inputs().last(),Some(Some(id)) if g.is_constant_initializer(*id) && g.value(*id).dtype()==DataType::Float32)
+        {
+            return false;
+        }
         if matches!(n.op_type.as_str(), norm::MULTI | norm::LINEAR) {
             return self.linear_prefill
                 && residual::projection_inputs(n).is_some_and(|slot| {
@@ -1010,6 +1015,7 @@ enum Boundary {
 }
 struct Projection {
     boundary: Boundary,
+    post: Option<norm::Post>,
     region: Region,
     shared: Arc<SharedProgram>,
     immutable: bool,
@@ -1039,10 +1045,13 @@ impl Kernel for Projection {
         _: &[ep::TensorMetadata<'_>],
         _: &[ep::OutputMetadata<'_>],
     ) -> Result<ep::WorkspacePreparation> {
-        Ok(ep::WorkspacePreparation::Ready(match &self.boundary {
+        let req = match &self.boundary {
             Boundary::Normalized(norm) => norm.requirement()?,
             _ => ep::WorkspaceRequirement::NONE,
-        }))
+        };
+        Ok(ep::WorkspacePreparation::Ready(
+            self.post.as_ref().map_or(req, |p| p.include(req)),
+        ))
     }
     fn execute_in_context(
         &self,
@@ -1050,6 +1059,7 @@ impl Kernel for Projection {
         outputs: &mut [TensorMut],
         ctx: ep::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
         let (inputs, skip, normalization) = match (&self.boundary, inputs, &*outputs) {
             (Boundary::Plain, _, _) => (inputs, None, None),
             (Boundary::Residual, [args @ .., skip], [out]) => {
@@ -1182,7 +1192,13 @@ impl Kernel for Projection {
                     let result = decode_program(bank, row + 1)?.outputs[0]
                         .as_f32_slice()
                         .map_err(error)?;
-                    residual::add(y, skip, Some((0, &result[row * r.n..(row + 1) * r.n])))?;
+                    norm::publish(
+                        post,
+                        y,
+                        skip,
+                        Some((0, &result[row * r.n..(row + 1) * r.n])),
+                        ctx.for_workspace(ctx.workspace()),
+                    )?;
                     drop(result);
                     if let (Some(t), Some(start)) = (timing, start) {
                         t.output_ns
@@ -1252,7 +1268,13 @@ impl Kernel for Projection {
                     continue;
                 }
                 if let Some(skip) = skip {
-                    residual::add(y, skip, Some((start * n, valid)))?;
+                    norm::publish(
+                        post,
+                        y,
+                        skip,
+                        Some((start * n, valid)),
+                        ctx.for_workspace(ctx.workspace()),
+                    )?;
                     continue;
                 }
                 staged_output += valid.len();
@@ -1353,7 +1375,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
         l: &[TensorLayout],
     ) -> KernelMatch {
         if let Some(count) = residual::projection_inputs(n) {
-            if d.get(count) != Some(&DataType::Float32) {
+            if d.get(count..n.inputs().len())
+                .is_none_or(|suffix| !suffix.iter().all(|t| *t == DataType::Float32))
+            {
                 return KernelMatch::unsupported(
                     "expected a Float32 residual or scale after the projection inputs",
                 );
@@ -1452,7 +1476,11 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         v,
                     )?;
                     let norm = norm::Norm::compile(self.host.as_ref(), req.node, shapes, None)?;
-                    Ok(Box::new(residual::Host { projection, norm }))
+                    Ok(Box::new(residual::Host {
+                        projection,
+                        norm,
+                        post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
+                    }))
                 } else {
                     self.host.get_kernel(req.node, shapes, v)
                 }
@@ -1504,6 +1532,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     program
                 };
                 return Ok(Box::new(Projection {
+                    post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     boundary: match norm::Norm::compile(
                         self.host.as_ref(),
                         req.node,
@@ -1575,7 +1604,7 @@ fn candidate(g: &Graph, n: &Node) -> bool {
     if matches!(n.op_type.as_str(), residual::OP | norm::OP | norm::SWIGLU)
         && residual::projection_inputs(n) == Some(4)
     {
-        return matches!(n.inputs(),[_,_,_,_,Some(skip)] if g.value(*skip).dtype()==DataType::Float32)
+        return matches!(n.inputs(),[_,_,_,_,Some(skip),..] if g.value(*skip).dtype()==DataType::Float32)
             && candidate(g, &residual::plain(n));
     }
     let [Some(x), Some(gate), Some(up), Some(down), biases @ ..] = n.inputs() else {
@@ -1830,6 +1859,7 @@ mod tests {
             };
             let mut projection = Projection {
                 boundary: Boundary::Plain,
+                post: None,
                 region,
                 shared: shared.clone(),
                 immutable: true,
@@ -1995,6 +2025,7 @@ mod tests {
             for rows in lengths {
                 let mut kernel = Projection {
                     boundary: Boundary::Plain,
+                    post: None,
                     region: Region {
                         rows,
                         k: K,

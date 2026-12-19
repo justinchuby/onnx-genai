@@ -6,7 +6,7 @@ use nxrt_ir::graph_rewrite::{PassContext, Result as PassResult};
 pub(super) const OP: &str = "BlockQuantizedSwiGLUResidual";
 pub(super) const LINEAR: &str = "BlockQuantizedMatMulResidual";
 
-/// The final input supplies the residual or normalization scale.
+/// The residual or input scale may be followed by an output RMS scale.
 pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
     if n.domain() != nxrt_ir::RUNTIME_DOMAIN {
         return None;
@@ -23,7 +23,11 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
         }
         _ => return None,
     };
-    (n.inputs().len() == count + 1).then_some(count)
+    let post = n.attr(norm::POST).is_some();
+    if post && !matches!(n.op_type.as_str(), OP | LINEAR | norm::OP) {
+        return None;
+    }
+    (n.inputs().len() == count + 1 + usize::from(post)).then_some(count)
 }
 
 pub(super) struct Fuse {
@@ -70,13 +74,29 @@ impl OptimizationPass for Fuse {
             {
                 continue;
             }
+            let mut post = None;
             if n.op_type != multi::OP
-                && let Some((fused, consumer, y)) = with_residual(g, n, linear)
+                && let Some(raw) = n.outputs()[0]
             {
-                g.set_node_outputs(consumer, vec![]);
-                g.remove_node(consumer);
-                g.replace_node(id, fused);
-                g.gc_value_if_orphan(y);
+                let normalized = self
+                    .direct_normalization
+                    .then(|| norm::after(g, n, raw))
+                    .flatten()
+                    .filter(|_| self.profile.can_accelerate_group(g, n));
+                let y = normalized.as_ref().map_or(raw, |(y, _)| *y);
+                if let Some((fused, consumer)) = with_residual(g, n, linear, y) {
+                    g.set_node_outputs(consumer, vec![]);
+                    g.remove_node(consumer);
+                    if let Some((_, pattern)) = normalized {
+                        g.remove_node(pattern.id);
+                        post = Some(pattern);
+                    }
+                    g.replace_node(id, fused);
+                    g.gc_value_if_orphan(y);
+                    if raw != y {
+                        g.gc_value_if_orphan(raw);
+                    }
+                }
             }
             let n = g.node(id);
             if self.direct_normalization
@@ -91,6 +111,14 @@ impl OptimizationPass for Fuse {
                     g.gc_value_if_orphan(y);
                 }
             }
+            if let Some(pattern) = post {
+                let mut fused = g.node(id).clone();
+                fused.extend_inputs([Some(pattern.scale)]);
+                fused
+                    .attributes
+                    .insert(norm::POST.into(), Attribute::Float(pattern.epsilon));
+                g.replace_node(id, fused);
+            }
         }
         g.validate()?;
         Ok(())
@@ -101,8 +129,8 @@ fn with_residual(
     g: &Graph,
     n: &Node,
     linear: bool,
-) -> Option<(Node, nxrt_ir::NodeId, nxrt_ir::ValueId)> {
-    let y = n.outputs()[0]?;
+    y: nxrt_ir::ValueId,
+) -> Option<(Node, nxrt_ir::NodeId)> {
     let [consumer] = g.consumers(y)[..] else {
         return None;
     };
@@ -134,7 +162,7 @@ fn with_residual(
     inputs.push(Some(*skip));
     fused.set_inputs(inputs);
     fused.set_outputs(vec![Some(*sum)]);
-    Some((fused, consumer, y))
+    Some((fused, consumer))
 }
 
 // The residual addition has no persistent state or constant operands.
@@ -161,7 +189,10 @@ pub(super) fn plain(n: &Node) -> Node {
         _ => "BlockQuantizedSwiGLU",
     }
     .into();
-    node.set_inputs(n.inputs()[..n.inputs().len() - 1].to_vec());
+    node.attributes.remove(norm::POST);
+    node.set_inputs(
+        n.inputs()[..n.inputs().len() - 1 - usize::from(n.attr(norm::POST).is_some())].to_vec(),
+    );
     node
 }
 
@@ -227,9 +258,17 @@ pub(super) fn add(
 pub(super) struct Host {
     pub projection: Box<dyn Kernel>,
     pub norm: Option<norm::Norm>,
+    pub post: Option<norm::Post>,
 }
-fn projection_args<T>(inputs: &[T]) -> &[T] {
-    &inputs[..inputs.len().saturating_sub(1)]
+impl Host {
+    fn args<'a, T>(&self, inputs: &'a [T]) -> &'a [T] {
+        &inputs[..inputs
+            .len()
+            .saturating_sub(1 + usize::from(self.post.is_some()))]
+    }
+    fn include(&self, req: ep::WorkspaceRequirement) -> ep::WorkspaceRequirement {
+        self.post.as_ref().map_or(req, |p| p.include(req))
+    }
 }
 impl Kernel for Host {
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
@@ -242,18 +281,24 @@ impl Kernel for Host {
         self.projection.adopt_shareable_constant_state(state)
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
-        self.projection.set_constant_inputs(projection_args(flags))
+        self.projection.set_constant_inputs(self.args(flags))
     }
     fn workspace_requirement(
         &self,
         inputs: &[ep::TensorMetadata<'_>],
         outputs: &[ep::OutputMetadata<'_>],
     ) -> Result<ep::WorkspacePreparation> {
-        if let Some(norm) = &self.norm {
-            return norm.host_workspace(self.projection.as_ref(), inputs, outputs);
-        }
-        self.projection
-            .workspace_requirement(projection_args(inputs), outputs)
+        use ep::WorkspacePreparation as Plan;
+        let plan = if let Some(norm) = &self.norm {
+            norm.host_workspace(self.projection.as_ref(), self.args(inputs), outputs)?
+        } else {
+            self.projection
+                .workspace_requirement(self.args(inputs), outputs)?
+        };
+        Ok(match plan {
+            Plan::Ready(req) => Plan::Ready(self.include(req)),
+            Plan::Deferred => Plan::Deferred,
+        })
     }
     // The trailing residual or scale is not a projection bias. Only
     // projection inputs participate in workspace and weight admission.
@@ -265,52 +310,58 @@ impl Kernel for Host {
         output_metadata: &[ep::OutputMetadata<'_>],
         cached: Option<ep::WorkspacePreparation>,
     ) -> Result<ep::WorkspaceExecutionPreparation> {
-        if let Some(norm) = &self.norm {
-            if norm.kind == norm::Kind::Linear {
-                use ep::WorkspaceExecutionPreparation as Plan;
-                // Only the dense activation's values change. The supplied
-                // host plans from its geometry and the original packed bank.
-                let x = inputs
-                    .first()
-                    .ok_or_else(|| error("missing normalized activation"))?;
-                host::contiguous_f32_slice(x)?;
-                let plan = self.projection.workspace_requirement_for_execution(
-                    projection_args(inputs),
-                    outputs,
-                    projection_args(metadata),
-                    output_metadata,
-                    None,
-                )?;
-                return match plan {
-                    Plan::Ready(req) => Ok(Plan::Ready(norm.combined(req)?)),
-                    Plan::HostAdmission(req) => {
-                        let combined = norm
-                            .combined(req.requirement())
-                            .and_then(ep::HostAdmissionRequirement::new);
-                        if combined.is_err() {
-                            self.projection.discard_host_workspace_admission();
-                        }
-                        combined.map(Plan::HostAdmission)
-                    }
-                    Plan::Bind(_) => Err(error(
-                        "normalized projection requires address-independent host scratch. Disable direct normalization",
-                    )),
-                };
-            }
+        use ep::WorkspaceExecutionPreparation as Plan;
+        if self
+            .norm
+            .as_ref()
+            .is_some_and(|n| n.kind != norm::Kind::Linear)
+        {
             return match cached {
                 Some(plan) => plan,
                 None => self.workspace_requirement(metadata, output_metadata)?,
             }
             .require_ready()
-            .map(ep::WorkspaceExecutionPreparation::Ready);
+            .map(Plan::Ready);
         }
-        self.projection.workspace_requirement_for_execution(
-            projection_args(inputs),
+        if self.norm.is_some() {
+            // Live planning sees the original packed bank and dense geometry.
+            let x = inputs
+                .first()
+                .ok_or_else(|| error("missing normalized activation. Bind the first input"))?;
+            host::contiguous_f32_slice(x)?;
+        }
+        let plain = self.norm.is_none() && self.post.is_none();
+        let plan = self.projection.workspace_requirement_for_execution(
+            self.args(inputs),
             outputs,
-            projection_args(metadata),
+            self.args(metadata),
             output_metadata,
-            cached,
-        )
+            if plain { cached } else { None },
+        )?;
+        if plain {
+            return Ok(plan);
+        }
+        let combined = |req| -> Result<_> {
+            Ok(self.include(if let Some(norm) = &self.norm {
+                norm.combined(req)?
+            } else {
+                req
+            }))
+        };
+        match plan {
+            Plan::Ready(req) => combined(req).map(Plan::Ready),
+            Plan::HostAdmission(req) => {
+                let result =
+                    combined(req.requirement()).and_then(ep::HostAdmissionRequirement::new);
+                if result.is_err() {
+                    self.projection.discard_host_workspace_admission();
+                }
+                result.map(Plan::HostAdmission)
+            }
+            Plan::Bind(_) => Err(error(
+                "normalized projection requires address-independent host scratch. Disable direct normalization",
+            )),
+        }
     }
     fn prepare_host_workspace_admission(
         &self,
@@ -318,16 +369,16 @@ impl Kernel for Host {
         offer: ep::HostWorkspaceOffer,
         attempt: ep::HostAdmissionAttempt,
     ) -> Result<ep::HostAdmissionDecision> {
-        let decision = self.projection.prepare_host_workspace_admission(
-            projection_args(inputs),
-            offer,
-            attempt,
-        )?;
-        if let (Some(norm), ep::HostAdmissionDecision::ReadyWithPreference(req)) =
-            (&self.norm, decision)
-        {
+        let decision =
+            self.projection
+                .prepare_host_workspace_admission(self.args(inputs), offer, attempt)?;
+        if let ep::HostAdmissionDecision::ReadyWithPreference(req) = decision {
+            let mut req = req.requirement();
+            if let Some(norm) = &self.norm {
+                req = norm.combined(req)?;
+            }
             return Ok(ep::HostAdmissionDecision::ReadyWithPreference(
-                ep::HostAdmissionRequirement::new(norm.combined(req.requirement())?)?,
+                ep::HostAdmissionRequirement::new(self.include(req))?,
             ));
         }
         Ok(decision)
@@ -355,18 +406,37 @@ impl Kernel for Host {
         outputs: &mut [TensorMut],
         ctx: ep::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-        if let Some(norm) = &self.norm {
-            return norm.run_host(self.projection.as_ref(), inputs, outputs, ctx);
-        }
-        let ([args @ .., residual], [out]) = (inputs, outputs) else {
+        let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
+        let residual = if let Some(norm) = &self.norm {
+            if norm.kind != norm::Kind::Residual {
+                return norm.run_host(self.projection.as_ref(), inputs, outputs, ctx);
+            }
+            inputs.first()
+        } else {
+            inputs.last()
+        };
+        let (Some(residual), [out]) = (residual, outputs) else {
             return Err(error(
                 "projection residual expects a skip input and one output",
             ));
         };
         let vals = skip(residual, out)?;
-        self.projection
-            .execute_in_context(args, std::slice::from_mut(out), ctx)?;
-        add(out, vals, None)
+        let child = ctx.for_workspace(ctx.workspace());
+        if let Some(norm) = &self.norm {
+            norm.run_host(
+                self.projection.as_ref(),
+                inputs,
+                std::slice::from_mut(out),
+                child,
+            )?;
+        } else {
+            self.projection.execute_in_context(
+                &inputs[..inputs.len() - 1],
+                std::slice::from_mut(out),
+                child,
+            )?;
+        }
+        norm::publish(post, out, vals, None, ctx)
     }
 }
 
@@ -457,7 +527,7 @@ mod tests {
         }
     }
     #[test]
-    fn single_row_host_projection_refines_deferred_workspace_projection_args_bias() -> Result<()> {
+    fn single_row_host_projection_excludes_boundary_inputs_from_bias_planning() -> Result<()> {
         use nxrt_ir::ValueId;
         let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
         let mut n = Node::new(
@@ -475,6 +545,7 @@ mod tests {
         let mut host = Host {
             projection,
             norm: None,
+            post: None,
         };
         host.set_constant_inputs(&[false, true, false]);
         let x = [2f32; 64];

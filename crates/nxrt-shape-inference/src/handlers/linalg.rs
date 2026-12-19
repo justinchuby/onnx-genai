@@ -124,13 +124,39 @@ fn block_fp8_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     Ok(())
 }
 
+// A residual projection may normalize its private result before addition.
+// The extra scale follows the skip tensor or the input normalization scale.
+fn projection_arity(ctx: &InferenceContext, base: usize) -> Result<usize, ShapeInferError> {
+    let Some(epsilon) = ctx.node.attr("post_rms_epsilon") else {
+        return Ok(base);
+    };
+    let n = packed_positive_i64_attr(ctx, "N")?;
+    if epsilon.as_float().is_none()
+        || ctx.node.inputs().get(base).copied().flatten().is_none()
+        || ctx
+            .input_dtype(base)
+            .is_some_and(|d| d != DataType::Float32)
+        || ctx
+            .input_shape(base)
+            .is_some_and(|s| s.len() != 1 || s[0].as_const().is_some_and(|v| v != n))
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "expected float post_rms_epsilon and a rank-one F32 output scale of width {n} at input {base}"
+            ),
+        });
+    }
+    Ok(base + 1)
+}
+
 fn validate_projection_residual(
     ctx: &InferenceContext,
     dtype: DataType,
     shape: &[DimExpr],
     slot: usize,
 ) -> Result<(), ShapeInferError> {
-    if ctx.node.inputs().len() != slot + 1
+    if ctx.node.inputs().len() != projection_arity(ctx, slot + 1)?
         || ctx.node.inputs()[slot].is_none()
         || dtype != DataType::Float32
         || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
@@ -259,7 +285,12 @@ fn validate_projection_scale(
     k: i64,
     slot: usize,
 ) -> Result<(), ShapeInferError> {
-    if ctx.node.inputs().len() != slot + 1
+    let arity = if ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual" {
+        projection_arity(ctx, slot + 1)?
+    } else {
+        slot + 1
+    };
+    if ctx.node.inputs().len() != arity
         || ctx.node.inputs()[slot].is_none()
         || ctx
             .node

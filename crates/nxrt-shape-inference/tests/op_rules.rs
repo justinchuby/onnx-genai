@@ -2219,6 +2219,36 @@ fn normalized_multi_projection_checks_scale_and_preserves_each_width() {
 }
 
 #[test]
+fn packed_projection_post_normalization_checks_output_width() {
+    let op = "BlockQuantizedMatMulResidual";
+    let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 4, 64);
+    let shape = vec![sym(0), c(64)];
+    let inputs = |scale| {
+        vec![
+            f32in(vec![sym(0), c(32)]),
+            NodeIo::default(),
+            f32in(shape.clone()),
+            scale,
+        ]
+    };
+    assert!(try_run(&n, inputs(f32in(vec![c(64)])), 1).is_err());
+    n.attributes
+        .insert("post_rms_epsilon".into(), Attribute::Float(0.125));
+    assert_eq!(out_shape(&run(&n, inputs(f32in(vec![c(64)])), 1)), shape);
+    for scale in [
+        f32in(vec![c(32)]),
+        f32in(vec![c(1), c(64)]),
+        tin(DataType::Float16, vec![c(64)]),
+    ] {
+        assert_invalid(
+            try_run(&n, inputs(scale), 1).unwrap_err(),
+            op,
+            "output scale",
+        );
+    }
+}
+
+#[test]
 fn packed_projection_residual_preserves_rows_and_rejects_broadcast() {
     let op = "BlockQuantizedMatMulResidual";
     let n = quantized_matmul_node(op, "pkg.nxrt._private", 3, 64);

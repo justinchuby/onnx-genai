@@ -431,6 +431,7 @@ mod tests {
                     shared: shared.clone(),
                     counters: counters.clone(),
                     boundary: Boundary::Plain,
+                    post: None,
                     immutable: false,
                 };
                 let x: Vec<_> = (0..rows * 64)
