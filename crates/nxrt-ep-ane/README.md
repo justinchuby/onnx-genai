@@ -176,6 +176,16 @@ also stay on the host when dispatch, staging and padded compute outweigh
 the estimated savings. The profile charges both F32 boundaries
 conservatively, even when a residual consumes the output in place.
 
+In prefill-only sessions, the provider asks cooperating host fusions to
+leave a packed projection visible if it can save time at a full tile and
+the replacement is unsupported. The CPU short convolution pass checks
+both projection banks before replacing a chain. This allows ANE to run
+the projections while the host retains causal convolution and its state.
+Mixed decode sessions keep the original host fusion. Admission still
+checks concrete rows and resident bytes after graph optimization.
+Recalibrate saved plans after a graph change because region IDs can change.
+Unfunded projections may execute separately on the host.
+
 When a single private result feeds an equal-shape `Add(skip, result)`,
 the EP can add each tile directly from its locked output IOSurface.
 Only the activation is copied into the input surface. A configured

@@ -1379,6 +1379,11 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
         let mut passes = self.host.custom_passes();
+        if let Some(boundary) = self.profile.prefill_boundary() {
+            for pass in &mut passes {
+                pass.set_fusion_boundary(boundary.clone());
+            }
+        }
         passes.push(Box::new(residual::Fuse {
             profile: self.profile,
             packed: self.packed.clone(),

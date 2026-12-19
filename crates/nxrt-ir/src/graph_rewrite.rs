@@ -154,10 +154,19 @@ pub struct ClosedReplacement {
     pub replacement: Node,
 }
 
+/// Advisory predicate for optional fusions. Given the unmodified graph, a
+/// source node and the proposed replacement, return true to keep the source
+/// available for later optimization. The replacement has no graph ID yet.
+pub type FusionBoundary = Arc<dyn Fn(&Graph, &Node, &Node) -> bool + Send + Sync>;
+
 /// A graph rewrite that preserves the structural invariants of the IR.
 pub trait OptimizationPass: Send + Sync {
     /// A short, stable name for logging and error messages.
     fn name(&self) -> &str;
+
+    /// Install a preference on passes that can leave individual operations
+    /// exposed. Correctness must never depend on a pass honoring this hint.
+    fn set_fusion_boundary(&mut self, _boundary: FusionBoundary) {}
 
     /// Apply the rewrite in place.
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()>;

@@ -207,7 +207,7 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
         crate::packed_fp32_fusion::CpuBlockQuantizedBiasFusion,
     ));
     passes.push(Box::new(
-        crate::packed_fp32_fusion::CpuBlockQuantizedShortConvFusion,
+        crate::packed_fp32_fusion::CpuBlockQuantizedShortConvFusion::default(),
     ));
     passes.push(Box::new(
         crate::packed_fp32_fusion::CpuBlockQuantizedSwiGluFusion,
