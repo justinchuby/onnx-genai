@@ -5544,9 +5544,18 @@ fn metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate() -> anyhow::Res
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, WeightRef, static_shape};
+    check_la_gated_rms(Some(metal_device()?))?;
+    check_q8_half_pair(Some(metal_device()?))
+}
 
-    let device = metal_device()?;
+#[test]
+fn linear_attention_fuses_gated_rms() -> anyhow::Result<()> {
+    check_la_gated_rms(None)
+}
+
+fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
+
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -5562,7 +5571,7 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
     };
 
     // Test LinearAttention fused with GatedRms (single-step inverse-GQA decode:
-    // q_heads=2, k_heads=2, state_heads=4, d_k=16, d_v=16).
+    // q_heads=2, k_heads=2, state_heads=4, d_k=64, d_v=128).
     let qh = 2usize;
     let kh = 2usize;
     let sh = 4usize;
@@ -5650,6 +5659,9 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
     g.add_output(out);
     g.add_output(present);
 
+    let Some(device) = device else {
+        return super::assert_single_shader(&g);
+    };
     let exec = crate::drift::graph::compile(&device, &g)?;
     let qv: Vec<f32> = (0..qh * dk)
         .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1)
@@ -5745,7 +5757,17 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
         &exp_out[..16]
     );
 
-    // 2) Q8HalfPair: Q8_0 PackedMatMul (N=2048, K=512) + BF16 TransposedHalfMatMul (N=16, K=512).
+    Ok(())
+}
+
+#[test]
+fn q8_projection_fuses_half_pair() -> anyhow::Result<()> {
+    check_q8_half_pair(None)
+}
+
+fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
+    // Q8HalfPair: Q8_0 PackedMatMul (N=2048, K=512) + BF16 TransposedHalfMatMul (N=16, K=512).
     let depth = 512usize;
     let q8_cols = 2048usize;
     let half_cols = 16usize;
@@ -5816,6 +5838,9 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
     g2.add_output(oq);
     g2.add_output(oh);
 
+    let Some(device) = device else {
+        return super::assert_single_shader(&g2);
+    };
     let exec2 = crate::drift::graph::compile(&device, &g2)?;
     let bx = shared(&device, &act_v)?;
     let mut bwq = device.allocate(p_q8.len(), true)?;
@@ -6198,9 +6223,18 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_swiglu_router(transpose: bool) -> anyhow::Result<()> {
+#[test]
+fn swiglu_router_fuses_transposed_row_gate() -> anyhow::Result<()> {
+    check_swiglu_router(true, None)
+}
+
+#[test]
+fn swiglu_router_fuses_direct_column_gate() -> anyhow::Result<()> {
+    check_swiglu_router(false, None)
+}
+
+fn check_swiglu_router(transpose: bool, device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
-    let device = metal_device()?;
     // Fused Q8SwiGluRouter: Q8 SwiGLU ([16, 1024]) + FP32 router ([16, 1024]) + FP32 sigmoid gate ([1, 1024]).
     let depth = 1024usize;
     let sw_cols = 16usize;
@@ -6309,6 +6343,9 @@ fn check_swiglu_router(transpose: bool) -> anyhow::Result<()> {
         g.add_output(o);
     }
 
+    let Some(device) = device else {
+        return super::assert_single_shader(&g);
+    };
     let exec = crate::drift::graph::compile(&device, &g)?;
     let bx = shared(&device, &x_in)?;
     let mut bwg = device.allocate(p_gate.len(), true)?;
@@ -6373,8 +6410,8 @@ fn check_swiglu_router(transpose: bool) -> anyhow::Result<()> {
 fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
-    check_swiglu_router(true)?;
-    check_swiglu_router(false)?;
+    check_swiglu_router(true, Some(metal_device()?))?;
+    check_swiglu_router(false, Some(metal_device()?))?;
     let device = metal_device()?;
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
@@ -6928,14 +6965,19 @@ fn metal_v5_whole_graph_grouped_shared_down() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_sliced_permuted_gated_rms() -> anyhow::Result<()> {
-    check_sliced_permuted_gated_rms(true)?;
-    check_sliced_permuted_gated_rms(false)
+    check_sliced_permuted_gated_rms(true, Some(metal_device()?))?;
+    check_sliced_permuted_gated_rms(false, Some(metal_device()?))
 }
 
-fn check_sliced_permuted_gated_rms(flatten: bool) -> anyhow::Result<()> {
+#[test]
+fn sliced_gated_rms_fuses_both_head_views() -> anyhow::Result<()> {
+    check_sliced_permuted_gated_rms(true, None)?;
+    check_sliced_permuted_gated_rms(false, None)
+}
+
+fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
-    let device = metal_device()?;
     let groups = 2usize;
     let channels = 3usize;
     let heads = groups * channels;
@@ -7045,6 +7087,9 @@ fn check_sliced_permuted_gated_rms(flatten: bool) -> anyhow::Result<()> {
         vec![out],
     ));
 
+    let Some(device) = device else {
+        return super::assert_single_shader(&graph);
+    };
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let x_vals: Vec<f32> = (0..total)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
@@ -7089,9 +7134,19 @@ fn check_sliced_permuted_gated_rms(flatten: bool) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
+    check_conv_la_gated_rms(false, Some(metal_device()?))?;
+    check_conv_la_gated_rms(true, Some(metal_device()?))
+}
+
+#[test]
+fn conv_la_gated_rms_fuses_folded_head_view() -> anyhow::Result<()> {
+    check_conv_la_gated_rms(false, None)?;
+    check_conv_la_gated_rms(true, None)
+}
+
+fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
-    let device = metal_device()?;
     let qh = 2usize;
     let kh = 2usize;
     let sh = 4usize;
@@ -7144,7 +7199,12 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
     let decay = g.create_value(DataType::Float32, static_shape([1, 1, sh]));
     let beta = g.create_value(DataType::Float32, static_shape([1, 1, sh]));
     let rms_scale = g.create_value(DataType::Float32, static_shape([dv]));
-    let gate = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+    let gate_shape = if permuted {
+        static_shape([1, 1, 2, 2, dv])
+    } else {
+        static_shape([1, 1, sh, dv])
+    };
+    let gate = g.create_value(DataType::Float32, gate_shape);
     for id in [
         conv_x, conv_w, conv_past, la_past, decay, beta, rms_scale, gate,
     ] {
@@ -7326,6 +7386,25 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
         .insert("epsilon".into(), Attribute::Float(rms_eps));
     g.insert_node(rms);
     next_id += 1;
+    let gate = if permuted {
+        let tr = g.create_value(DataType::Float32, static_shape([1, 1, 2, 2, dv]));
+        let view = g.create_value(DataType::Float32, static_shape([1, 1, sh, dv]));
+        let mut tp = Node::new(NodeId(next_id), "Transpose", vec![Some(gate)], vec![tr]);
+        tp.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+        g.insert_node(tp);
+        next_id += 1;
+        g.insert_node(Node::new(
+            NodeId(next_id),
+            "Reshape",
+            vec![Some(tr), Some(sh_la4)],
+            vec![view],
+        ));
+        next_id += 1;
+        view
+    } else {
+        gate
+    };
     g.insert_node(Node::new(
         NodeId(next_id),
         "Sigmoid",
@@ -7343,6 +7422,9 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
     g.add_output(la_present);
     g.add_output(conv_present);
 
+    let Some(device) = device else {
+        return super::assert_single_shader(&g);
+    };
     let exec = crate::drift::graph::compile(&device, &g)?;
     let cxv: Vec<f32> = (0..total_ch)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.08)
@@ -7454,7 +7536,8 @@ fn metal_v5_whole_graph_conv_la_gated_rms() -> anyhow::Result<()> {
         }
         let rms_v = (sq / dv as f32 + rms_eps).sqrt();
         for j in 0..dv {
-            let sig = 1.0 / (1.0 + (-gv[h * dv + j]).exp());
+            let gate_head = if permuted { (h % 2) * 2 + h / 2 } else { h };
+            let sig = 1.0 / (1.0 + (-gv[gate_head * dv + j]).exp());
             exp_out[h * dv + j] = (raw[j] / rms_v) * rscv[j] * sig;
         }
     }
