@@ -536,8 +536,17 @@ impl Gemma4 {
                                     src.value.clone()
                                 };
                                 let ctx_4d = if let Some(valid_len) = valid_len_1d.as_ref() {
+                                    // A negative shifted length means every block row
+                                    // already has an empty causal window.
                                     let valid_len = match &row_shift {
-                                        Some(shift) => op.add(valid_len, shift)?,
+                                        Some(shift) => {
+                                            let shifted = op.add(valid_len, shift)?;
+                                            op.onnx(
+                                                "Max",
+                                                &[(&shifted).into(), Input::I64(0)],
+                                                &[],
+                                            )?
+                                        }
                                         None => valid_len.clone(),
                                     };
                                     let mut attrs = vec![

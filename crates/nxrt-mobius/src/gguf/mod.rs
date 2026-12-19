@@ -605,8 +605,9 @@ impl ResolvedDecoder {
     /// Gemma 4 decoders with KV-shared layers run those layers only on
     /// `len(indices)` contiguous rows: from the smallest requested row, or the
     /// chunk's last `len(indices)` rows when that block would overrun it.
-    /// Every requested row must fall in that block. Any order, repeats and
-    /// negative indices are allowed. A row outside the block is rejected as an
+    /// `len(indices)` must not exceed the query rows, and every requested row
+    /// must fall in that block. Any order, repeats and negative indices are
+    /// allowed within it. A request outside the block is rejected as an
     /// out-of-range index. `last_hidden_state` then holds each requested row's
     /// final hidden state.
     pub fn build_with_logits_indices(

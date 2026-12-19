@@ -3299,7 +3299,10 @@ impl DecodeCudaState {
         }
         // Captured decode binds `logits_indices` to a single row (see its
         // persistent binding below), so its row symbol is a decode unit too.
-        if let Some(logits_indices) = io.logits_indices
+        // `persistent_output_shape` sizes a symbolic axis 0 by `batch`, so this
+        // holds only for single-sequence decode.
+        if batch == 1
+            && let Some(logits_indices) = io.logits_indices
             && let Some(meta) = session
                 .inputs()
                 .iter()
