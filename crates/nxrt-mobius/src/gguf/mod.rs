@@ -218,6 +218,40 @@ pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<Bui
 /// continuation positions must come from the caller's rotary cursor, not the
 /// number of cached rows. The ordinary GGUF serving build does not use this API.
 pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    build_mrope_task(group, options, None)
+}
+
+/// Build the same opt-in decoder, projecting only the query rows selected by
+/// the named INT64 logits-indices input. K/V still includes every input row.
+pub fn build_mrope_with_logits_indices(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: &str,
+) -> Result<BuiltModel> {
+    build_mrope_task(group, options, Some(logits_indices_input))
+}
+
+fn build_mrope_task(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: Option<&str>,
+) -> Result<BuiltModel> {
+    resolve_mrope(group, options)?.build_with_logits_indices(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices_input,
+    )
+}
+
+/// Resolve the opt-in decoder over its original source. Consumers must supply
+/// the three-axis tape and retain physical and rotary progress separately.
+pub fn resolve_mrope(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+) -> Result<ResolvedDecoder> {
     let sections = modern_dense::mrope_sections(&group.index().index)?;
     let mut model = resolve(group, options, None)?;
     let ResolvedKind::Dense(dense) = &mut model.model else {
@@ -226,13 +260,7 @@ pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Resu
         ));
     };
     dense.set_rotary_sections(sections)?;
-    model.build(
-        options.sequence_source,
-        crate::builder::Limits {
-            max_nodes: options.max_nodes,
-            max_inline_bytes: options.max_inline_bytes,
-        },
-    )
+    Ok(model)
 }
 /// Structural graph inspection only, not executable source-value admission.
 /// The graph remains editable IR; canonical Engine execution uses resolve(group).
@@ -582,6 +610,15 @@ impl ResolvedDecoder {
     /// A declared index port selects query rows before the vocabulary
     /// projection. Supply an INT64 vector of query-relative indices, in
     /// output order. The default build returns every query row.
+    ///
+    /// Gemma 4 decoders with KV-shared layers run those layers only on
+    /// `len(indices)` contiguous rows: from the smallest requested row, or the
+    /// chunk's last `len(indices)` rows when that block would overrun it.
+    /// `indices` must be non-empty, `len(indices)` must not exceed the query
+    /// rows, and every requested row must fall in that block. Any order,
+    /// repeats and negative indices are allowed within it. A request outside
+    /// the block is rejected as an out-of-range index. `last_hidden_state`
+    /// then holds each requested row's final hidden state.
     pub fn build_with_logits_indices(
         &self,
         sequence_source: nxrt_metadata::SequenceInputKind,
@@ -757,7 +794,15 @@ impl ResolvedDecoder {
                 module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
             }
             ResolvedKind::Lfm3(module) => {
-                module.build_with_fixed_kv(task, limits, logits_indices_input, prefer_fixed_qsa)
+                use crate::models::lfm3::CacheProfile;
+                let profile = if prefer_fixed_qsa {
+                    CacheProfile::PreferFixed
+                } else {
+                    CacheProfile::Standard
+                };
+                module
+                    .build_profile(task, limits, logits_indices_input, profile)
+                    .map(|(model, _)| model)
             }
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
@@ -817,16 +862,21 @@ impl ResolvedDecoder {
                 "fixed attention does not support decision decoders. Use the standard cache profile".into(),
             ));
         }
-        let ResolvedKind::Dense(module) = &self.model else {
-            return Err(MobiusError::InvalidArgument("fixed attention requires a dense causal decoder. Use the standard cache profile for this topology".into()));
-        };
         let task = model::CausalLMTask {
             options: crate::models::decoder::TaskOptions {
                 sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
                 context_limit: self.context_limit,
             },
         };
-        let (model, edges) = task.build_profile(module, limits, indices, None, true)?;
+        let (model, edges) = match &self.model {
+            ResolvedKind::Dense(module) => task.build_profile(module, limits, indices, None, true)?,
+            ResolvedKind::Lfm3(module) => module.build_profile(
+                task.options, limits, indices, crate::models::lfm3::CacheProfile::FixedWithResiduals,
+            )?,
+            _ => return Err(MobiusError::InvalidArgument(
+                "this decoder cannot build fixed attention. Use the standard cache profile for this topology".into(),
+            )),
+        };
         Ok((self.finish_decoder(model)?, edges))
     }
 

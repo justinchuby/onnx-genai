@@ -1,5 +1,5 @@
-//! Standalone Native KV execution of the opt-in GGUF MRoPE decoder. No Engine
-//! serving route, projector, or waveform preprocessing is invoked.
+//! Opt-in Native MRoPE decoder and windowed image request tests. No serving
+//! route or waveform preprocessing is invoked.
 #![cfg(feature = "native-backend")]
 
 use nxrt_engine::multimodal::positions::{MropeCursor, MropePositions, MropeSpan};
@@ -25,29 +25,16 @@ mod oracle {
         "/../../tests/fixtures/gguf_decoder_bare_source.rs"
     ));
 
-    impl Fixture {
-        pub(super) fn qwen2vl_container(&self, sections: Option<&[u32]>) -> Vec<u8> {
-            let mut facts = self.bare_facts(64);
-            for (name, _, value) in &mut facts {
-                if name == "general.architecture" {
-                    *value = wire::string("qwen2vl");
-                } else if let Some(suffix) = name.strip_prefix("llama.") {
-                    *name = format!("qwen2vl.{suffix}");
-                }
-            }
-            if let Some(sections) = sections {
-                let mut value = 4u32.to_le_bytes().to_vec();
-                value.extend((sections.len() as u64).to_le_bytes());
-                value.extend(sections.iter().flat_map(|x| x.to_le_bytes()));
-                facts.push(("qwen2vl.rope.dimension_sections".into(), 9, value));
-            }
-            wire::container(&facts, &self.wire)
-        }
-    }
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/gguf_windowed_image.rs"
+    ));
 }
-use oracle::Fixture;
+use oracle::{Fixture, IMAGE_TEMPLATE};
 
 const SECTIONS: [u32; 4] = [2, 1, 3, 0];
+const SWAPPED_CONFIG: &[u8] =
+    br#"{"thinker_config":{"vision_start_token_id":4,"vision_end_token_id":3}}"#;
 
 #[derive(Debug)]
 struct MapFixture;
@@ -65,9 +52,20 @@ fn with_source(
     bytes: &[u8],
     run: impl FnOnce(&AdmittedGgufGroup<'_>, KeyedWeightFile, Arc<MapFixture>),
 ) {
+    with_source_files(bytes, None, run);
+}
+
+fn with_source_files(
+    bytes: &[u8],
+    unrelated_config: Option<&[u8]>,
+    run: impl FnOnce(&AdmittedGgufGroup<'_>, KeyedWeightFile, Arc<MapFixture>),
+) {
     let dir = tempfile::tempdir().unwrap();
     let name = "qwen2vl.gguf";
     std::fs::write(dir.path().join(name), bytes).unwrap();
+    if let Some(config) = unrelated_config {
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+    }
     let policy = Arc::new(MapFixture);
     let source = OpenedWeightSource::open_confined(dir.path(), name, name)
         .unwrap()
@@ -96,7 +94,7 @@ fn count(n: usize) -> NonZeroUsize {
 }
 
 fn fixture() -> Fixture {
-    let mut fixture = Fixture::new(24, vec![12, 12]);
+    let mut fixture = Fixture::with_vocab(24, vec![12, 12], 8);
     fixture.rotary_split_half = true;
     fixture
 }
@@ -160,6 +158,19 @@ fn qwen2vl_mrope_prefill_logits_and_kv_continuation_match_scalar_reference() {
         &fixture.qwen2vl_container(Some(&SECTIONS)),
         |group, weights, policy| {
             let built = gguf::build_mrope(group, opts()).unwrap();
+            let ordinary = gguf::build(group, opts()).unwrap();
+            let position_shape = |model: &gguf::BuiltModel| {
+                model
+                    .graph_info()
+                    .unwrap()
+                    .inputs
+                    .into_iter()
+                    .find(|port| port.name == "position_ids")
+                    .unwrap()
+                    .dimensions
+            };
+            assert_eq!(position_shape(&ordinary), [None, None]);
+            assert_eq!(position_shape(&built), [Some(3), None, None]);
             let mut session = InferenceSession::builder()
                 .model_graph_with_keyed_weights(built.graph, vec![weights])
                 .external_weight_mapping_admission(policy)
@@ -280,4 +291,186 @@ fn qwen2vl_mrope_requires_declared_sections_without_changing_linear_build() {
             }
         });
     }
+}
+
+#[test]
+fn windowed_image_requires_an_unambiguous_decoder_owned_template() {
+    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
+    use nxrt_ep_cpu::CpuExecutionProvider;
+
+    let fixture = fixture();
+    let projector_bytes = oracle::windowed_projector(fixture.hidden);
+    let options = WindowedImageOptions {
+        build: opts(),
+        load_limits: Default::default(),
+        max_encoded_bytes: count(8 * 1024),
+        max_peak_kv_bytes: count(16 * 1024),
+    };
+    with_source(&projector_bytes, |projector, _, _| {
+        let cpu =
+            Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+        for (template, expected) in [
+            (None, "require decoder-owned tokenizer.chat_template"),
+            (
+                Some(IMAGE_TEMPLATE.replace("c<image>d", "")),
+                "rendered 0 tokens",
+            ),
+            (
+                Some(IMAGE_TEMPLATE.replace("c<image>d", "ccd")),
+                "conflicting image roles",
+            ),
+            (
+                Some(IMAGE_TEMPLATE.replace("c<image>d", "[EOS]<image>d")),
+                "collides with a different decoder token role",
+            ),
+            (
+                Some(format!("<image>{IMAGE_TEMPLATE}")),
+                "reserved image token ID 7 in the empty text control",
+            ),
+            (
+                Some(
+                    "{% for part in messages[0].content %}{% if loop.length == 3 and loop.index == 2 %}c<image>d{% endif %}{{ part.text }}{% endfor %}"
+                        .into(),
+                ),
+                "only for a typed image, not the empty text control",
+            ),
+        ] {
+            let decoder =
+                fixture.qwen2vl_container_with_template(Some(&SECTIONS), template.as_deref());
+            with_source_files(&decoder, Some(SWAPPED_CONFIG), |decoder, _, _| {
+                let Err(error) =
+                    WindowedImageSession::new(decoder, projector, options, cpu.clone())
+                else {
+                    panic!("invalid template must not allow image dispatch");
+                };
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            });
+        }
+    });
+}
+
+#[test]
+fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
+    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
+    use nxrt_ep_cpu::CpuExecutionProvider;
+
+    let fixture = fixture();
+    let decoder_bytes = fixture.qwen2vl_container(Some(&SECTIONS));
+    let projector_bytes = oracle::windowed_projector(fixture.hidden);
+    let image = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
+    let prefix = [1, 2, 3, 4, 5];
+    let options = WindowedImageOptions {
+        build: BuildOptions {
+            context_limit: Some(count(14)),
+            ..opts()
+        },
+        load_limits: Default::default(),
+        max_encoded_bytes: count(image.len()),
+        // Two layers, two KV heads, 12 Float32 values per key or value per row.
+        max_peak_kv_bytes: count(24 * 192),
+    };
+    with_source_files(&decoder_bytes, Some(SWAPPED_CONFIG), |decoder, _, _| {
+        with_source(&projector_bytes, |projector, _, _| {
+            let cpu = Arc::new(
+                CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            );
+            let mut tight = WindowedImageSession::new(
+                decoder,
+                projector,
+                WindowedImageOptions {
+                    max_peak_kv_bytes: count(10 * 192),
+                    ..options
+                },
+                cpu.clone(),
+            )
+            .unwrap();
+            // The PNG header is intact but the pixels cannot be decoded.
+            let truncated = &image[..image.len() / 2];
+            let Err(error) = tight.prefill_image(&prefix, 3, truncated) else {
+                panic!("the Host KV limit must reject this request before decoding");
+            };
+            let error = error.to_string();
+            assert!(error.contains("requests 2112 bytes"), "{error}");
+            assert!(error.contains("1920-byte Host KV limit"), "{error}");
+            assert_eq!(tight.cursor(), MropeCursor::default());
+
+            let mut session =
+                WindowedImageSession::new(decoder, projector, options, cpu.clone()).unwrap();
+            assert!(session.append_text(&[1]).is_err());
+            for (ids, insertion) in [
+                (&prefix[..], 2),
+                (&[1, 2, 4, 3, 5], 3),
+                (&[3, 2, 3, 4, 5], 3),
+                (&[1, 2, 6, 4, 5], 3),
+                (&[7, 2, 3, 4, 5], 3),
+            ] {
+                let Err(error) = session.prefill_image(ids, insertion, image) else {
+                    panic!("wrong, swapped, or repeated image delimiters must not be admitted");
+                };
+                assert!(error.to_string().contains("exactly one start/end pair"));
+            }
+            let too_large = vec![0; image.len() + 1];
+            let Err(error) = session.prefill_image(&prefix, 3, &too_large) else {
+                panic!("oversized encoded bytes must fail before image decode");
+            };
+            assert!(format!("{error:#}").contains("input budget"), "{error:#}");
+            let Err(error) = session.prefill_image(&[1, 2, 3, 4, 5, 1, 1, 1, 1], 3, image) else {
+                panic!("fifteen image-expanded rows must not fit a fourteen-row context");
+            };
+            assert!(
+                format!("{error:#}").contains("15 physical decoder rows"),
+                "{error:#}"
+            );
+            assert_eq!(session.cursor(), MropeCursor::default());
+
+            let first = session.prefill_image(&prefix, 3, image).unwrap();
+            assert_eq!(first.image_feature_rows, 6);
+            assert_eq!(first.logits.shape, [1, 1, fixture.vocab]);
+            assert_eq!(
+                (first.cursor.kv_rows(), first.cursor.next_rotary_position()),
+                (11, 8)
+            );
+            let Err(error) = session.append_text(&[1, 2, 3, 4]) else {
+                panic!("the compressed rotary cursor must not be used to admit KV rows");
+            };
+            assert!(
+                format!("{error:#}").contains("physical context"),
+                "{error:#}"
+            );
+            let Err(error) = session.append_text(&[6, 1, 2]) else {
+                panic!("fourteen replacement rows fit the context but overlap eleven live rows");
+            };
+            let error = error.to_string();
+            assert!(error.contains("requests 4800 bytes"), "{error}");
+            assert!(error.contains("11 committed and 14 replacement"), "{error}");
+            assert!(error.contains("4608-byte Host KV limit"), "{error}");
+            for id in [3, 4, 7] {
+                let Err(error) = session.append_text(&[6, id]) else {
+                    panic!("text-only continuation must reject the reserved image token {id}");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("reserved image token ID {id}")),
+                    "{error}"
+                );
+                assert_eq!(session.cursor(), first.cursor);
+            }
+            assert!(session.prefill_image(&prefix, 3, image).is_err());
+            assert_eq!(session.cursor(), first.cursor);
+            let next = session.append_text(&[6, 1]).unwrap();
+            assert_eq!(next.image_feature_rows, 0);
+            assert_eq!(
+                (next.cursor.kv_rows(), next.cursor.next_rotary_position()),
+                (13, 10)
+            );
+
+            let mut one_shot = WindowedImageSession::new(decoder, projector, options, cpu).unwrap();
+            let all = one_shot
+                .prefill_image(&[1, 2, 3, 4, 5, 6, 1], 3, image)
+                .unwrap();
+            assert_eq!(all.cursor, next.cursor);
+            assert_logits(&next.logits, &all.logits.to_vec_f32());
+        });
+    });
 }

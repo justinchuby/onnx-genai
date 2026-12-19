@@ -58,17 +58,17 @@ python = ["dep:pyo3"]
 # is the wheel-compatible path; GPU ONNX Runtime is provided at runtime by the
 # `onnxruntime-gpu` wheel (`nxrt-server[ort-cuda]`), and no CUDA code is
 # bundled, so this builds without a CUDA toolkit.
-ort-cuda = ["nxrt-server/ort-cuda"]
+ort-cuda = ["nxrt-engine/ort-cuda"]
 # Native decoder execution for models containing native-only operators.
 native-backend = ["nxrt-server/native-backend"]
 # Native CUDA path: our hand-written CUDA EP (`nxrt-ep-cuda`) and the
 # native backend that reaches it. A strict superset of `ort-cuda`. This is the
 # feature to use when measuring our own kernels.
-native-cuda = ["native-backend", "nxrt-server/native-cuda"]
-cuda-12060 = ["nxrt-server/cuda-12060"]
-cuda-12080 = ["nxrt-server/cuda-12080"]
-cuda-12090 = ["nxrt-server/cuda-12090"]
-cuda-13000 = ["nxrt-server/cuda-13000"]
+native-cuda = ["native-backend", "nxrt-engine/native-cuda"]
+cuda-12060 = ["nxrt-engine/cuda-12060"]
+cuda-12080 = ["nxrt-engine/cuda-12080"]
+cuda-12090 = ["nxrt-engine/cuda-12090"]
+cuda-13000 = ["nxrt-engine/cuda-13000"]
 
 [dependencies]
 onnx-torch-importer = { workspace = true, optional = true }

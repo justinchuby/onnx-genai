@@ -1,5 +1,5 @@
 use anyhow::{Context, ensure};
-use std::num::NonZeroUsize;
+use std::{borrow::Cow, num::NonZeroUsize};
 
 use super::{
     Interpolation, MAX_IMAGE_PIXELS, Normalization,
@@ -11,13 +11,32 @@ use super::{
 /// One encoded image and its aligned, no-padding resize. The bytes cannot be
 /// replaced after planning; callers can admit the grid before decoding pixels.
 pub struct PlannedEncodedImage<'a> {
-    bytes: &'a [u8],
+    bytes: Cow<'a, [u8]>,
     grid: ImageGridPlan,
 }
 
 impl<'a> PlannedEncodedImage<'a> {
     pub fn for_pixel_area_resize(
         bytes: &'a [u8],
+        max_encoded_bytes: NonZeroUsize,
+        patch_size: usize,
+        merge_size: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> anyhow::Result<Self> {
+        Self::for_pixel_area_resize_with_bytes(
+            Cow::Borrowed(bytes),
+            max_encoded_bytes,
+            patch_size,
+            merge_size,
+            min_pixels,
+            max_pixels,
+        )
+    }
+
+    /// Plan owned or borrowed bytes without copying them.
+    pub fn for_pixel_area_resize_with_bytes(
+        bytes: Cow<'a, [u8]>,
         max_encoded_bytes: NonZeroUsize,
         patch_size: usize,
         merge_size: usize,
@@ -34,7 +53,7 @@ impl<'a> PlannedEncodedImage<'a> {
             min_pixels > 0 && min_pixels <= max_pixels && max_pixels <= MAX_IMAGE_PIXELS,
             "planned image pixel area {min_pixels}..={max_pixels} must be nonempty and within 1..={MAX_IMAGE_PIXELS}; use a supported pixel range",
         );
-        let source = ImageDecodeBudget::new().dimensions(bytes)?;
+        let source = ImageDecodeBudget::new().dimensions(&bytes)?;
         let grid = ImageGridPlan::for_pixel_area_resize(
             source, patch_size, merge_size, min_pixels, max_pixels,
         )?;
@@ -64,7 +83,7 @@ impl<'a> PlannedEncodedImage<'a> {
             }
         };
         let (width, height) = self.grid.pixel_dimensions();
-        let decoded = ImageDecodeBudget::new().decode(self.bytes, 0)?;
+        let decoded = ImageDecodeBudget::new().decode(&self.bytes, 0)?;
         let resized = resize_rgb(&decoded.to_rgb8(), width, height, interpolation)?;
         let (width, height) = (width as usize, height as usize);
         let pixels = normalize_tile(&resized, width, height, &operations)?;

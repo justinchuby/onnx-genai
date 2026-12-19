@@ -273,6 +273,7 @@ ORT_BACKED = frozenset(
         "nxrt-ort",
         "nxrt-ort-sys",
         "nxrt-server",
+        "nxrt-serving",
     }
 )
 
@@ -501,6 +502,7 @@ def linted_packages() -> set[str]:
 GENAI_LAYER_PACKAGES = frozenset(
     {
         "nxrt",
+        "nxrt-apple-placement",
         "nxrt-bench",
         "nxrt-cli",
         "nxrt-comfyui-config",
@@ -517,6 +519,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-runtime-config",
         "nxrt-scheduler",
         "nxrt-server",
+        "nxrt-serving",
         "nxrt-fancy-regex",
         "nxrt-llguidance",
         "nxrt-minijinja",
@@ -559,8 +562,17 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
             or (dep.startswith("nxrt-ep-") and dep.endswith("-plugin") and dep != "nxrt-ep-plugin")
         ):
             return True
-        if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
+        if package == "nxrt-serving" and dep in {"nxrt-server", "nxrt-cli", "nxrt-python", "nxrt"}:
             return True
+        if package in {"nxrt-server", "nxrt-serving"}:
+            if section == "features":
+                return "cuda" in dep.lower()
+            if dep in {"nxrt-loader", "nxrt-cuda-memory", "nxrt-cuda-version-guard", "cudarc"}:
+                return True
+            if dep in CONCRETE_EP_PACKAGES or (
+                dep.startswith("nxrt-ep-") and dep.endswith("-plugin") and dep != "nxrt-ep-plugin"
+            ):
+                return True
         if package == "nxrt-model-io" and dep in {
             "nxrt-cuda-memory", "nxrt-cuda-version-guard", "cudarc"
         }:
@@ -587,11 +599,20 @@ def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, st
     edges: set[tuple[str, str, str]] = set()
     for package in metadata.get("packages", []):
         name = package.get("name", "")
+        if name in {"nxrt-server", "nxrt-serving"}:
+            for feature, forwards in package.get("features", {}).items():
+                for entry in (feature, *forwards):
+                    if violates_layer_boundary(name, "features", entry):
+                        edges.add((name, "features", entry))
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
             section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
             if violates_layer_boundary(name, section, dep_name):
                 edges.add((name, section, dep_name))
+            if name in {"nxrt-server", "nxrt-serving"} and section != "dev-dependencies":
+                for feature in dep.get("features", []):
+                    if violates_layer_boundary(name, "features", feature):
+                        edges.add((name, "features", f"{dep_name}/{feature}"))
     return edges
 
 
@@ -687,7 +708,7 @@ def verify(
         for pkg, section, dep in sorted(disallowed_edges):
             fixture_hint = (
                 "; use dev-dependencies for independent test fixtures"
-                if not violates_layer_boundary(pkg, "dev-dependencies", dep)
+                if section != "features" and not violates_layer_boundary(pkg, "dev-dependencies", dep)
                 else ""
             )
             print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
@@ -3271,6 +3292,13 @@ def _self_test_arms() -> tuple[int, int]:
             ["nxrt-ep-qnn", "nxrt-session"],
         ),
         (
+            "verify rejects a runtime dependency on the Apple placement client",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-apple-placement")},
+            1,
+            ["nxrt-session", "nxrt-apple-placement"],
+        ),
+        (
             "verify rejects a runtime dependency on the Python product surface",
             verify,
             {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-python")},
@@ -3340,6 +3368,41 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-cuda-memory")},
             1,
             ["nxrt-server", "nxrt-cuda-memory"],
+        ),
+        (
+            "verify rejects HTTP forwarding a provider build selector",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-server", "features", "nxrt-engine/native-cuda")},
+            1,
+            ["nxrt-server", "nxrt-engine/native-cuda"],
+        ),
+        (
+            "verify rejects direct serving access to a concrete provider",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-serving", "dependencies", "nxrt-ep-cuda")},
+            1,
+            ["nxrt-serving", "nxrt-ep-cuda"],
+        ),
+        (
+            "verify rejects serving reaching up to HTTP",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-serving", "dependencies", "nxrt-server")},
+            1,
+            ["nxrt-serving", "nxrt-server"],
+        ),
+        (
+            "verify rejects direct serving access to the loader",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-serving", "dependencies", "nxrt-loader")},
+            1,
+            ["nxrt-serving", "nxrt-loader"],
+        ),
+        (
+            "verify rejects general runtime depending on serving",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-serving")},
+            1,
+            ["nxrt-session", "nxrt-serving"],
         ),
         (
             "verify rejects CUDA runtime discovery in Model I/O",

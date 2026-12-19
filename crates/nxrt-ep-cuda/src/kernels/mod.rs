@@ -881,6 +881,13 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
             runtime: runtime.clone(),
         }),
     );
+    reg.register_native_only(
+        OpKey::new("SkipSimplifiedLayerNormalization", crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(normalization::SkipSimplifiedLayerNormFactory {
+            runtime: runtime.clone(),
+        }),
+    );
     for (name, op) in [
         ("BiasGelu", fused_gelu::FusedGeluOp::Bias),
         ("FastGelu", fused_gelu::FusedGeluOp::Fast),

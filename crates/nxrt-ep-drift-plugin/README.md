@@ -39,6 +39,11 @@ its packed bank and routes fit the GPU layout, and the backend supports
 host-visible buffers and thread transfer. A larger source graph does not
 become a whole-graph candidate just because it contains this pair.
 
+On backends with subgroup support, Drift can fold a private trailing-axis
+`Transpose` on the right operand of FP32 `MatMul` into its internal
+`pkg.nxrt._private.drift::FusedMatMul`. It leaves shared transposes and packed
+projection candidates intact; direct `com.microsoft::FusedMatMul` ingress is unchanged.
+
 Standard ONNX `Add` accepts FP16 and BF16 operands with matching dtypes
 and checked broadcasting. Arithmetic is performed in FP32, then rounded to
 the original dtype at each `Add` output in both partition and per-node
@@ -74,6 +79,22 @@ large batches or select a different EP for larger matrices. Drift declines
 shapes whose known dimensions exceed that limit for every nonempty feed.
 A nonfinite GPU result does not establish that the exact inverse overflows.
 Any failure leaves the entire output unchanged.
+
+### Single-query attention and mapped inputs on Metal
+
+For eligible single-query attention with more than 256 keys, Drift
+partitions unpacked FP32 KV across 16 workgroups per query head. The
+merge combines their partial results, so changing split boundaries can
+change floating-point rounding. Packed caches keep their capacity-based
+split counts to limit rounding drift through later cache writes.
+
+Rebuild both the Rust plugin and the native Metal backend when testing
+this path. On unified memory, even a small read-only input can borrow an
+existing mapping if its physical layout matches and the graph cannot
+overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
+`mapped_fallback_bytes` after warmup. This counts mapped inputs copied
+on the host. The `in_copies` and `out_copies` counters alone cannot
+establish that all weights stayed mapped.
 
 ### Packed SwiGLU on Metal
 

@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-18
 ---
 
 # Inference Request Lifecycle
@@ -64,8 +64,9 @@ sequenceDiagram
 - `nxrt` Rust facade;
 - Python 与 C 绑定。
 
-它们把用户输入规范化为面向 engine 的请求。server 路由还负责处理 chat template、
-工具 schema、响应格式、SSE、持久化会话 ID,以及多模态请求解析。
+这些入口把用户输入转换成统一的引擎请求。HTTP 服务负责协议字段、响应格式和会话
+标识；聊天模板和分词由模型资产提供，引擎根据模型声明应用模板、组织工具约束，
+再推进生成。这样，HTTP 与本地调用可以使用同一份模型配置。
 
 ## 2. 元数据与预处理
 
@@ -141,10 +142,9 @@ Speculative decoding 会插入一个 proposer 与一个 target 验证步骤。�
 
 ## 7. 完成、事务裁决与保留
 
-每一轮生成都遵循统一的事务生命周期契约：外层 ORT/Native 解码与 prefill 路径由
-`resolve_turn` / `resolve_turn_without_publication` 裁决，workflow 解释器与显式 Native
-streaming 路径则分别按事务和提交片直接执行同等提交/中止语义。这确保提交前的取消或
-执行失败尽量恢复到准入基线，而提交后的投递错误不会倒灌回滚已提交的 KV 状态；详见
+一轮生成可能推进模型状态，也可能在中途取消。提交之前，尚未接受的计算可以中止；
+已提交的状态则能延续到下一次调用。比如，客户端在某段输出提交后断开，已经提交的
+KV 状态不会因为回复投递失败而被撤销。流式输出和整轮返回的提交时机见
 [[architecture/Turn Transaction Lifecycle]]。
 
 finish reason 可能是 EOS、stop sequence、长度/上下文限制、取消或错误。完成之后,

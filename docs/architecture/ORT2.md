@@ -1,16 +1,14 @@
-# nxrt — Runtime Design Document
+# nxrt runtime design notebook
 
-> A Rust-based ONNX runtime built into onnx-genai. First-class plugin EP compatibility,
-> strided layout, global-optimal device placement, async data transfer, and exceptional
-> debugging — while reusing existing kernels wherever possible.
+This notebook preserves the original runtime design and later proposals for
+graph IR, execution, memory, and plugin integration. Its sketches and roadmaps
+record design goals at the time they were written. For example, references to
+oneDNN describe the original design; the backend was removed.
 
-**Scope:** This document covers the runtime layer (graph IR, execution, memory, EP integration).
-The GenAI layer (KV cache, batching, speculative decoding, serving) is covered in [DESIGN.md](DESIGN.md).
-
-> **Implementation update (2026-07-19):** References below to oneDNN describe
-> the original design only. The oneDNN backend, feature, CMake/bindgen build,
-> and submodule were removed. The CPU EP now uses built-in `SimdX86` on
-> supported x86 hosts and Generic as the portable fallback.
+Start with [nxrt inference architecture](DESIGN.md) for the end-to-end stack,
+[crate boundaries](CRATE_BOUNDARIES.md) for current ownership, and
+[build features](../build-features.md) for supported build paths. The
+[documentation index](../README.md) lists more focused contracts and validation.
 
 ---
 

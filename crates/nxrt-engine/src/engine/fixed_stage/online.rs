@@ -4,6 +4,7 @@ use crate::native_decode::{
     HostPlacement, HostPlacementRun,
     split_prefill::{Calibration, Output},
 };
+use nxrt_scheduler::fleet::PrefillRoutes;
 use std::{
     num::NonZeroUsize,
     sync::{
@@ -23,9 +24,28 @@ pub struct FixedPipeline {
     /// Keep single-row steps on the original decoder with the same fixed KV.
     pub prefill_only: bool,
     group: Option<Arc<Group>>,
+    routes: PrefillRoutes<FixedPipeline>,
 }
 
 impl FixedPipeline {
+    /// Assign calibrated prefill lengths to one alternate partition.
+    /// All partitions borrow the same caller-owned KV and append journal.
+    pub fn add_prefill_route(
+        &mut self,
+        rows: &[NonZeroUsize],
+        cut: NonZeroUsize,
+        placement: Arc<dyn HostPlacement>,
+    ) -> Result<()> {
+        ensure!(
+            self.prefill_only && !self.calibrate,
+            "cannot add prefill route at cut {cut}. Use a fixed prefill-only pipeline without online calibration"
+        );
+        let mut route = Self::new(cut, placement, false);
+        route.prefill_only = true;
+        self.routes.insert(rows, route)?;
+        Ok(())
+    }
+
     pub fn new(cut: NonZeroUsize, placement: Arc<dyn HostPlacement>, calibrate: bool) -> Self {
         Self {
             cut,
@@ -33,6 +53,7 @@ impl FixedPipeline {
             calibrate,
             prefill_only: false,
             group: None,
+            routes: PrefillRoutes::default(),
         }
     }
 }
@@ -51,6 +72,7 @@ impl std::fmt::Debug for Group {
 }
 
 pub(crate) struct OnlinePipeline {
+    routes: PrefillRoutes<Box<OnlinePipeline>>,
     prefix: FixedPipelineStage,
     suffix: FixedPipelineStage,
     placement: Box<dyn HostPlacementRun>,
@@ -97,6 +119,13 @@ impl PreparedModel {
         )?;
         let placement = placement.context("missing pipeline placement")?;
         placement.commit(prefix.session.graph(), &scope)?;
+        let routes = policy.routes.try_map(|branch| {
+            ensure!(
+                policy.prefill_only && !policy.calibrate,
+                "prefill policy changed after configuration. Restore the calibrated prefill routes"
+            );
+            self.online_pipeline(branch, device.clone(), resources.clone(), scope.clone())
+        })?;
         let suffix = self.open_fixed_stage(cut, Some(device), Ok, Some((resources, scope)))?;
         ensure!(
             prefix.session.device_id() == suffix.session.device_id(),
@@ -109,6 +138,7 @@ impl PreparedModel {
             "loaded fixed layer pipeline"
         );
         Ok(Box::new(OnlinePipeline {
+            routes,
             prefix,
             suffix,
             placement,
@@ -150,6 +180,7 @@ impl OnlinePipeline {
             calibrate: self.calibrate,
             prefill_only: self.prefill_only,
             group: Some(self.group.clone()),
+            routes: self.routes.map(|branch| branch.sibling()),
         }
     }
 
@@ -178,6 +209,12 @@ impl OnlinePipeline {
         outputs: &[nxrt_session::IoMeta],
         scratch: &mut [(usize, String, DataType, Vec<usize>, B)],
     ) -> Result<nxrt_session::DeviceBindingOutputs> {
+        if let Some(branch) = self.routes.get_mut(rows) {
+            tracing::debug!(rows, cut = branch.prefix.cut, "selected prefill route");
+            let result = branch.run(rows, inputs, states, outputs, scratch)?;
+            branch.counts[1] += 1;
+            return Ok(result);
+        }
         let slot = &mut self.buffers[usize::from(rows > 1)];
         if slot.as_ref().is_none_or(|r| r.shape[1] != rows) {
             *slot = None;

@@ -12,123 +12,59 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-18
 ---
 
 # Plugin Execution Providers
 
 > [!summary] 回答的问题
-> execution provider 如何跨越动态库边界,而不至于混淆进程内 Rust trait 与动态库 C ABI?
+> nxrt 和 ONNX Runtime 如何加载执行插件？接手一段图以后，插件怎样运行它？
 
-本仓库支持两个相关的表面:
+原生 nxrt 在进程内通过 Rust 的 EP 接口调用执行提供方。插件则是独立的动态库，
+宿主通过稳定的 C ABI 查询设备、交付图分区并调用已编译的内核。
 
 | 表面 | 用途 |
 |---|---|
 | Rust `ExecutionProvider` trait | 进程内的原生 nxrt EP 契约 |
 | ORT plugin-EP C ABI + 版本化 `nxrt_ep_query_extensions_v1` 扩展 | 导出/加载树外(out-of-tree)与第一方动态库 EP，同时兼容标准 ORT plugin 协议与 nxrt 原生扩展能力 |
 
-它们应当表达相容的能力,但并不是同一个 ABI。
+## 宿主决定放置，插件执行接手的图
 
-## 为什么需要一个 C ABI
+以 ONNX Runtime 把一个 `Loop` 交给 nxrt 的 CPU 插件为例：宿主先询问插件能否
+执行循环，再决定是否把它放到这个插件上。CPU 插件接手后，用 `nxrt-executor`
+执行循环体，并继续用原来的 CPU 执行方。它可以复用张量绑定和控制流逻辑，无需
+在内部再建一个 nxrt Session 来挑选设备。
 
-Rust 的 trait-object 布局与 `Arc` 所有权都不是稳定的动态库契约。一个 plugin 边界
-需要:
+原生 nxrt Session 加载插件时，也由外层 Session 决定放置。插件如果在认领阶段不
+支持一段图，外层可以按配置交给其他 EP，或者报告这段图无法放置。对于插件已经接手的
+`Loop` 等控制流，编译或执行错误会直接返回。Drift 也复用同一执行器处理需要 Host 执行的子图。
 
-- `#[repr(C)]` 的 value/vtable 布局;
-- 显式的版本与大小协商;
-- 每个指针都有清晰的所有权;
-- panic 的隔离;
-- allocator/module 安全的状态传递;
-- 显式的可选回调。
+**放置和编译方式是两回事。** 一个已经放在 Drift 上的分区，可以用单个设备图执行，也
+可以用 Drift 自己的普通内核执行。如果可选的整分区编译无法完成，Drift 默认继续使用
+普通内核。这不等于宿主把分区转交给另一个 EP。严格编译设置见 [[execution/Drift Execution Provider]]。
 
-host 在验证之后,把这个 ABI 包装为安全的 Rust 类型。
+## 动态库怎样协商能力
 
-## 单一事实来源
+标准 ORT 入口负责建立和释放插件工厂。在此之上，`nxrt_ep_query_extensions_v1`
+让宿主发现插件支持的可选能力，例如按设备配置工厂、共享张量、查询显存状态或捕获
+设备图。宿主与插件协商各自都理解的表前缀，再使用插件声明并实现的回调。一个插件
+在原生环境能执行某个算子，也需要在当前 ABI 入口拿到足够的形状、类型和权重信息，
+才能认领它。
 
-> [!important] 消费方依赖于 ABI crate
-> host 与 plugin 必须导入同一份契约定义。重新声明一份私有副本可能照样编译成功,
-> 而符号名、布局或所有权规则却互相不一致。
+张量和句柄遵循各自的所有权约定：借用的回调指针只在回调期间有效；持久对象通过其
+提供的释放接口销毁。插件库会保留到仍在使用它的内核、资源与回调完成为止。
 
-host 与第一方 plugin 共享 `nxrt-ep-api::abi::extensions`（及 C 头文件
-`crates/nxrt-ep-api/include/nxrt_ep_extensions.h`）定义的 `NxrtEpExtensionsV1`
-扩展发现表，叠加在标准 ORT Plugin EP C ABI（`CreateEpFactories` / `ReleaseEpFactory`）之上。
+## 按部署方式选择
 
-## 版本化扩展表（`nxrt_ep_query_extensions_v1`）
-
-为了避免为每个后端维护平行的私有线协议，所有第一方动态插件（CPU、CUDA、Drift）
-均在标准 ORT 入口之上提供可选的 `nxrt_ep_query_extensions_v1` 作为权威扩展发现机制
-（部分插件同时保留单独导出的 C 符号如 `nxrt_ep_configure_v1`、
-`nxrt_ep_create_configured_factory_v1` 以兼容直接加载路径）：
-
-- **前缀兼容协商**：调用方在 `struct_size` 写入自身缓冲区字节数，插件侧
-  `respond_extensions_v1` 通过 `negotiated_v1_size` 向下对齐到最大的完整回调槽位边界，
-  并用 `allowed_v1_capabilities_for_size` 屏蔽掉超出协商前缀的能力位后再拷贝。这样新旧
-  host 与 plugin 混配时绝不会发生半个指针的越界拷贝。
-- **按能力位声明（fail-closed）**：宿主侧 `validate_extensions_table` 逐位校验——
-  声明了能力位但对应函数指针为空，或声明了 host 不认识的能力位，都会在握手期直接拒绝
-  加载；未声明能力位对应的回调指针会在宿主解析为 `None`，防止隐式调用。
-- **典型能力位**：
-  - `CAP_CONFIGURE_V1` / `CAP_CREATE_CONFIGURED_FACTORY_V1`：预配置与单次原子配置构造
-    （后者把 `cuda.device_ordinal` 与 `cuda.offload.*` 隔离到按 factory 不可变配置，而
-    `cuda.wheel_search_paths` 仍按插件镜像一次性安装）。
-  - `CAP_DEVICE_PROBE_V1` / `CAP_OFFLOAD_TELEMETRY_V1`：无 factory 构造的设备可用性
-    探测，以及权重 offload、paging 与驻留热集遥测。
-  - `CAP_DEVICE_ARGMAX_V1` / `CAP_DEVICE_GRAPH_V1` / `CAP_DEVICE_RUNTIME_V1`：
-    设备端 argmax、受管 CUDA Graph 捕获/回放，以及按 factory 追踪的设备内存分配、
-    H2D/D2H/D2D 拷贝与流同步（另含 `CAP_GOVERNED_FACTORY_V1`、
-    `CAP_CUDA_LEGACY_STREAM_FENCE_V1`、`CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1`）。
-
-关于 CUDA 动态插件的发现、按 factory 生命周期、图引脚延迟释放与宿主绑定隔离，
-详见专题 [[execution/Dynamic CUDA Plugin Architecture]]。
-
-## ORT plugin 导出
-
-ORT 加载一组众所周知的导出符号,包括 `CreateEpFactories` 和 `ReleaseEpFactory`,
-随后通过 C vtable 与 factory、device、allocator、transfer、claim 和 compute 交互。
-
-关键规则:
-
-- 从真实的 header/运行时行为解析名称,而不是靠 typedef 猜测;
-- 协商 ORT API 版本;
-- 为每个 `extern "C"` 回调设置针对 panic 的栅栏;
-- 让 ORT 拥有的/回调帧内的指针保持在其文档规定的生命周期内;
-- 对不支持的 transfer/capability 方向 fail closed;
-- 保持 Rust-trait 与 C-ABI 的 claim 一致。
-
-## 所有权教训
-
-1. **唯一有文档记载的 owner。** 若 ORT 保留了某个指针,即便注册调用已返回,立即
-   释放它也是一次 use-after-free。
-2. **回调生命周期是一条硬边界。** kernel-context 指针不能被存留到 compute 之后。
-3. **不跨模块的堆所有权。** 在某个 CRT/模块中分配的数据不应由另一个来释放。使用
-   内联/固定的状态值,或同模块的 release 回调,可以避免这一点。
-4. **卸载是一个生命周期事件。** 只要仍有 handle、回调、kernel、分配或延迟释放引用
-   着某模块的代码,该模块就不能卸载。
-
-## Trait/ABI 一致性
-
-C ABI 掌握的信息可能少于原生 trait,尤其是在形状推断方面。一个 plugin 通过 C
-声明的能力,不得超过它能安全编译的范围:
-
-```text
-C claims = native trait claims ∩ nodes resolvable through the ABI
-```
-
-parity 测试应同时覆盖肯定的情形与刻意拒绝(decline)的情形。
-
-## 外部 provider
-
-CPU 和 CUDA 有原生的树内(in-tree)实现。产品配置暴露的其他 provider 名称——例如
-WebGPU、CoreML、QNN 或 OpenVINO——在没有对应代码存在时,不得被描述为原生的树内
-实现。它们一般通过 ONNX Runtime 或 plugin 路径抵达,并继承那些路径的
-host/版本/平台约束。
+工作区有 CPU、CUDA 和 Linux AMD GPU 的动态插件，也有提供多种设备后端的 Drift
+插件。QNN 在工作区有原生 EP；ONNX Runtime 的 QNN provider 是另一条集成路径。
+部署时以所用宿主、插件版本和设备的实际支持为准。
 
 ## 正式来源
 
 - [`EP_PLUGIN_ABI.md`](../../docs/architecture/EP_PLUGIN_ABI.md)
 - [`EP_PLUGIN_EXPORT_ABI_TRUTH.md`](../../docs/ep-plugin/EP_PLUGIN_EXPORT_ABI_TRUTH.md)
-- [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/src/lib.rs)
-- [`nxrt-ep-api::abi::extensions`](../../crates/nxrt-ep-api/src/abi/extensions.rs)
+- [控制流子图如何交给 EP 执行](../../docs/architecture/EP_CONTROL_FLOW.md)
 
 ## 相关笔记
 

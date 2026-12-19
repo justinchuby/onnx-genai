@@ -14,7 +14,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-18
 ---
 
 # Speculative Decoding and MTP
@@ -103,10 +103,10 @@ flowchart LR
 
 ## 四、两类代表性 Native GGUF 侧车的工作机制
 
-### 1. Qwen4 Native MTP（`native_speculative/qwen4_mtp.rs`）
+### 1. 原生 GGUF MTP 侧车
 
-`Qwen4MtpRunner` 将独立的 1 层非循环 QSA + MoE 侧车 GGUF（如 `mtp-Qwen4-*-Q8_0.gguf`）
-加载到与主干相同的 `NativeDecodeDevice` 上，执行精确的隐藏态对齐协议：
+GGUF MTP 将配套侧车加载到与主干相同的执行设备。它在主干给出的隐藏状态上提出候选，
+由主干验证。以 Qwen4 侧车为例，关键步骤是让草稿使用已提交位置的正确隐藏状态：
 
 - **Prefill**：按 `(prompt, [0, H_0, ..., H_{n-2}])` 喂入位置 `0..n-1` 并保留 `pending_h = H_{n-1}`。
 - **Draft（Step 0 合并刷新 + `k - 1` 步单步续推）**：在草稿 **step 0** 中，将上一轮
@@ -119,7 +119,7 @@ flowchart LR
   step 0 补刷队列；稠密固定 QSA 直接原地回退 MTP KV 到 `base_pos + 1`，而稀疏带循环状态
   路径则通过恢复前述 `RecurrentStateSnapshot` 回退而非仅做原地 KV 截断。
 
-### 2. DFlash2 并行块扩散与协同 DMTP（`native_speculative/dflash2.rs`）
+### 2. DFlash2 并行块扩散与协同 DMTP
 
 `DFlash2Runner` 从侧车 GGUF 编译两个无状态 `InferenceSession`，在侧车未自带对应权重时可
 零拷贝共享主干的 `token_embd.weight` 与 `output.weight`（也可使用侧车自有权重）：
@@ -174,14 +174,9 @@ flowchart LR
 
 ## 正式来源
 
-- [`config/speculative.rs`](../../crates/nxrt-engine/src/config/speculative.rs)
-- [`speculative/mod.rs`](../../crates/nxrt-engine/src/speculative/mod.rs)
-- [`speculative/pool.rs`](../../crates/nxrt-engine/src/speculative/pool.rs)
-- [`native_speculative.rs`](../../crates/nxrt-engine/src/native_speculative.rs)
-- [`native_speculative/dynamic_k.rs`](../../crates/nxrt-engine/src/native_speculative/dynamic_k.rs)
-- [`native_speculative/qwen4_mtp.rs`](../../crates/nxrt-engine/src/native_speculative/qwen4_mtp.rs)
-- [`native_speculative/dflash2.rs`](../../crates/nxrt-engine/src/native_speculative/dflash2.rs)
-- [`routes/speculative.rs`](../../crates/nxrt-server/src/routes/speculative.rs)
+- [模型包的推测解码配置](../../docs/genai/AUTHORING_GUIDE.md#5-speculative-decoding)
+- [裸 GGUF 的直接加载与 MTP 示例](../../docs/BARE_GGUF_IMPORT.md)
+- [原生会话的状态管理](../../docs/NATIVE_SESSION_STATE.md)
 
 ## 相关笔记
 

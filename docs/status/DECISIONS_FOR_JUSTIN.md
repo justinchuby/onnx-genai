@@ -175,6 +175,10 @@ No kernel work should begin until the proposed v1 ABI is signed off.
 
 ## Kimi K3 — 5 deferred decisions
 
+> **July 2026 record.** These decisions describe the original pre-release
+> assessment. See [Mobius architecture coverage](../genai/MOBIUS_ARCHITECTURE_COVERAGE.md)
+> for subsequent GGUF import and fixture coverage.
+
 Weights and the detailed report are not public until the announced release
 boundary. These decisions remain listed for post-release intake, but no
 K3-specific implementation or provisional ABI should start before then.
@@ -187,7 +191,7 @@ K3-specific implementation or provisional ABI should start before then.
 - **Recommended default:** defer K3-specific implementation until official
   artifacts arrive. Continue only model-agnostic infrastructure that is
   independently justified; do not introduce a provisional K3 operator ABI.
-- **Pointer:** [`KIMI_K_READINESS.md` decision 1](../models/KIMI_K_READINESS.md#L183-L186)
+- **Pointer:** [archived K3 decisions](../archive/model-readiness/KIMI_K_READINESS.md#deferred-decisions-for-justin)
 
 ### K3-D2 — Quantization policy
 - **Why blocked:** exact Moonshot MXFP4/MXFP8 packing and activation semantics
@@ -198,7 +202,6 @@ K3-specific implementation or provisional ABI should start before then.
 - **Recommended default:** defer the K3 quantization decision until official
   packing and activation semantics are available. Do not label an existing
   generic `mxfp4` decoder as K3/Moonshot compatible.
-- **Pointer:** [`KIMI_K_READINESS.md` decision 2](../models/KIMI_K_READINESS.md#L187-L191)
 
 ### K3-D3 — First deployment target
 - **Why blocked:** full K3 serving needs 64+-accelerator-class expert
@@ -209,7 +212,6 @@ K3-specific implementation or provisional ABI should start before then.
 - **Recommended default:** defer the K3-specific deployment target until
   official artifacts establish the runnable layout and resource profile.
   Model-agnostic expert-parallel infrastructure may proceed independently.
-- **Pointer:** [`KIMI_K_READINESS.md` decision 3](../models/KIMI_K_READINESS.md#L192-L196)
 
 ### K3-D4 — KDA/MLA semantic boundaries
 - **Why blocked:** reusing CSA as the operator would freeze incorrect state
@@ -220,8 +222,7 @@ K3-specific implementation or provisional ABI should start before then.
 - **Recommended default:** preserve the architectural guardrail that KDA, MLA,
   and CSA are distinct semantic state kinds, but defer K3-specific KDA/MLA
   operator ABI and implementation until official artifacts arrive.
-- **Pointer:** [`KIMI_K_READINESS.md` decision 4](../models/KIMI_K_READINESS.md#L197-L199),
-  [team decision](../../.squad/decisions.md#L522-L525)
+- **Pointer:** [team decision](../../.squad/decisions.md#L522-L525)
 
 ### K3-D5 — K3 MTP scope
 - **Why blocked:** no public K3 artifact verifies an MTP/speculative head.
@@ -231,7 +232,6 @@ K3-specific implementation or provisional ABI should start before then.
   without evidence.
 - **Recommended default:** defer all K3-specific MTP work until official
   artifacts verify a draft head or sidecar.
-- **Pointer:** [`KIMI_K_READINESS.md` decision 5](../models/KIMI_K_READINESS.md#L200-L201)
 
 ## IndexShare selected-token attention — 4 decisions
 
@@ -344,7 +344,7 @@ foundational choices.
   official artifacts arrive. Model-agnostic latent-state infrastructure may
   proceed only when justified by a released model contract; do not freeze an
   MLA ABI from K3 announcements.
-- **Pointer:** [`KIMI_K_READINESS.md` native MLA gap](../models/KIMI_K_READINESS.md#L136-L142)
+- **Pointer:** [archived MLA gap](../archive/model-readiness/KIMI_K_READINESS.md#p0--add-native-gated-mla-latent-cache-execution--genuinely-new)
 
 ## Mobius exports — 2 decisions
 

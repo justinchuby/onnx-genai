@@ -1762,7 +1762,7 @@ async fn native_prompt_batches_preserve_indices_for_buffered_and_streamed_result
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
     let mut state = tiny_state();
-    state.config.max_completion_prompts = std::num::NonZeroUsize::new(1).unwrap();
+    state.runtime.config.max_completion_prompts = std::num::NonZeroUsize::new(1).unwrap();
     let response = request(
         app(state),
         "/completion",
@@ -1954,7 +1954,7 @@ async fn legacy_completion_batches_preserve_indices_token_inputs_and_total_usage
 #[tokio::test]
 async fn legacy_completion_batch_failures_are_rejected_before_stream_headers() {
     let mut state = tiny_state();
-    state.config.max_completion_prompts = std::num::NonZeroUsize::new(2).unwrap();
+    state.runtime.config.max_completion_prompts = std::num::NonZeroUsize::new(2).unwrap();
     let router = app(state);
     for prompt in [
         json!([]),

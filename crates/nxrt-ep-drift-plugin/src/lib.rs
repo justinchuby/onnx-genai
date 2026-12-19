@@ -1100,9 +1100,7 @@ impl ExecutionProvider for DriftProvider {
         }
         if self.backend.builder_api.supports_subgroup() {
             passes.push(Box::new(region::HalfConvFusion));
-            passes.push(Box::new(
-                nxrt_optimizer::transpose_matmul::TransposeMatMulFusion,
-            ));
+            passes.push(Box::new(drift::transpose_matmul::Fuse));
         }
         passes.push(Box::new(region::FuseRegions));
         passes.push(Box::new(elementwise::FuseSigmoidMul));
@@ -1123,6 +1121,7 @@ impl ExecutionProvider for DriftProvider {
                         graph.effective_opset(node).unwrap_or(0),
                     )
                     || causal_conv::claims_dilated(node, graph)
+                    || fused_matmul::claims_private(graph, node)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
                     || elementary_contrib::Spec::claim(
@@ -1246,6 +1245,9 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
+        }
+        if fused_matmul::is_private(request.node, opset) {
+            return fused_matmul::prepare(request.node, Arc::clone(&self.backend));
         }
         if fused_matmul::claims_onnx_matrix_product(request.graph, request.node) {
             return Ok(fused_matmul::prepare_onnx(Arc::clone(&self.backend)));

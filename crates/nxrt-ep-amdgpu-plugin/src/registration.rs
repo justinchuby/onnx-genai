@@ -99,6 +99,7 @@ unsafe fn create_factory(
             let factory = &mut *(*out).cast::<ExportedFactory>();
             factory.bound_hardware_vendor = Some(c"AMD");
             factory.device_initializer_ownership = factory::DeviceInitializerOwnership::Provider;
+            factory.device_initializer_rewrites = true;
         }
         *bound = Some(api.addr());
     }

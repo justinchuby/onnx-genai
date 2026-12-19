@@ -224,7 +224,11 @@ fn host_value_to_tensor(
 /// by [`device_tensor_to_value`]. Reaching the guard below therefore means a
 /// device tensor surfaced on a path that cannot own it (the CPU path), so it
 /// fails closed rather than reading device memory as host bytes.
-fn native_tensor_to_value(component: &str, port: &str, tensor: Tensor) -> anyhow::Result<Value> {
+pub(crate) fn native_tensor_to_value(
+    component: &str,
+    port: &str,
+    tensor: Tensor,
+) -> anyhow::Result<Value> {
     native_tensor_to_value_inner(component, port, tensor, None)
 }
 fn native_tensor_to_value_inner(

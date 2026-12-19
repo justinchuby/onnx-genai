@@ -1,0 +1,65 @@
+[package]
+name = "nxrt-serving"
+description = "Transport-independent model hosting, scheduling and generation for nxrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "llm", "inference", "server"]
+categories = ["science", "asynchronous"]
+
+[features]
+test-support = ["dep:axum", "dep:tokio-stream"]
+# Test-only provider-return/selection gate; no HTTP or CLI surface.
+workflow-test-support = ["nxrt-engine/workflow-test-support"]
+default = ["native-backend"]
+# Enables native decoder execution for models containing native-only operators.
+native-backend = ["nxrt-engine/native-backend"]
+
+[dependencies]
+nxrt-model-io = { workspace = true }
+cap-std = "4.0.3"
+nxrt-memory-api = { workspace = true }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
+nxrt-metadata = { workspace = true }
+nxrt-scheduler = { workspace = true }
+onnx-model-package = { workspace = true }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
+nxrt-preprocess = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_path_to_error = { workspace = true }
+serde_yaml = { workspace = true }
+regex = "1.12"
+tempfile = "3"
+tracing = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tokio-stream = { workspace = true, optional = true }
+getrandom = "0.3"
+base64 = "0.22"
+sha2 = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+image = { workspace = true, features = ["png", "jpeg"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio-stream.workspace = true
+futures-util = "0.3"
+axum = { workspace = true }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
+half = { workspace = true }
+nxrt-loader = { workspace = true }
+upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
+prost = { workspace = true }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
+nxrt-memory-governor = { workspace = true }
+tower = { workspace = true }
+
+[lints]
+workspace = true

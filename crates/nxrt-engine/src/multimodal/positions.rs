@@ -63,6 +63,15 @@ impl MropeCursor {
         spans: &[MropeSpan],
         max_kv_rows: NonZeroUsize,
     ) -> anyhow::Result<MropePositions> {
+        self.append_with_admission(spans, max_kv_rows, |_| Ok(()))
+    }
+
+    pub(super) fn append_with_admission(
+        self,
+        spans: &[MropeSpan],
+        max_kv_rows: NonZeroUsize,
+        admit: impl FnOnce(usize) -> anyhow::Result<()>,
+    ) -> anyhow::Result<MropePositions> {
         ensure!(
             !spans.is_empty(),
             "MRoPE position planning needs at least one nonempty decoder span"
@@ -92,6 +101,7 @@ impl MropeCursor {
                 next_rotary: cursor.next_rotary + steps,
             })
         })?;
+        admit(continuation.kv_rows)?;
         let rows = continuation.kv_rows - self.kv_rows;
         let shape = [AXES, 1, rows];
         let elements = rows.checked_mul(AXES).with_context(|| {
@@ -156,6 +166,42 @@ impl MropePositions {
     pub fn continuation(&self) -> MropeCursor {
         self.continuation
     }
+
+    /// Admit a complete cold prefill against the actual splice inventory and
+    /// the maximum text continuation that may execute after it. This accepts
+    /// only a planner-owned tape and continuation, not a caller's seed tensor.
+    pub(crate) fn admit_prefill(
+        &self,
+        lexical_rows: usize,
+        feature_rows: usize,
+        continuation_rows: usize,
+        context: NonZeroUsize,
+    ) -> anyhow::Result<()> {
+        let rows = lexical_rows
+            .checked_add(feature_rows)
+            .context("MRoPE text plus projected feature rows exceed addressable context; use less text or a smaller image")?;
+        ensure!(
+            self.shape[2] == rows && self.continuation.kv_rows == rows,
+            "MRoPE cold prefill splice has {rows} rows ({lexical_rows} text + {feature_rows} projected features), but the admitted tape and physical continuation have {} and {} rows; bind the matching complete image span",
+            self.shape[2],
+            self.continuation.kv_rows
+        );
+        let rotary = self.continuation.next_rotary_position();
+        ensure!(
+            i64::try_from(continuation_rows)
+                .ok()
+                .and_then(|count| rotary.checked_add(count))
+                .is_some(),
+            "MRoPE rotary continuation from {rotary} with {continuation_rows} text rows exceeds INT64; request fewer output tokens"
+        );
+        ensure!(
+            rows.checked_add(continuation_rows)
+                .is_some_and(|total| total <= context.get()),
+            "MRoPE prefill {rows} and continuation {continuation_rows} exceed the {}-row physical context; use less text or a smaller image",
+            context.get()
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +214,20 @@ mod tests {
 
     fn image(pixels: (u32, u32)) -> MropeSpan {
         MropeSpan::StillImage(ImageGridPlan::from_resized_dimensions(pixels, 14, 2).unwrap())
+    }
+
+    #[test]
+    fn row_admission_runs_before_position_tape_sizing() {
+        let rows = count(usize::MAX / 2);
+        let result =
+            MropeCursor::default().append_with_admission(&[MropeSpan::Text(rows)], rows, |total| {
+                assert_eq!(total, rows.get());
+                anyhow::bail!("KV budget rejects this otherwise in-context request");
+            });
+        let Err(error) = result else {
+            panic!("failed admission must not materialize the tape");
+        };
+        assert!(error.to_string().contains("KV budget"));
     }
 
     fn assert_reference(

@@ -20,13 +20,43 @@ use super::{
 
 const MAX_ELEMENTS: usize = (i32::MAX - 3) as usize;
 const MAX_BROADCAST_STAGING_BYTES: usize = 64 << 20;
+pub(super) const OP: &str = "FusedMatMul";
 
 fn failure(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift matrix product: {detail}"))
 }
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
-    node.domain() == "com.microsoft" && node.op_type == "FusedMatMul" && opset == 1
+    node.domain() == "com.microsoft" && node.op_type == OP && opset == 1
+}
+
+pub(super) fn is_private(node: &Node, opset: u64) -> bool {
+    opset == 1
+        && crate::drift::rewrite::is_drift_op(node, OP)
+        && node.attributes.len() == 1
+        && node.attr("transB").and_then(Attribute::as_int) == Some(1)
+}
+
+pub(super) fn claims_private(graph: &Graph, node: &Node) -> bool {
+    if !is_private(node, graph.effective_opset(node).unwrap_or(0)) {
+        return false;
+    }
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let (a, b, y) = (graph.value(*a), graph.value(*b), graph.value(*y));
+    let (Some(left), Some(right)) = (a.tensor_shape(), b.tensor_shape()) else {
+        return false;
+    };
+    let dtype = y.dtype();
+    dtype == DataType::Float32
+        && a.dtype() == dtype
+        && b.dtype() == dtype
+        && left.len() >= 2
+        && right.len() >= 2
+        && Spec::parse(node)
+            .and_then(|spec| admit_spec(&spec, [left, right], [dtype; 2]))
+            .is_ok()
 }
 
 struct Spec {

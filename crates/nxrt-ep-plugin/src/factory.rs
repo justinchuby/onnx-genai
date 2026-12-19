@@ -63,6 +63,9 @@ pub struct ExportedFactory {
     /// Opt in only when the factory's Device provider can own compiled
     /// initializer storage, with synchronous uploads and ordered release.
     pub device_initializer_ownership: DeviceInitializerOwnership,
+    /// Strict Device factories may opt into deterministic `closed_replacements`
+    /// from their custom passes. Enable only on the Native factory.
+    pub device_initializer_rewrites: bool,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
@@ -220,6 +223,7 @@ fn build_factory(
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
         device_initializer_ownership: DeviceInitializerOwnership::None,
+        device_initializer_rewrites: false,
         custom_op_domains: Vec::new(),
         custom_op_domain_releasers: Vec::new(),
     })
@@ -1118,6 +1122,7 @@ unsafe extern "C" fn factory_create_ep(
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
         exported_ep.device_initializer_ownership = exported.device_initializer_ownership;
+        exported_ep.device_initializer_rewrites = exported.device_initializer_rewrites;
         if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed
             && !session_options.is_null()
         {

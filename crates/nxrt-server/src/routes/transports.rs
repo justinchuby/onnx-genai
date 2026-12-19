@@ -39,9 +39,11 @@ pub(crate) async fn responses_tokens(
     super::completion_samples::reject_multiple(&body)?;
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = response_request(body, handle.output_constraint.as_ref())?;
+    #[cfg(feature = "native-backend")]
+    reject_windowed_chat_images(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
-        json!({"object":"response.input_tokens", "input_tokens":super::completions::count_model_input_tokens(&request, &handle, &state.config).await?}),
+        json!({"object":"response.input_tokens", "input_tokens":super::completions::count_model_input_tokens(&request, &handle, &state.runtime.config).await?}),
     ))
 }
 pub(crate) async fn messages_tokens(
@@ -52,9 +54,11 @@ pub(crate) async fn messages_tokens(
     body.entry("max_tokens").or_insert(json!(1));
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let request = anthropic_request(body, handle.output_constraint.as_ref())?;
+    #[cfg(feature = "native-backend")]
+    reject_windowed_chat_images(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
-        json!({"input_tokens": super::completions::count_model_input_tokens(&request, &handle, &state.config).await?}),
+        json!({"input_tokens": super::completions::count_model_input_tokens(&request, &handle, &state.runtime.config).await?}),
     ))
 }
 
@@ -579,6 +583,8 @@ async fn serve(
     handle: Arc<ModelHandle>,
     protocol: Protocol,
 ) -> Result<Response, ApiError> {
+    #[cfg(feature = "native-backend")]
+    reject_windowed_chat_images(&handle, &request)?;
     if matches!(protocol, Protocol::Responses) && request.logprobs {
         let transformed = responses_probability_projection_required(
             &request,
@@ -606,6 +612,25 @@ async fn serve(
     }
     Ok(stream_response(response, protocol, ping))
 }
+
+#[cfg(feature = "native-backend")]
+fn reject_windowed_chat_images(
+    handle: &ModelHandle,
+    request: &ChatCompletionRequest,
+) -> Result<(), ApiError> {
+    if handle
+        .prepared_model
+        .as_ref()
+        .is_some_and(|model| model.has_windowed_image_worker())
+        && !request.image_urls().is_empty()
+    {
+        return Err(ApiError::invalid_request(
+            "windowed CPU images are supported only by /v1/chat/completions and its input_tokens endpoint; send the image as a Chat Completions image_url part",
+        ));
+    }
+    Ok(())
+}
+
 fn response_full_logprobs(value: &Value) -> Result<Option<Vec<Value>>, String> {
     if value.is_null() {
         return Ok(None);
@@ -1367,10 +1392,9 @@ mod transport_tests {
             "shared Responses execution fixture",
         )
         .unwrap();
-        let options = super::super::completions::build_generate_options_with_tokenizer(
-            &request, &tokenizer, 1,
-        )
-        .unwrap();
+        let options =
+            nxrt_serving::prompt::build_generate_options_with_tokenizer(&request, &tokenizer, 1)
+                .unwrap();
         assert_eq!(options.logprob_source, nxrt_engine::LogprobSource::Model);
         assert_eq!(options.top_logprobs, Some(1));
         assert!(options.logit_bias.contains_key(&4));

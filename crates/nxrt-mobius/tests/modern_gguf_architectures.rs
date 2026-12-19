@@ -988,6 +988,107 @@ fn lfm2_mamba2_nemotron_h_moe_and_falcon_h1_hybrids_execute() {
     }
 }
 
+/// Gemma 4 Edge (E2B/E4B style): Per-Layer Embeddings, layers 0 (SWA) and 1
+/// (global) with their own KV, and layers 2..3 sharing it.
+fn gemma4_edge_gguf() -> Vec<u8> {
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD_SWA: usize = 8;
+    const HD_FULL: usize = 8;
+    const FF: usize = 16;
+    const PLE_DIM: usize = 8;
+    const LAYERS: usize = 4;
+    let mut g = GgufBuilder::new("gemma4", "gemma4-edge-ple-kvshare-test", 0);
+    g.u32("gemma4.block_count", LAYERS as u32);
+    g.u32("gemma4.embedding_length", D as u32);
+    g.u32("gemma4.context_length", 32);
+    g.u32("gemma4.vocab_size", V as u32);
+    g.u32("gemma4.feed_forward_length", FF as u32);
+    g.u32("gemma4.embedding_length_per_layer_input", PLE_DIM as u32);
+    g.u32("gemma4.attention.shared_kv_layers", 2);
+    g.u32("gemma4.attention.head_count", H as u32);
+    g.u32("gemma4.attention.head_count_kv", 1);
+    g.u32("gemma4.attention.key_length", HD_FULL as u32);
+    g.u32("gemma4.attention.value_length", HD_FULL as u32);
+    g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
+    g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
+    g.u32("gemma4.attention.sliding_window", 4);
+    // Layers 0 (SWA, own KV), 1 (Global, own KV), 2 (SWA -> shares layer 0), 3 (Global -> shares layer 1)
+    g.bool_array(
+        "gemma4.attention.sliding_window_pattern",
+        &[true, false, true, false],
+    );
+    g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+    g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+    g.add_ones("output_norm.weight", &[D]);
+    g.add_ones("rope_freqs.weight", &[HD_FULL / 2]);
+    g.add_f32(
+        "per_layer_token_embd.weight",
+        &[V, LAYERS * PLE_DIM],
+        2,
+        0.04,
+    );
+    g.add_f32(
+        "per_layer_model_proj.weight",
+        &[LAYERS * PLE_DIM, D],
+        3,
+        0.04,
+    );
+    g.add_ones("per_layer_proj_norm.weight", &[PLE_DIM]);
+    for i in 0..LAYERS {
+        g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+        g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
+        g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD_FULL]);
+        g.add_f32(
+            &format!("blk.{i}.attn_q.weight"),
+            &[H * HD_FULL, D],
+            10 + i,
+            0.04,
+        );
+        if i < 2 {
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD_FULL]);
+            g.add_f32(
+                &format!("blk.{i}.attn_k.weight"),
+                &[HD_FULL, D],
+                20 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.attn_v.weight"),
+                &[HD_FULL, D],
+                30 + i,
+                0.04,
+            );
+        } else if i == 2 {
+            // Published Unsloth E2B/E4B GGUFs retain unused K/V tensors on shared layer 2
+            g.add_ones("blk.2.attn_k_norm.weight", &[HD_FULL]);
+            g.add_f32("blk.2.attn_k.weight", &[HD_FULL, D], 22, 0.04);
+            g.add_f32("blk.2.attn_v.weight", &[HD_FULL, D], 32, 0.04);
+        }
+        g.add_f32(
+            &format!("blk.{i}.attn_output.weight"),
+            &[D, H * HD_FULL],
+            40 + i,
+            0.04,
+        );
+        g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+        g.add_ones(&format!("blk.{i}.post_ffw_norm.weight"), &[D]);
+        g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 50 + i, 0.04);
+        g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 60 + i, 0.04);
+        g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 70 + i, 0.04);
+        g.add_f32(
+            &format!("blk.{i}.inp_gate.weight"),
+            &[PLE_DIM, D],
+            80 + i,
+            0.04,
+        );
+        g.add_f32(&format!("blk.{i}.proj.weight"), &[D, PLE_DIM], 90 + i, 0.04);
+        g.add_ones(&format!("blk.{i}.post_norm.weight"), &[D]);
+    }
+    g.finish()
+}
+
 fn build_graph_from_gguf(
     gguf_bytes: &[u8],
 ) -> (
@@ -3953,96 +4054,7 @@ fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
 
     // 3. Gemma 4 Edge (E2B/E4B style: Per-Layer Embeddings + KV-cache sharing across layers 2..3!)
     {
-        const PLE_DIM: usize = 8;
-        const LAYERS: usize = 4;
-        let mut g = GgufBuilder::new("gemma4", "gemma4-edge-ple-kvshare-test", 0);
-        g.u32("gemma4.block_count", LAYERS as u32);
-        g.u32("gemma4.embedding_length", D as u32);
-        g.u32("gemma4.context_length", 32);
-        g.u32("gemma4.vocab_size", V as u32);
-        g.u32("gemma4.feed_forward_length", FF as u32);
-        g.u32("gemma4.embedding_length_per_layer_input", PLE_DIM as u32);
-        g.u32("gemma4.attention.shared_kv_layers", 2);
-        g.u32("gemma4.attention.head_count", H as u32);
-        g.u32("gemma4.attention.head_count_kv", 1);
-        g.u32("gemma4.attention.key_length", HD_FULL as u32);
-        g.u32("gemma4.attention.value_length", HD_FULL as u32);
-        g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
-        g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
-        g.u32("gemma4.attention.sliding_window", 4);
-        // Layers 0 (SWA, own KV), 1 (Global, own KV), 2 (SWA -> shares layer 0), 3 (Global -> shares layer 1)
-        g.bool_array(
-            "gemma4.attention.sliding_window_pattern",
-            &[true, false, true, false],
-        );
-        g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
-        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
-        g.add_ones("output_norm.weight", &[D]);
-        g.add_ones("rope_freqs.weight", &[HD_FULL / 2]);
-        g.add_f32(
-            "per_layer_token_embd.weight",
-            &[V, LAYERS * PLE_DIM],
-            2,
-            0.04,
-        );
-        g.add_f32(
-            "per_layer_model_proj.weight",
-            &[LAYERS * PLE_DIM, D],
-            3,
-            0.04,
-        );
-        g.add_ones("per_layer_proj_norm.weight", &[PLE_DIM]);
-        for i in 0..LAYERS {
-            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
-            g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
-            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD_FULL]);
-            g.add_f32(
-                &format!("blk.{i}.attn_q.weight"),
-                &[H * HD_FULL, D],
-                10 + i,
-                0.04,
-            );
-            if i < 2 {
-                g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD_FULL]);
-                g.add_f32(
-                    &format!("blk.{i}.attn_k.weight"),
-                    &[HD_FULL, D],
-                    20 + i,
-                    0.04,
-                );
-                g.add_f32(
-                    &format!("blk.{i}.attn_v.weight"),
-                    &[HD_FULL, D],
-                    30 + i,
-                    0.04,
-                );
-            } else if i == 2 {
-                // Published Unsloth E2B/E4B GGUFs retain unused K/V tensors on shared layer 2
-                g.add_ones("blk.2.attn_k_norm.weight", &[HD_FULL]);
-                g.add_f32("blk.2.attn_k.weight", &[HD_FULL, D], 22, 0.04);
-                g.add_f32("blk.2.attn_v.weight", &[HD_FULL, D], 32, 0.04);
-            }
-            g.add_f32(
-                &format!("blk.{i}.attn_output.weight"),
-                &[D, H * HD_FULL],
-                40 + i,
-                0.04,
-            );
-            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
-            g.add_ones(&format!("blk.{i}.post_ffw_norm.weight"), &[D]);
-            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 50 + i, 0.04);
-            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 60 + i, 0.04);
-            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 70 + i, 0.04);
-            g.add_f32(
-                &format!("blk.{i}.inp_gate.weight"),
-                &[PLE_DIM, D],
-                80 + i,
-                0.04,
-            );
-            g.add_f32(&format!("blk.{i}.proj.weight"), &[D, PLE_DIM], 90 + i, 0.04);
-            g.add_ones(&format!("blk.{i}.post_norm.weight"), &[D]);
-        }
-        let bytes = g.finish();
+        let bytes = gemma4_edge_gguf();
         let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
         let mut kv_inputs = 0usize;
         for v in graph.inputs() {
@@ -4057,5 +4069,204 @@ fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
             "Gemma 4 E2B/E4B with 4 layers and 2 shared KV layers must declare only 2 KV layers (4 state ports: 2 bounded SWA + 2 append global), got {kv_inputs}"
         );
         build_and_run_prefill_decode(&bytes, "gemma4-edge-ple-kvshare-test", "gemma4", V);
+    }
+}
+
+/// Gemma 4 layers after the last KV-producing layer compute only the
+/// contiguous row block that covers the `logits_indices` request. Selected
+/// logits and hidden states match the full graph's rows, KV carried into decode
+/// is unchanged, and a row outside the block is rejected rather than answered
+/// with another row's logits.
+#[test]
+fn gemma4_kv_shared_layers_run_only_the_output_row_suffix() {
+    const V: usize = 16;
+    let bytes = gemma4_edge_gguf();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "model.gguf", "model.gguf")
+        .unwrap()
+        .admit_and_map(policy.clone(), || Ok(()))
+        .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let opts = BuildOptions {
+        sequence_source: SequenceInputKind::TokenIds,
+        cache_dtype: DataType::Float32,
+        context_limit: None,
+        max_layers: 16,
+        max_tensors: 512,
+        max_nodes: 8192,
+        max_inline_bytes: 262_144,
+    };
+    let module = gguf::resolve(&group, opts, None).unwrap();
+    let limits = Limits {
+        max_nodes: opts.max_nodes,
+        max_inline_bytes: opts.max_inline_bytes,
+    };
+    // Without a mask, shared layers attend through an explicit causal mask;
+    // with `attention_mask`, through `nonpad_kv_seqlen` on fixed-capacity KV.
+    for mask in [None, Some("attention_mask")] {
+        let session = |indices: Option<&str>| {
+            let built = module
+                .build_with_attention_mask_and_hybrid_extras(
+                    opts.sequence_source,
+                    limits,
+                    indices,
+                    mask,
+                    None,
+                    false,
+                    false,
+                    gguf::HybridExportExtras::default(),
+                )
+                .unwrap();
+            InferenceSession::builder()
+                .model_graph_with_keyed_weights(
+                    built.graph,
+                    vec![KeyedWeightFile::gguf_source(source.clone())],
+                )
+                .external_weight_mapping_admission(policy.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", "none")
+                .build()
+                .unwrap()
+        };
+        let mut full = session(None);
+        let mut pruned = session(Some("logits_indices"));
+        let names = |s: &InferenceSession| -> Vec<String> {
+            s.outputs().iter().map(|o| o.name.clone()).collect()
+        };
+        let (full_names, pruned_names) = (names(&full), names(&pruned));
+        let states: BTreeMap<String, Tensor> = full
+            .inputs()
+            .iter()
+            .filter(|info| {
+                !["input_ids", "position_ids", "attention_mask"].contains(&info.name.as_str())
+            })
+            .map(|info| {
+                let shape = info
+                    .shape
+                    .iter()
+                    .enumerate()
+                    .map(|(axis, dim)| match dim {
+                        nxrt_ir::Dim::Static(n) => *n,
+                        _ => usize::from(axis == 0),
+                    })
+                    .collect();
+                (info.name.clone(), Tensor::zeros(info.dtype, shape).unwrap())
+            })
+            .collect();
+        let run = |session: &mut InferenceSession,
+                   states: &BTreeMap<String, Tensor>,
+                   ids: &[i64],
+                   start: i64,
+                   indices: Option<&[i64]>| {
+            let ids_tensor = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+            let positions: Vec<i64> = (start..start + ids.len() as i64).collect();
+            let positions = Tensor::from_i64(&[1, ids.len()], &positions).unwrap();
+            let indices = indices.map(|rows| Tensor::from_i64(&[rows.len()], rows).unwrap());
+            let total = start as usize + ids.len();
+            let attention_mask = Tensor::from_i64(&[1, total], &vec![1; total]).unwrap();
+            let mut feeds: Vec<(&str, &Tensor)> =
+                vec![("input_ids", &ids_tensor), ("position_ids", &positions)];
+            if let Some(indices) = &indices {
+                feeds.push(("logits_indices", indices));
+            }
+            if let Some(name) = mask {
+                feeds.push((name, &attention_mask));
+            }
+            feeds.extend(states.iter().map(|(name, tensor)| (name.as_str(), tensor)));
+            session.run(&feeds).map_err(|error| error.to_string())
+        };
+        let output = |names: &[String], outputs: &[Tensor], name: &str| {
+            outputs[names.iter().position(|n| n == name).unwrap()].clone()
+        };
+        let carried = |names: &[String], outputs: &[Tensor]| -> BTreeMap<String, Tensor> {
+            states
+                .keys()
+                .map(|past| {
+                    let present = if let Some(rest) = past.strip_prefix("past_key_values.") {
+                        format!("present.{rest}")
+                    } else if let Some(rest) = past.strip_prefix("past_") {
+                        format!("present_{rest}")
+                    } else {
+                        past.replace("past", "present")
+                    };
+                    (past.clone(), output(names, outputs, &present))
+                })
+                .collect()
+        };
+        let close = |got: &[f32], want: &[f32], what: &str| {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (index, (&g, &w)) in got.iter().zip(want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-5 * (1.0 + w.abs()),
+                    "{what} [{index}]: pruned {g} vs full {w}"
+                );
+            }
+        };
+
+        let prompt = [1i64, 2, 0, 5, 3];
+        let full_out = run(&mut full, &states, &prompt, 0, None).unwrap();
+        let full_logits = output(&full_names, &full_out, "logits").to_vec_f32();
+        let full_hidden = output(&full_names, &full_out, "last_hidden_state");
+        let width = full_hidden.shape[2];
+        let full_hidden = full_hidden.to_vec_f32();
+        let row = |r: usize| &full_logits[r * V..(r + 1) * V];
+        for indices in [&[4i64][..], &[-1], &[0, 1, 2, 3, 4], &[4, 3, 4], &[2]] {
+            let out = run(&mut pruned, &states, &prompt, 0, Some(indices)).unwrap();
+            let rows: Vec<usize> = indices
+                .iter()
+                .map(|&i| i.rem_euclid(prompt.len() as i64) as usize)
+                .collect();
+            let expected: Vec<f32> = rows.iter().flat_map(|&r| row(r).to_vec()).collect();
+            close(
+                &output(&pruned_names, &out, "logits").to_vec_f32(),
+                &expected,
+                &format!("{mask:?} prefill logits for rows {indices:?}"),
+            );
+            let expected_hidden: Vec<f32> = rows
+                .iter()
+                .flat_map(|&r| full_hidden[r * width..(r + 1) * width].to_vec())
+                .collect();
+            close(
+                &output(&pruned_names, &out, "last_hidden_state").to_vec_f32(),
+                &expected_hidden,
+                &format!("last_hidden_state for rows {indices:?}"),
+            );
+            for (past, tensor) in carried(&pruned_names, &out) {
+                close(
+                    &tensor.to_vec_f32(),
+                    &carried(&full_names, &full_out)[&past].to_vec_f32(),
+                    &format!("{past} after rows {indices:?}"),
+                );
+            }
+        }
+        // Row 4 lies outside the two-row block [0, 1] that starts at row 0.
+        assert!(run(&mut pruned, &states, &prompt, 0, Some(&[0, 4])).is_err());
+
+        let pruned_out = run(&mut pruned, &states, &prompt, 0, Some(&[4])).unwrap();
+        let full_step = run(
+            &mut full,
+            &carried(&full_names, &full_out),
+            &[7],
+            prompt.len() as i64,
+            None,
+        )
+        .unwrap();
+        let pruned_step = run(
+            &mut pruned,
+            &carried(&pruned_names, &pruned_out),
+            &[7],
+            prompt.len() as i64,
+            Some(&[0]),
+        )
+        .unwrap();
+        close(
+            &output(&pruned_names, &pruned_step, "logits").to_vec_f32(),
+            &output(&full_names, &full_step, "logits").to_vec_f32(),
+            "decode logits",
+        );
     }
 }

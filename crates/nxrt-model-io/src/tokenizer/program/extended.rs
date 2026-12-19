@@ -12,6 +12,7 @@ pub(super) struct Extended {
     source: Arc<str>,
     model: Arc<Model>,
     pub decoder: Option<DecodeStage>,
+    pub(super) wordpiece_events: Option<Arc<crate::tokenizer::gguf::WordPieceEvents>>,
     pub added: AHashMap<u32, AddedToken>,
     names: HashMap<String, u32>,
     normalizers: Stages,
@@ -139,7 +140,25 @@ impl Extended {
                 format!("unsupported tokenizer version {version}; supply 1.0 or 2.0 JSON").into(),
             );
         }
+        if doc.get("gguf_wordpiece").is_some() {
+            crate::tokenizer::gguf::WordPieceEvents::validate_model(&doc["model"])?;
+        }
         let model = Arc::new(Model::load(doc["model"].take())?);
+        let wordpiece_events = if let Some(policy) = doc.get("gguf_wordpiece") {
+            let Model::Packed { core, ids, .. } = model.as_ref() else {
+                return Err("gguf_wordpiece requires a packed WordPiece vocabulary; remove the conflicting model".into());
+            };
+            if decoder.is_some() || !ids.is_empty() {
+                return Err("gguf_wordpiece requires dense WordPiece IDs and no separate decoder; restore the GGUF vocabulary".into());
+            }
+            Some(Arc::new(crate::tokenizer::gguf::WordPieceEvents::new(
+                core,
+                serde_json::from_value(policy.clone())?,
+                &doc["added_tokens"],
+            )?))
+        } else {
+            None
+        };
         // GGUF models can reproduce the vocabulary and merges from their
         // loaded facts. Only legacy layouts need the original sparse aliases.
         let source: Arc<str> = match model.as_ref() {
@@ -153,6 +172,7 @@ impl Extended {
         };
         let normalizers = Stages::normalizer(&doc["normalizer"])?;
         let splits = Stages::pre_tokenizer(&doc["piece_normalizer"], &doc["pre_tokenizer"])?;
+        splits.validate_wordpiece(wordpiece_events.is_some())?;
         let mut spec = components();
         for k in ["post_processor", "padding", "truncation"] {
             spec[k] = doc[k].take();
@@ -160,6 +180,9 @@ impl Extended {
         tokenizers::canonicalize_value(&mut spec)?;
         let segments = segment_table(&mut spec, doc["version"] == "2.0")?;
         let processor = tokenizers::from_json(&spec.to_string())?;
+        if let Some(events) = &wordpiece_events {
+            events.validate_processor(&processor)?;
+        }
         let mut added = AHashMap::new();
         let mut names = HashMap::new();
         let mut patterns = [Vec::new(), Vec::new()];
@@ -221,6 +244,7 @@ impl Extended {
         }
         Ok(Self {
             model,
+            wordpiece_events,
             decoder,
             source,
             added,
@@ -235,6 +259,14 @@ impl Extended {
         })
     }
     pub(super) fn semantics_revision(&self) -> Option<&'static str> {
+        // Older extended encoders rounded long sequences up even when they
+        // already exceeded the rounded fixed padding target.
+        if let Some(pad) = self.processor.get_padding()
+            && matches!(pad.strategy, tokenizers::PaddingStrategy::Fixed(_))
+            && pad.pad_to_multiple_of.is_some_and(|m| m > 1)
+        {
+            return Some("nxrt.extended.fixed-padding.v1");
+        }
         match self.model.as_ref() {
             Model::Packed {
                 fallback: Some(table),
@@ -313,6 +345,9 @@ impl Extended {
                 self.normalized
                     .split(&text, parse, &self.added, out, |segment, at_start, out| {
                         for word in self.splits.split(segment, first && at_start, self.raw)? {
+                            if let Some(events) = &self.wordpiece_events {
+                                events.admit_word(word.len())?;
+                            }
                             self.model.encode(&word, out)?;
                         }
                         Ok(())
@@ -364,14 +399,17 @@ impl Extended {
         let mut mask = vec![1; ids.len()];
         if let Some(pad) = self.processor.get_padding() {
             let mut length = match pad.strategy {
-                tokenizers::PaddingStrategy::Fixed(n) => n.max(ids.len()),
+                tokenizers::PaddingStrategy::Fixed(n) => n,
                 _ => ids.len(),
             };
-            if let Some(mult) = pad.pad_to_multiple_of {
+            if let Some(mult) = pad.pad_to_multiple_of.filter(|&m| m > 1) {
                 length = length
                     .checked_next_multiple_of(mult)
-                    .ok_or("invalid padding multiple or length")?;
+                    .ok_or("tokenizer padding length overflows after rounding; reduce the padding target or pad_to_multiple_of")?;
             }
+            // Fixed padding only extends shorter encodings. A zero multiple
+            // disables rounding, as it does in tokenizers::pad_encodings.
+            length = length.max(ids.len());
             let extra = length - ids.len();
             ids.try_reserve(extra)?;
             types.try_reserve(extra)?;

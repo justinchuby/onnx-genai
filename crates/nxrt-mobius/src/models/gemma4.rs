@@ -36,18 +36,24 @@ fn weightless_rms_norm(op: &mut OpBuilder<'_>, input: Value, epsilon: f32) -> Re
 
 /// Build an additive 2D attention mask `[T_q, T_kv]` for a KV-shared Gemma 4
 /// layer attending to an earlier layer's already-updated `[B, H_kv, T_kv, D]`
-/// `present_k` / `present_v` cache (where `past_len = T_kv - T_q`).
+/// `present_k` / `present_v` cache. Query row `i` sits at key position
+/// `T_kv - T_q + i + shift`; `shift` is the [`OutputRowBlock::shift`] of a
+/// pruned row block and zero otherwise.
 fn shared_kv_causal_mask(
     op: &mut OpBuilder<'_>,
     q_4d: &Value,
     k_4d: &Value,
     window: Option<usize>,
+    shift: Option<&Value>,
 ) -> Result<Value> {
     let q_shape = op.shape(q_4d)?;
     let k_shape = op.shape(k_4d)?;
     let t_q = op.onnx("Gather", &[(&q_shape).into(), Input::I64(2)], &[])?;
     let t_kv = op.onnx("Gather", &[(&k_shape).into(), Input::I64(2)], &[])?;
-    let past_len = op.sub(&t_kv, &t_q)?;
+    let mut past_len = op.sub(&t_kv, &t_q)?;
+    if let Some(shift) = shift {
+        past_len = op.add(&past_len, shift)?;
+    }
     let q_idx = op.onnx("Range", &[Input::I64(0), (&t_q).into(), Input::I64(1)], &[])?;
     let q_pos = op.add(&q_idx, &past_len)?;
     let k_pos = op.onnx(
@@ -74,6 +80,70 @@ fn shared_kv_causal_mask(
         ],
         &[],
     )
+}
+
+/// The contiguous query rows that layers after the last KV-producing layer
+/// still compute once `logits_indices` selects the output rows: those layers
+/// feed no cache, so only rows that reach the vocabulary projection matter.
+struct OutputRowBlock {
+    /// `s + [0, R)` for the `R` requested rows, where `s` is the first requested
+    /// row clamped so the block fits the chunk. Shaped like `logits_indices`.
+    rows: Value,
+    /// The requested rows relative to `s`. A row outside the block maps to an
+    /// out-of-range index, which the vocabulary `Gather` rejects instead of
+    /// returning another row's logits.
+    logits_indices: Value,
+    /// `s + R - T`: added to the shared layers' causal frontier so block row `i`
+    /// attends exactly as chunk row `s + i` does.
+    shift: Value,
+}
+
+/// A contiguous block keeps every shape static and the shared layers'
+/// bottom-right causal alignment exact once shifted by [`OutputRowBlock::shift`].
+fn output_row_block(
+    op: &mut OpBuilder<'_>,
+    hidden: &Value,
+    indices: &Value,
+) -> Result<OutputRowBlock> {
+    let hidden_shape = op.shape(hidden)?;
+    let tokens = op.onnx("Gather", &[(&hidden_shape).into(), Input::I64(1)], &[])?;
+    let index_shape = op.shape(indices)?;
+    let requested = op.onnx("Gather", &[(&index_shape).into(), Input::I64(0)], &[])?;
+    let negative = op.onnx("Less", &[indices.into(), Input::I64(0)], &[])?;
+    let wrapped = op.add(indices, &tokens)?;
+    let absolute = op.onnx(
+        "Where",
+        &[(&negative).into(), (&wrapped).into(), indices.into()],
+        &[],
+    )?;
+    let first = op.onnx(
+        "ReduceMin",
+        &[(&absolute).into()],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    let last_start = op.sub(&tokens, &requested)?;
+    let last_start = op.onnx("Max", &[(&last_start).into(), Input::I64(0)], &[])?;
+    let start = op.onnx("Max", &[(&first).into(), Input::I64(0)], &[])?;
+    let start = op.onnx("Min", &[(&start).into(), (&last_start).into()], &[])?;
+    let zeros = op.onnx("Mul", &[indices.into(), Input::I64(0)], &[])?;
+    let ones = op.onnx("Add", &[(&zeros).into(), Input::I64(1)], &[])?;
+    let counts = op.onnx("CumSum", &[(&ones).into(), Input::I64(0)], &[])?;
+    let offsets = op.onnx("Sub", &[(&counts).into(), Input::I64(1)], &[])?;
+    let rows = op.add(&offsets, &start)?;
+    let relative = op.sub(&absolute, &start)?;
+    let before = op.onnx("Less", &[(&relative).into(), Input::I64(0)], &[])?;
+    let logits_indices = op.onnx(
+        "Where",
+        &[(&before).into(), (&requested).into(), (&relative).into()],
+        &[],
+    )?;
+    let end = op.add(&start, &requested)?;
+    let shift = op.sub(&end, &tokens)?;
+    Ok(OutputRowBlock {
+        rows,
+        logits_indices,
+        shift,
+    })
 }
 
 pub(crate) enum Gemma4KvSource {
@@ -347,6 +417,18 @@ impl Gemma4 {
 
         let mut presents = Vec::new();
         let mut shared_kv_bank: Vec<Option<KvValues>> = vec![None; self.layers.len()];
+        // Layers after the last KV-producing layer only feed the selected
+        // output rows (`gemma4.cpp` selects `inp_out_ids` at the same point),
+        // so they run on the output-row suffix instead of the whole chunk.
+        let prune_after = self
+            .layers
+            .iter()
+            .rposition(|l| matches!(l.attn.kv, Gemma4KvSource::Own { .. }))
+            .filter(|&il| il + 1 < self.layers.len() && logits_indices.is_some());
+        let mut layer_positions = positions.clone();
+        let mut layer_ple = ple_all.clone();
+        let mut logits_rows = logits_indices.clone();
+        let mut row_shift: Option<Value> = None;
         let hidden = op.with_scope("model", |op| {
             for (il, (layer, past_kv)) in self.layers.iter().zip(past_caches).enumerate() {
                 let (next_hidden, out_kv) = op.with_scope(format!("layers.{il}"), |op| {
@@ -391,7 +473,7 @@ impl Gemma4 {
                                 )?;
                                 let v_norm = weightless_rms_norm(op, v_4d, a.epsilon)?;
                                 let v = op.reshape_to(&v_norm, &[0, 0, -1])?;
-                                let (cos, sin) = a.rotary.phases(op, &positions)?;
+                                let (cos, sin) = a.rotary.phases(op, &layer_positions)?;
                                 let q = a.rotary.rotate(op, &q, &cos, &sin, a.heads)?;
                                 let k = a.rotary.rotate(op, &k, &cos, &sin, a.kv_heads)?;
                                 let (context, present) = dense::causal_attention(
@@ -435,7 +517,7 @@ impl Gemma4 {
                                 })?;
                                 let q_raw = q_proj.forward(op, normed.clone())?;
                                 let q = norm_head(op, q_raw, a.heads, &a.q_norm)?;
-                                let (cos, sin) = a.rotary.phases(op, &positions)?;
+                                let (cos, sin) = a.rotary.phases(op, &layer_positions)?;
                                 let q = a.rotary.rotate(op, &q, &cos, &sin, a.heads)?;
                                 // Reshape Q to 4D [B, H_q, T_q, D] to attend directly over 4D shared K/V
                                 let q_4d = op.reshape_to(
@@ -454,6 +536,19 @@ impl Gemma4 {
                                     src.value.clone()
                                 };
                                 let ctx_4d = if let Some(valid_len) = valid_len_1d.as_ref() {
+                                    // A negative shifted length means every block row
+                                    // already has an empty causal window.
+                                    let valid_len = match &row_shift {
+                                        Some(shift) => {
+                                            let shifted = op.add(valid_len, shift)?;
+                                            op.onnx(
+                                                "Max",
+                                                &[(&shifted).into(), Input::I64(0)],
+                                                &[],
+                                            )?
+                                        }
+                                        None => valid_len.clone(),
+                                    };
                                     let mut attrs = vec![
                                         ("is_causal", Attribute::Int(1)),
                                         ("scale", Attribute::Float(1.0)),
@@ -473,7 +568,7 @@ impl Gemma4 {
                                             Input::Missing,
                                             Input::Missing,
                                             Input::Missing,
-                                            valid_len.into(),
+                                            (&valid_len).into(),
                                         ],
                                         &attrs,
                                     )?
@@ -483,6 +578,7 @@ impl Gemma4 {
                                         &q_4d,
                                         &k_4d,
                                         a.window.as_ref().map(SlidingWindowMask::width),
+                                        row_shift.as_ref(),
                                     )?;
                                     op.onnx(
                                         "Attention",
@@ -553,7 +649,7 @@ impl Gemma4 {
                     let mut cur = op.add(&attn_out, &ffn_normed)?;
 
                     // Optional per-layer embedding injection (`gemma4.cpp:441-463`)
-                    if let (Some(ple_layer), Some(ple_tensor)) = (&layer.ple, &ple_all) {
+                    if let (Some(ple_layer), Some(ple_tensor)) = (&layer.ple, &layer_ple) {
                         cur = op.with_scope("ple", |op| {
                             let pe_in = cur.clone();
                             let gate = ple_layer.inp_gate.forward(op, cur)?;
@@ -595,21 +691,41 @@ impl Gemma4 {
                     presents.push((state_group.ports[1].clone(), present_v));
                 }
                 hidden = next_hidden;
+                if prune_after == Some(il)
+                    && let Some(indices) = &logits_indices
+                {
+                    let block = output_row_block(op, &hidden, indices)?;
+                    let rows = |op: &mut OpBuilder<'_>, value: &Value| {
+                        op.onnx(
+                            "Gather",
+                            &[value.into(), (&block.rows).into()],
+                            &[("axis", Attribute::Int(1))],
+                        )
+                    };
+                    hidden = rows(op, &hidden)?;
+                    layer_positions = rows(op, &layer_positions)?;
+                    if let Some(ple) = &layer_ple {
+                        layer_ple = Some(rows(op, ple)?);
+                    }
+                    logits_rows = Some(block.logits_indices);
+                    row_shift = Some(block.shift);
+                }
             }
             op.with_scope("norm", |op| self.output_norm.forward(op, hidden))
         })?;
 
-        let logits = op.with_scope("lm_head", |op| {
-            let logits_hidden = if let Some(indices) = &logits_indices {
+        let logits_hidden = match &logits_rows {
+            Some(indices) => op.with_scope("lm_head", |op| {
                 op.onnx(
                     "Gather",
                     &[(&hidden).into(), indices.into()],
                     &[("axis", Attribute::Int(1))],
-                )?
-            } else {
-                hidden.clone()
-            };
-            let raw = self.output.forward(op, logits_hidden)?;
+                )
+            })?,
+            None => hidden.clone(),
+        };
+        let logits = op.with_scope("lm_head", |op| {
+            let raw = self.output.forward(op, logits_hidden.clone())?;
             match &self.final_softcap {
                 Some(cap) => cap.forward(op, raw),
                 None => Ok(raw),
@@ -617,7 +733,14 @@ impl Gemma4 {
         })?;
 
         graph.output("logits", &logits)?;
-        graph.output("last_hidden_state", &hidden)?;
+        // Once layers after the last KV-producing layer run on the requested
+        // row block, only the requested rows' final hidden states exist.
+        let last_hidden = if row_shift.is_some() {
+            &logits_hidden
+        } else {
+            &hidden
+        };
+        graph.output("last_hidden_state", last_hidden)?;
         for (p, present) in presents {
             graph.output(&p.output, &present)?;
         }

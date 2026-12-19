@@ -928,7 +928,7 @@ mod metrics_batch_contract {
         let router = app(state);
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release, release_rx) = std::sync::mpsc::sync_channel(1);
-        let sender = driver.workers.primary_sender().unwrap();
+        let sender = driver.test_workers().primary_sender().unwrap();
         sender
             .send(DriverCommand::Block {
                 entered,
@@ -1106,8 +1106,8 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
             .unwrap()
             .unwrap();
         assert_eq!(handle.engine.parallel_policy.resolved, 4);
-        assert_eq!(handle.engine.native_slots.len(), 4);
-        assert!(handle.engine.native_slots.iter().all(Option::is_some));
+        assert_eq!(handle.engine.test_slots().len(), 4);
+        assert!(handle.engine.test_slots().iter().all(Option::is_some));
         let response=app(native.clone()).oneshot(Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[0],"n_predict":1,"temperature":0,"ignore_eos":true,"id_slot":3,"return_tokens":true}).to_string())).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let value = json_body(response).await;
@@ -1826,14 +1826,14 @@ async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_r
         assert!(
             handle
                 .engine
-                .workers
+                .test_workers()
                 .reserve_turn(crate::worker::WorkerId::new(slot))
                 .is_err()
         );
         assert!(
             handle
                 .engine
-                .workers
+                .test_workers()
                 .sender_for(crate::worker::WorkerId::new(slot))
                 .is_err()
         );
@@ -1948,7 +1948,7 @@ async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_
     .unwrap();
     let router = app(state.clone());
     let handle = state.registry.lookup_loaded("mtp-owners").unwrap().unwrap();
-    assert_eq!(handle.engine.native_slots.len(), 2);
+    assert_eq!(handle.engine.test_slots().len(), 2);
     let request = |slot| {
         Request::post("/completion").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"prompt":[0,1],"n_predict":5,"temperature":0,"ignore_eos":true,"return_tokens":true,"id_slot":slot}).to_string())).unwrap()
     };
@@ -1977,7 +1977,7 @@ async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_
 async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capability() {
     async fn check(state: AppState, expected: usize, native: bool) {
         let handle = state.registry.lookup_loaded("props-pool").unwrap().unwrap();
-        assert_eq!(handle.engine.workers.len(), expected);
+        assert_eq!(handle.engine.test_workers().len(), expected);
         assert_eq!(handle.engine.parallel_policy.resolved, expected);
         let router = app(state);
         let response = router

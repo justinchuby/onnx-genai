@@ -6,6 +6,7 @@ use nxrt_mobius::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
+
 #[test]
 fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_axis() {
     let root = tempfile::tempdir().unwrap();

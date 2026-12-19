@@ -628,7 +628,7 @@ async fn discovery_and_properties_describe_the_admitted_model() {
     assert!(props["chat_template"].is_string());
     assert_eq!(
         props["endpoint_slots"],
-        handle.engine.native_slots.iter().any(Option::is_some)
+        handle.engine.test_slots().iter().any(Option::is_some)
     );
     assert_eq!(
         handle

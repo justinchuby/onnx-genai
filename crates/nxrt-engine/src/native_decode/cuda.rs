@@ -3297,6 +3297,19 @@ impl DecodeCudaState {
         {
             Self::collect_unit_symbols(&meta.shape, false, &mut unit_symbols);
         }
+        // Captured decode binds `logits_indices` to a single row (see its
+        // persistent binding below), so its row symbol is a decode unit too.
+        // `persistent_output_shape` sizes a symbolic axis 0 by `batch`, so this
+        // holds only for single-sequence decode.
+        if batch == 1
+            && let Some(logits_indices) = io.logits_indices
+            && let Some(meta) = session
+                .inputs()
+                .iter()
+                .find(|meta| meta.name == logits_indices)
+        {
+            Self::collect_unit_symbols(&meta.shape, false, &mut unit_symbols);
+        }
         if let Some(attention_mask) = io.attention_mask
             && let Some(meta) = session
                 .inputs()

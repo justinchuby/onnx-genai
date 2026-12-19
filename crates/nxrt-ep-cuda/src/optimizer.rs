@@ -399,6 +399,7 @@ pub(crate) struct StandaloneCudaRewrite {
     op: &'static str,
     inputs: Box<[Option<ValueId>]>,
     outputs: Box<[Option<ValueId>]>,
+    epsilon: Option<f32>,
 }
 
 /// CUDA executes the derived node using its internal attributes, not ONNX semantics.
@@ -406,13 +407,22 @@ struct StandaloneDecomposedSwiGlu;
 
 impl StandaloneCudaRewrite {
     fn stamp(node: &mut Node, op: &'static str) {
+        Self::stamp_with_epsilon(node, op, None);
+    }
+
+    fn stamp_with_epsilon(node: &mut Node, op: &'static str, epsilon: Option<f32>) {
         node.op_type = op.into();
         node.set_domain(CUDA_DOMAIN);
         node.set_required_runtime_artifact(Arc::new(Self {
             op,
             inputs: node.inputs().into(),
             outputs: node.outputs().into(),
+            epsilon,
         }));
+    }
+
+    pub(crate) fn epsilon(node: &Node) -> Option<f32> {
+        node.runtime_artifact::<Self>()?.epsilon
     }
 
     pub(crate) fn matches(node: &Node) -> bool {
@@ -487,7 +497,7 @@ pub(crate) fn cuda_optimization_passes(
         // seam into a single byte-exact `SkipSimplifiedLayerNormalization`. Placed
         // before the MatMulNBits fusions so it does not race the residual `Add`
         // (which is an activation+activation add, never a bias add).
-        Box::new(CudaSkipRmsNormFusion),
+        Box::new(CudaSkipRmsNormFusion(target)),
         Box::new(CudaMatMulNBitsBiasFusion),
         // Seal the SiLU operand only after producer folds have finished
         // redirecting values such as MatMulNBits' fused bias output.
@@ -1612,7 +1622,7 @@ fn skip_rmsnorm_fusion_enabled() -> bool {
 }
 
 /// Collapse a residual `Add(a, b) → SimplifiedLayerNormalization(sum, gamma)`
-/// seam into a single `com.microsoft::SkipSimplifiedLayerNormalization`, deleting
+/// seam into a single CUDA residual RMSNorm kernel, deleting
 /// the standalone `Add` and norm launches.
 ///
 /// ## Why this is byte-exact (and only for bf16)
@@ -1636,8 +1646,8 @@ fn skip_rmsnorm_fusion_enabled() -> bool {
 /// staging fallback for anything exotic (bias, broadcast skip). Off by default;
 /// enable for A/B with `ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION` (see that env
 /// const for the H200 regression rationale).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaSkipRmsNormFusion;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CudaSkipRmsNormFusion(CudaRewriteTarget);
 
 struct SkipRmsNormFoldPlan {
     add_id: NodeId,
@@ -1656,8 +1666,10 @@ impl OptimizationPass for CudaSkipRmsNormFusion {
         "CudaSkipRmsNormFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        if !skip_rmsnorm_fusion_enabled() {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if (matches!(self.0, CudaRewriteTarget::Standalone) && ctx.requires_serializable_graph())
+            || !skip_rmsnorm_fusion_enabled()
+        {
             return Ok(());
         }
         let changed = SKIP_RMSNORM.rewrite(
@@ -1684,13 +1696,22 @@ impl OptimizationPass for CudaSkipRmsNormFusion {
                     vec![Some(plan.a), Some(plan.b), Some(plan.gamma)],
                     vec![plan.normalized_out, mean_v, invstd_v, plan.residual_sum],
                 );
-                skip.set_domain(MICROSOFT_DOMAIN);
-                skip.attributes
-                    .insert("epsilon".into(), Attribute::Float(plan.epsilon));
+                match self.0 {
+                    CudaRewriteTarget::Standalone => StandaloneCudaRewrite::stamp_with_epsilon(
+                        &mut skip,
+                        "SkipSimplifiedLayerNormalization",
+                        Some(plan.epsilon),
+                    ),
+                    CudaRewriteTarget::OrtPlugin => {
+                        skip.set_domain(MICROSOFT_DOMAIN);
+                        skip.attributes
+                            .insert("epsilon".into(), Attribute::Float(plan.epsilon));
+                    }
+                }
                 // Reuse the norm's NodeId (and reclaim `normalized_out`/`residual_sum`
                 // producers) by replacing the norm node in place.
                 graph.replace_node(plan.norm_id, skip);
-                graph.ensure_opset_import(MICROSOFT_DOMAIN, 1);
+                graph.ensure_opset_import(self.0.domain(), 1);
             },
         )?;
 
@@ -4938,9 +4959,8 @@ mod tests {
             let sum = value_id_by_name(&graph, "sum");
             let normalized = value_id_by_name(&graph, "normalized");
 
-            CudaSkipRmsNormFusion
-                .run(&mut graph, &PassContext::new())
-                .unwrap();
+            let pass = CudaSkipRmsNormFusion(CudaRewriteTarget::Standalone);
+            pass.run(&mut graph, &PassContext::new()).unwrap();
 
             // The fold is opt-in; without the flag the seam is left intact.
             assert!(
@@ -4952,7 +4972,12 @@ mod tests {
             );
 
             env.set(SKIP_RMSNORM_FUSION_ENABLE_ENV, "1");
-            let result = CudaSkipRmsNormFusion.run(&mut graph, &PassContext::new());
+            let mut portable = graph.clone();
+            pass.run(&mut portable, &PassContext::new().with_serializable_graph())
+                .unwrap();
+            assert_eq!(portable.num_nodes(), graph.num_nodes());
+            assert!(!portable.opset_imports().contains_key(CUDA_DOMAIN));
+            let result = pass.run(&mut graph, &PassContext::new());
             env.unset(SKIP_RMSNORM_FUSION_ENABLE_ENV);
             result.unwrap();
             assert!(
@@ -4973,7 +4998,14 @@ mod tests {
                 "exactly one skip node (gamma={gamma_dtype:?})"
             );
             let skip = skip_nodes[0];
-            assert_eq!(skip.domain(), MICROSOFT_DOMAIN);
+            assert_eq!(skip.domain(), CUDA_DOMAIN);
+            assert!(StandaloneCudaRewrite::matches(skip));
+            assert_eq!(StandaloneCudaRewrite::epsilon(skip), Some(9.999_999e-7));
+            let mut altered = skip.clone();
+            altered
+                .attributes
+                .insert("epsilon".into(), Attribute::Float(0.1));
+            assert!(StandaloneCudaRewrite::validate(&altered).is_err());
             assert_eq!(
                 skip.inputs(),
                 vec![Some(a), Some(b), Some(gamma)],
@@ -5018,7 +5050,8 @@ mod tests {
         // Enabled via the guard, which holds the env lock for the set→run→restore
         // window and returns the flag to its prior value on drop.
         let _env = EnvVarGuard::with_var(SKIP_RMSNORM_FUSION_ENABLE_ENV, "1");
-        let result = CudaSkipRmsNormFusion.run(&mut graph, &PassContext::new());
+        let result = CudaSkipRmsNormFusion(CudaRewriteTarget::Standalone)
+            .run(&mut graph, &PassContext::new());
         result.unwrap();
         assert!(
             graph
@@ -9589,7 +9622,7 @@ mod tests {
         ));
         graph.add_output(out);
 
-        CudaSkipRmsNormFusion
+        CudaSkipRmsNormFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -9947,7 +9980,7 @@ mod tests {
             ));
             graph.add_output(out);
 
-            CudaSkipRmsNormFusion
+            CudaSkipRmsNormFusion(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
 

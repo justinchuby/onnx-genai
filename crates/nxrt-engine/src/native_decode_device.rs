@@ -331,6 +331,42 @@ pub(crate) fn prepare_plugin_host_resources(
     Ok(Some(ExecutionResources::new(domain.clone(), scopes)?))
 }
 
+/// Parse a native decoder device as `cpu`, `cuda`, or `cuda:<index>`.
+#[cfg(feature = "native-backend")]
+pub fn parse_native_device(s: &str) -> Result<NativeDecodeDevice, String> {
+    let value = s.trim().to_ascii_lowercase();
+    if value == "cpu" {
+        return Ok(NativeDecodeDevice::Cpu);
+    }
+    if value == "cuda" {
+        return parse_native_cuda_device(None);
+    }
+    if let Some(index) = value.strip_prefix("cuda:") {
+        let index = index
+            .parse::<u32>()
+            .map_err(|_| format!("invalid native device '{s}'; CUDA index must be a u32"))?;
+        return parse_native_cuda_device(Some(index));
+    }
+    Err(format!(
+        "invalid native device '{s}'; accepted values: cpu, cuda, cuda:<index>"
+    ))
+}
+
+#[cfg(feature = "native-cuda")]
+fn parse_native_cuda_device(index: Option<u32>) -> Result<NativeDecodeDevice, String> {
+    Ok(NativeDecodeDevice::Cuda { index })
+}
+
+#[cfg(all(feature = "native-backend", not(feature = "native-cuda")))]
+fn parse_native_cuda_device(_index: Option<u32>) -> Result<NativeDecodeDevice, String> {
+    Err(
+        "native CUDA requires the 'native-cuda' feature, which this engine build \
+         does not have (it already implies 'native-backend'); rebuild with \
+         `--features native-cuda`, or use `--device cpu`"
+            .to_string(),
+    )
+}
+
 #[cfg(all(test, feature = "native-backend"))]
 mod tests {
     use super::*;
@@ -436,6 +472,39 @@ mod tests {
         assert!(
             error.to_string().contains("native arena factory"),
             "{error:#}"
+        );
+    }
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn native_device_parser_accepts_cuda_index() {
+        assert_eq!(parse_native_device("cpu").unwrap(), NativeDecodeDevice::Cpu);
+        assert_eq!(
+            parse_native_device("cuda").unwrap(),
+            NativeDecodeDevice::Cuda { index: None }
+        );
+        assert_eq!(
+            parse_native_device("cuda:3").unwrap(),
+            NativeDecodeDevice::Cuda { index: Some(3) }
+        );
+        assert!(parse_native_device("webgpu").is_err());
+    }
+
+    #[cfg(not(feature = "native-cuda"))]
+    #[test]
+    fn native_device_parser_rejects_cuda_without_cuda_feature() {
+        assert!(parse_native_device("cpu").is_ok());
+        // Assert the facts, not the sentence: the message must name the feature that
+        // actually gates this path and give a usable rebuild command. The previous
+        // assertion pinned `'cuda' feature`, a name that no longer exists, so it kept
+        // passing after the rename while the message became unactionable.
+        let message = parse_native_device("cuda:0").unwrap_err();
+        assert!(
+            message.contains("native-cuda"),
+            "message must name the real gating feature: {message}"
+        );
+        assert!(
+            message.contains("--features native-cuda"),
+            "message must give a usable rebuild command: {message}"
         );
     }
 }

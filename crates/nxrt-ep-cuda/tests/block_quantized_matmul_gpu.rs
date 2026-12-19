@@ -1623,6 +1623,55 @@ fn block_quantized_generic_prefill_warms_capture_route_on_fresh_runtime() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn q8_0_multirow_prefill_recovers_an_invalid_split_k_heuristic() {
+    let ep = require_cuda();
+    let (m, k) = (9, 896);
+    let format = "gguf:q8_0";
+    let (qk, block_bytes) = format_info(format);
+    let blocks = k / qk;
+    let activations: Vec<_> = (0..m * k)
+        .map(|i| (i / k + 1) as f32 * if i % k < 2 { 1.0 } else { 0.0 })
+        .collect();
+
+    // On H200 these are a full 4352-column chunk and a full chunk plus an
+    // 896-column tail. cuBLASLt 13.1 returns split-K -1 on the aligned,
+    // zero-workspace re-query even though workspace discovery found a plan.
+    for n in [4352, 5248] {
+        let packed_shape = [n, blocks, block_bytes];
+        let code = |column| (column % 23) as i8 - 11;
+        let packed: Vec<_> = (0..n)
+            .flat_map(|column| {
+                (0..blocks).flat_map(move |_| {
+                    0x3c00u16
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain([code(column) as u8; 32])
+                })
+            })
+            .collect();
+        let inputs = [
+            HostTensor::f32(&[m, k], &activations),
+            HostTensor::u8(&packed_shape, &packed),
+        ];
+        let (graph, node) = model_node(format, &[m, k], &packed_shape, &[m, n], k, n, false);
+        let result = run_gpu_with_workspace(&ep, &graph, node, &inputs, &[m, n])
+            .unwrap_or_else(|error| panic!("CUDA packed prefill M={m} K={k} N={n}: {error}"));
+        for (index, actual) in result.into_iter().enumerate() {
+            let (row, column) = (index / n, index % n);
+            assert_eq!(
+                actual,
+                2.0 * (row + 1) as f32 * f32::from(code(column)),
+                "N={n} row={row} column={column}"
+            );
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn block_quantized_prefill_preserves_fp32_range_and_handles_unaligned_bias() {
     let ep = require_cuda();
 

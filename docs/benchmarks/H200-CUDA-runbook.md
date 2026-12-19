@@ -185,22 +185,11 @@ export ONNX_GENAI_CUDA_GRAPH=1     # enable_cuda_graph=1 (CUDA graph capture)
 # CUDA device-resident GQA KV is always on (no env toggle; ONNX_GENAI_WEBGPU_DEVICE_KV is WebGPU-only).
 ```
 
-Start the server. Until the coordinator adds a server-level `cuda` forwarding
-alias, use the **package-qualified** feature:
+Start the HTTP server with the reference CUDA provider selected on the engine.
 
 ```bash
 cargo run --release -p nxrt-server \
-  --features nxrt-ort/cuda -- \
-  --model models/qwen2.5-0.5b-cuda \
-  --model-id qwen2.5-0.5b-cuda \
-  --addr 127.0.0.1:8080
-```
-
-After the forwarding alias (`cuda = ["nxrt-ort/cuda"]`) is added to
-`nxrt-server`, the shorthand is:
-
-```bash
-cargo run --release --features ort-cuda -p nxrt-server -- \
+  --features nxrt-engine/ort-cuda,nxrt-engine/cuda-13000 -- \
   --model models/qwen2.5-0.5b-cuda \
   --model-id qwen2.5-0.5b-cuda \
   --addr 127.0.0.1:8080

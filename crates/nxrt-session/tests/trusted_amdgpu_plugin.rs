@@ -8,6 +8,9 @@ use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 use prost::Message;
 
+#[path = "support/trusted_amdgpu_rotary.rs"]
+mod rotary;
+
 fn matmul_graph(dtype: DataType, opset: u64) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), opset);

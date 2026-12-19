@@ -2300,12 +2300,24 @@ pub struct SkipSimplifiedLayerNormFactory {
 
 impl KernelFactory for SkipSimplifiedLayerNormFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let epsilon = node
-            .attr("epsilon")
-            .and_then(|a| a.as_float())
-            .unwrap_or(1e-5);
+        let private_rewrite = node.domain() == crate::CUDA_DOMAIN;
+        if private_rewrite {
+            crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        }
+        let epsilon = if private_rewrite {
+            crate::optimizer::StandaloneCudaRewrite::epsilon(node).ok_or_else(|| {
+                EpError::KernelFailed(
+                    "CUDA private residual RMSNorm lacks its captured epsilon; rebuild from the original Add and RMSNormalization".into(),
+                )
+            })?
+        } else {
+            node.attr("epsilon")
+                .and_then(|a| a.as_float())
+                .unwrap_or(1e-5)
+        };
         Ok(Box::new(SkipSimplifiedLayerNormKernel {
             epsilon,
+            private_rewrite,
             runtime: self.runtime.clone(),
             metadata: Mutex::new(SkipBroadcastMetadataCache::new(self.runtime.clone())),
             native_bf16_available: self
@@ -2321,6 +2333,7 @@ impl KernelFactory for SkipSimplifiedLayerNormFactory {
 #[derive(Debug)]
 pub struct SkipSimplifiedLayerNormKernel {
     epsilon: f32,
+    private_rewrite: bool,
     runtime: Arc<CudaRuntime>,
     metadata: Mutex<SkipBroadcastMetadataCache>,
     /// Cold capability selection is shared by planning and execution. Missing
@@ -3167,6 +3180,20 @@ impl SkipSimplifiedLayerNormKernel {
 }
 
 impl Kernel for SkipSimplifiedLayerNormKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.private_rewrite
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.private_rewrite {
+            return Ok(None);
+        }
+        private_skip_rmsnorm_output_shapes(inputs).map(Some)
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
@@ -3210,6 +3237,27 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
             )
         }
     }
+}
+
+fn private_skip_rmsnorm_output_shapes(inputs: &[TensorMetadata<'_>]) -> Result<Vec<Vec<usize>>> {
+    if let [a, b, scale] = inputs
+        && a.present
+        && b.present
+        && scale.present
+        && a.shape == b.shape
+        && let Some((width, leading)) = a.shape.split_last()
+        && scale.shape == [*width]
+    {
+        return Ok(vec![
+            a.shape.to_vec(),
+            leading.to_vec(),
+            leading.to_vec(),
+            a.shape.to_vec(),
+        ]);
+    }
+    Err(EpError::KernelFailed(
+        "CUDA private residual RMSNorm requires equal residual shapes and a scale vector matching their last axis; rebuild from the original Add and RMSNormalization".into(),
+    ))
 }
 
 // ─────────────────────────── SkipLayerNormalization ─────────────────────────
@@ -3699,6 +3747,35 @@ mod tests {
     use crate::CudaExecutionProvider;
 
     #[test]
+    fn private_residual_rmsnorm_sizes_outputs_at_each_batch() {
+        let dtype = DataType::BFloat16;
+        let scale = TensorMetadata::new(DataType::Float32, &[16], true);
+        for batch in [1, 7] {
+            let shape = [batch, 3, 16];
+            let inputs = [
+                TensorMetadata::new(dtype, &shape, true),
+                TensorMetadata::new(dtype, &shape, true),
+                scale.clone(),
+            ];
+            assert_eq!(
+                private_skip_rmsnorm_output_shapes(&inputs).unwrap(),
+                vec![
+                    shape.to_vec(),
+                    vec![batch, 3],
+                    vec![batch, 3],
+                    shape.to_vec()
+                ],
+            );
+        }
+        let inputs = [
+            TensorMetadata::new(dtype, &[2, 3, 16], true),
+            TensorMetadata::new(dtype, &[1, 3, 16], true),
+            scale,
+        ];
+        assert!(private_skip_rmsnorm_output_shapes(&inputs).is_err());
+    }
+
+    #[test]
     fn skip_metadata_preserves_dimensions_and_right_aligned_broadcast_strides() {
         assert_eq!(
             skip_broadcast_metadata(&[1, 2, 4], &[2, 1])
@@ -4148,6 +4225,7 @@ mod tests {
                 epsilon: 1e-5,
                 runtime: runtime.clone(),
                 metadata: Mutex::new(SkipBroadcastMetadataCache::new(runtime.clone())),
+                private_rewrite: false,
                 native_bf16_available: runtime
                     .require_nvrtc_half_headers("SkipSimplifiedLayerNormalization")
                     .is_ok(),
@@ -4295,6 +4373,7 @@ mod tests {
             epsilon: 1e-5,
             runtime: runtime.clone(),
             metadata: Mutex::new(SkipBroadcastMetadataCache::new(runtime.clone())),
+            private_rewrite: false,
             native_bf16_available: runtime
                 .require_nvrtc_half_headers("SkipSimplifiedLayerNormalization")
                 .is_ok(),
@@ -4482,6 +4561,7 @@ mod tests {
             epsilon: 1e-5,
             runtime: runtime.clone(),
             metadata: Mutex::new(SkipBroadcastMetadataCache::new(runtime.clone())),
+            private_rewrite: false,
             native_bf16_available: runtime
                 .require_nvrtc_half_headers("SkipSimplifiedLayerNormalization")
                 .is_ok(),
@@ -4884,6 +4964,7 @@ mod tests {
                 epsilon: 1e-5,
                 runtime: runtime.clone(),
                 metadata: Mutex::new(SkipBroadcastMetadataCache::new(runtime.clone())),
+                private_rewrite: false,
                 native_bf16_available: runtime
                     .require_nvrtc_half_headers("SkipSimplifiedLayerNormalization")
                     .is_ok(),

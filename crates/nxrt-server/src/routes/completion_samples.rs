@@ -105,7 +105,7 @@ pub(super) async fn serve(
     let count = CompletionCount::select(&body)?;
     body.remove("n");
     body.remove("n_cmpl");
-    if state.config.speculative_aliases {
+    if state.runtime.config.speculative_aliases {
         let exact_model_registered = body
             .get("model")
             .and_then(Value::as_str)
@@ -140,7 +140,7 @@ pub(super) async fn serve(
     } else {
         Vec::new()
     }));
-    let limit = state.config.max_completion_prompts.get();
+    let limit = state.runtime.config.max_completion_prompts.get();
     if count.get() > limit {
         return Err(ApiError::invalid_request(format!(
             "n_cmpl/n={} exceeds max_completion_prompts={limit} sample-item limit; reduce n or raise that coarse limit",
@@ -154,7 +154,7 @@ pub(super) async fn serve(
             )
         })?;
         let super::prompt::PromptBatch { first, rest } =
-            super::prompt::PromptBatch::parse(prompt, state.config.max_completion_prompts)?;
+            super::prompt::PromptBatch::parse(prompt, state.runtime.config.max_completion_prompts)?;
         std::iter::once(first)
             .chain(rest)
             .map(Some)
@@ -176,6 +176,32 @@ pub(super) async fn serve(
     // finish before resolving a possibly unloaded model into an actual owner.
     let handle = super::completions::resolve_body_model(&state, &body).await?;
     let _model_lease = handle.acquire_lease();
+    #[cfg(feature = "native-backend")]
+    if matches!(endpoint, Endpoint::Chat)
+        && handle
+            .prepared_model
+            .as_ref()
+            .is_some_and(|model| model.has_windowed_image_worker())
+        && let Some(messages) = body.get("messages")
+    {
+        let messages: Vec<ChatMessage> =
+            serde_path_to_error::deserialize(messages).map_err(|error| {
+                ApiError::invalid_request(format!(
+                    "invalid chat messages: {error}; check message roles and content parts"
+                ))
+            })?;
+        if messages
+            .iter()
+            .filter_map(|message| message.content.as_ref())
+            .flat_map(ChatMessageContent::image_urls)
+            .next()
+            .is_some()
+        {
+            return Err(ApiError::invalid_request(
+                "windowed CPU image chat supports one completion per request; set n or n_cmpl to 1",
+            ));
+        }
+    }
     // Resolve mutable adapter defaults once. Explicit caller values still pass
     // through the original selection validator in each actual transaction.
     if !body.contains_key("lora")

@@ -474,6 +474,55 @@ impl PreparedModel {
         }
         None
     }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn windowed_image_worker(
+        &self,
+    ) -> Option<&crate::multimodal::windowed_image::WindowedImageWorker> {
+        self.import()
+            .and_then(|imported| imported.windowed_image.as_ref())
+    }
+
+    /// Whether this model was explicitly prepared for the Native CPU still-image worker.
+    #[cfg(feature = "native-backend")]
+    pub fn has_windowed_image_worker(&self) -> bool {
+        self.windowed_image_worker()
+            .is_some_and(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
+    }
+
+    /// Validate the decoder's actual reserved image roles and the lower bound
+    /// on prefill rows before acquiring the encoded image.
+    /// The caller renders the typed image and empty-part control with the
+    /// same template and settings. This checks their token boundaries; it
+    /// does not attest who rendered the supplied strings.
+    #[cfg(feature = "native-backend")]
+    pub fn prepare_windowed_chat_prompt(
+        self: &Arc<Self>,
+        rendered: &str,
+        empty_image_control: &str,
+        max_prompt_rows: usize,
+    ) -> anyhow::Result<crate::multimodal::windowed_image::PreparedWindowedChatPrompt> {
+        let worker = self.windowed_image_worker().context(
+            "windowed chat image requires the explicit Native CPU worker and its original mmproj",
+        )?;
+        let tokenizer = self.tokenizer()?;
+        let encode = |prompt| {
+            tokenizer.encode_with_options(
+                prompt,
+                nxrt_model_io::TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+        };
+        worker.prepare_chat_prompt(
+            Arc::clone(self),
+            encode(rendered).context("tokenize the complete typed image chat prompt")?,
+            &encode(empty_image_control).context("tokenize the complete empty image control")?,
+            max_prompt_rows,
+        )
+    }
+
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
@@ -520,6 +569,38 @@ impl PreparedModel {
         config: &EngineConfig,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<()> {
+        let windowed_peak_kv_bytes = config.gguf_import.windowed_image_peak_kv_bytes()?;
+        #[cfg(not(feature = "native-cuda"))]
+        ensure!(
+            config
+                .gguf_import
+                .windowed_cuda_image_max_peak_kv_bytes
+                .is_none(),
+            "disposable windowed CUDA image generation requires a build with native-cuda; select the Native CPU worker or rebuild with native-cuda"
+        );
+        #[cfg(feature = "native-cuda")]
+        if config
+            .gguf_import
+            .windowed_cuda_image_max_peak_kv_bytes
+            .is_some()
+        {
+            ensure!(
+                config.native_shared_kv_axes.is_none()
+                    && config.host_placement.is_none()
+                    && config.host_prefill.is_none()
+                    && config.fixed_pipeline.is_none()
+                    && config.startup_lora.is_empty()
+                    && config.draft_model.is_none()
+                    && matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                    && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null)
+                    && crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+                "disposable windowed CUDA images require a dedicated single-sequence decoder without shared KV, split placement, adapters, speculation, or an external KV connector"
+            );
+        }
+        ensure!(
+            self.is_imported() || windowed_peak_kv_bytes.is_none(),
+            "windowed image worker requires a prepared original GGUF decoder and its mmproj; the selected package has no such worker"
+        );
         ensure!(
             self.is_imported() || !config.gguf_import.has_source_configs(),
             "prepared package has no GGUF JSON source configuration consumer; remove --hf-config/--gguf-source-config or prepare the original GGUF source with those explicit configurations"
@@ -607,8 +688,20 @@ impl PreparedModel {
                 );
                 ensure!(
                     imported.kv_storage == config.gguf_import.kv_storage
-                        && imported.fixed_attention == config.gguf_import.fixed_attention,
-                    "prepared GGUF KV storage or attention layout differs from the load policy; prepare a fresh capability for the new graph storage rather than reusing stale generated metadata"
+                        && imported.fixed_attention == config.gguf_import.fixed_attention
+                        && imported
+                            .windowed_image
+                            .as_ref()
+                            .map(|worker| worker.max_peak_kv_bytes())
+                            == windowed_peak_kv_bytes
+                        && imported.windowed_image.as_ref().is_none_or(|worker| {
+                            (worker.kv_tier() == nxrt_memory_api::Tier::Device)
+                                == config
+                                    .gguf_import
+                                    .windowed_cuda_image_max_peak_kv_bytes
+                                    .is_some()
+                        }),
+                    "prepared GGUF KV storage, attention layout or windowed image policy differs from the load policy; prepare a fresh capability for the new graph or limit"
                 );
             }
             #[cfg(not(feature = "native-backend"))]
@@ -806,6 +899,7 @@ pub(crate) struct PreparedImport {
     pub(super) companion_selection: Option<GgufSourceSelection>,
     pub(super) image_geometry: Option<ImageInputContract>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
+    pub(super) windowed_image: Option<crate::multimodal::windowed_image::WindowedImageWorker>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::ImportedKvStorage,
@@ -881,6 +975,32 @@ impl PreparedImport {
         let mapping = planning.mapping_admission();
         let policy = &config.gguf_import;
         let selection_mmproj = config.mmproj.as_ref();
+        let windowed_peak_kv_bytes = policy.windowed_image_peak_kv_bytes()?;
+        let windowed_cuda = policy.windowed_cuda_image_max_peak_kv_bytes.is_some();
+        if windowed_peak_kv_bytes.is_some() {
+            ensure!(
+                selection_mmproj.is_some()
+                    && policy.kv_storage == super::ImportedKvStorage::Float32
+                    && !policy.fixed_attention
+                    && !policy.has_source_configs()
+                    && config.native_decode_batch.unwrap_or(1) == 1
+                    && matches!(config.speculative_mode, crate::SpeculativeMode::None)
+                    && config.draft_model.is_none(),
+                "windowed image worker requires one sequence, Float32 append KV, the original decoder and its mmproj, and no extra source configuration or speculation"
+            );
+            ensure!(
+                if windowed_cuda {
+                    matches!(
+                        config.native_device.as_ref(),
+                        Some(crate::NativeDecodeDevice::Cuda { .. })
+                    ) && crate::config::resolve_native_decode_batch(config.native_decode_batch)?
+                        == 1
+                } else {
+                    device == crate::NativeDecodeDevice::Cpu
+                },
+                "windowed Host KV requires Native CPU; disposable windowed Device KV requires an explicit single-sequence Native CUDA device"
+            );
+        }
         if selection_mmproj.is_some() {
             ensure!(
                 matches!(config.speculative_mode, crate::SpeculativeMode::None)
@@ -914,17 +1034,24 @@ impl PreparedImport {
                     format!("index mmproj companion {}", selection.anchor().display())
                 })?;
                 super::gguf_sources::validate_source_order(selection, &group)?;
-                let frontend = gguf::mmproj_frontend(&group.index().index).with_context(|| {
-                    format!(
-                        "select mmproj source frontend for {}",
-                        selection.anchor().display()
-                    )
-                })?;
+                // Explicit windowed input selects only the checked vision
+                // role. The automatic path must still reject unsupported
+                // audio in a legacy combined companion.
+                let frontend = windowed_peak_kv_bytes
+                    .is_none()
+                    .then(|| gguf::mmproj_frontend(&group.index().index))
+                    .transpose()
+                    .with_context(|| {
+                        format!(
+                            "select mmproj source frontend for {}",
+                            selection.anchor().display()
+                        )
+                    })?;
                 Ok::<_, anyhow::Error>((group, frontend))
             })
             .transpose()?;
         let audio_frontend = matches!(
-            companion_group.as_ref().map(|(_, frontend)| frontend),
+            companion_group.as_ref().and_then(|(_, frontend)| *frontend),
             Some(gguf::MmprojFrontend::RealtimeAudio)
         );
         let selections = config_selections(policy)?;
@@ -1024,6 +1151,14 @@ impl PreparedImport {
             format,
         };
         let tokenizer_product = asset.load_from_gguf_source(source)?;
+        let windowed_delimiters = windowed_peak_kv_bytes
+            .map(|_| {
+                crate::multimodal::windowed_image::ImagePromptTokens::from_decoder(
+                    &group,
+                    &tokenizer_product,
+                )
+            })
+            .transpose()?;
         let tokenizer = tokenizer_product.tokenizer;
         let chat_template = match (
             index.metadata.get("tokenizer.chat_template"),
@@ -1111,12 +1246,16 @@ impl PreparedImport {
         } else {
             parsed_configs.get(HF_CONFIG)
         };
-        let module = gguf::resolve(&group, options, decoder_config)
-            .context("resolve original GGUF semantic roles once")?;
+        let module = if windowed_peak_kv_bytes.is_some() {
+            gguf::resolve_mrope(&group, options)
+        } else {
+            gguf::resolve(&group, options, decoder_config)
+        }
+        .context("resolve original GGUF semantic roles once")?;
         if policy.fixed_attention {
             ensure!(
                 sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
-                    && module.supports_attention_mask()
+                    && !module.is_non_causal_encoder()
                     && module.decision_config().is_none()
                     && config.mmproj.is_none()
                     && config.context_limit.is_some()
@@ -1187,6 +1326,7 @@ impl PreparedImport {
                 companion_selection: None,
                 image_geometry: None,
                 audio_geometry: None,
+                windowed_image: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1264,6 +1404,7 @@ impl PreparedImport {
                 companion_selection: None,
                 image_geometry: None,
                 audio_geometry: None,
+                windowed_image: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1556,6 +1697,7 @@ impl PreparedImport {
                 .transpose()?,
             image_geometry: None,
             audio_geometry: None,
+            windowed_image: None,
             adapter_product,
             directory,
             metadata,
@@ -1579,42 +1721,74 @@ impl PreparedImport {
         };
         if let Some((group, frontend)) = companion_group {
             let product = paired_product.context("paired task graph was not retained")?;
-            match frontend {
-                gguf::MmprojFrontend::Vision => super::prepared_image::attach(
+            if let Some(max_peak_kv_bytes) = windowed_peak_kv_bytes {
+                let worker = crate::multimodal::windowed_image::WindowedImageWorker::new(
+                    &group,
+                    crate::multimodal::windowed_image::WindowedImageOptions {
+                        build: options,
+                        load_limits: config.onnx_load_limits,
+                        max_encoded_bytes: std::num::NonZeroUsize::new(
+                            crate::multimodal::MAX_ENCODED_MEDIA_BYTES,
+                        )
+                        .expect("positive media byte ceiling"),
+                        max_peak_kv_bytes,
+                    },
+                    if windowed_cuda {
+                        nxrt_memory_api::Tier::Device
+                    } else {
+                        nxrt_memory_api::Tier::Host
+                    },
+                    windowed_delimiters
+                        .context("windowed worker lost its decoder-owned delimiters")?,
+                    &product,
+                )?;
+                super::prepared_image::attach_windowed_image(
                     &mut imported,
                     product,
                     metadata_document,
-                    &group,
+                    worker,
                     config,
-                    control,
-                )?,
-                gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
-                    &mut imported,
-                    product,
-                    metadata_document,
-                    &group,
-                    config,
-                    control,
-                )?,
-                gguf::MmprojFrontend::VisionAndAudio => {
-                    super::prepared_image::attach_vision_and_audio(
+                )?;
+            } else {
+                match frontend
+                    .context("ordinary paired GGUF load lost its admitted mmproj frontend")?
+                {
+                    gguf::MmprojFrontend::Vision => super::prepared_image::attach(
                         &mut imported,
                         product,
                         metadata_document,
                         &group,
                         config,
                         control,
-                    )?
+                    )?,
+                    gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
+                        &mut imported,
+                        product,
+                        metadata_document,
+                        &group,
+                        config,
+                        control,
+                    )?,
+                    gguf::MmprojFrontend::VisionAndAudio => {
+                        super::prepared_image::attach_vision_and_audio(
+                            &mut imported,
+                            product,
+                            metadata_document,
+                            &group,
+                            config,
+                            control,
+                        )?
+                    }
+                    gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
+                        &mut imported,
+                        product,
+                        metadata_document,
+                        &group,
+                        &parsed_configs,
+                        options,
+                        policy.metadata_bytes.get(),
+                    )?,
                 }
-                gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
-                    &mut imported,
-                    product,
-                    metadata_document,
-                    &group,
-                    &parsed_configs,
-                    options,
-                    policy.metadata_bytes.get(),
-                )?,
             }
             control.check(ModelLoadPhase::BuildGraph)?;
             imported.verify_sources_unchanged()?;

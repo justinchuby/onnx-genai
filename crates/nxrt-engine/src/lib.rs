@@ -8,8 +8,6 @@
 //! - Logit processors (sampling)
 //! - Speculative decoding (acceleration)
 
-#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-pub mod apple;
 mod context_limit;
 pub use context_limit::ContextLimitError;
 pub(crate) mod batched;
@@ -331,6 +329,8 @@ pub use constraint_workspace::PreparedConstraint;
 
 /// Execution-side metrics, independent of HTTP response publication.
 pub mod execution_metrics;
+mod serving;
+pub use serving::{BatchReceiver, GenerationMedia, ServingCallbacks, ServingRequest};
 mod token_batch;
 pub use token_batch::{
     CommittedTokenBatch, CommittedTokenEvents, TokenBatchPermit, TokenBatchSink,

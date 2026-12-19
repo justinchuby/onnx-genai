@@ -11,112 +11,72 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Execution Backends
 
 > [!summary] 回答的问题
-> ORT 后端与原生(native)后端有什么区别?execution provider 又落在哪里?
+> 原生 nxrt 和 ONNX Runtime 有什么区别？选了后端以后，怎样选择设备？
 
 ## 三个容易混淆的概念
 
 | 概念 | 含义 |
 |---|---|
-| Generation engine | 拥有 prompt/decode/sampling/session 语义 |
-| Decode backend | 通过 ORT 或原生 nxrt 执行模型的单步 |
-| Execution Provider(执行提供者,EP) | 为某类设备(如 CPU 或 CUDA)实现/认领图算子 |
+| 生成引擎 | 处理 prompt、调度、采样以及对话状态 |
+| 执行后端 | 决定由原生 nxrt 还是 ONNX Runtime 来执行模型 |
+| 执行提供方（execution provider，EP） | 为 CPU、GPU 或其他设备提供可执行的内核，并声明能执行哪些图节点或分区 |
 
-后端(backend)不等于设备(device)。原生 CUDA 指的是“使用 CUDA EP 的 nxrt
-后端”;ORT CUDA 指的是“配置了其 CUDA provider 的 ONNX Runtime 后端”。
+“原生 CUDA”和“ORT CUDA”都可以用 NVIDIA GPU，但前者的图由 nxrt 执行，
+后者由 ONNX Runtime 执行。比较这两条路径时，要同时说清后端和 EP。
 
 ## ORT 后端
 
-ORT 路径通过 `nxrt-ort` 使用 ONNX Runtime session。
-
-其优势包括:
-
-- 成熟的算子与模型覆盖;
-- 现有的 ORT execution-provider 生态;
-- 强有力的对齐/参考路径;
-- 成熟的图优化与运行时行为。
-
-generation engine 仍然拥有外层的 token 循环、调度、sampling 与 session 语义;
-ORT 负责图执行。
+选择 `--backend ort` 后，`nxrt-ort` 把图执行交给 ONNX Runtime。生成引擎仍负责
+token 循环和采样。这个后端适合使用已有的 ORT provider，也常用于和原生执行比较结果。
+运行时与相应 provider 需要单独安装，见 [CLI 使用说明](../../crates/nxrt-cli/README.md)。
 
 ## 原生 nxrt 后端
 
-原生路径使用 `nxrt-session` 与 `onnx-runtime-*` 技术栈:
+CLI 默认使用原生后端，典型本地配置从 CPU 开始：
 
 ```text
-ONNX/model package
-    ↓
-loader → IR → shape inference → optimization
-    ↓
-placement / EP claims / kernel compilation
-    ↓
-memory plan + executor
-    ↓
-CPU, CUDA or plugin EP kernels
+模型 → 加载、形状推断与图优化
+     → Session 选择 EP、组织分区和传输
+     → Executor 编译并运行选定的图
+     → EP 提供设备内核
 ```
 
-它对以下方面提供直接控制:
-
-- 图 IR 与 layout;
-- kernel 选择与放置;
-- activation planning;
-- 设备传输与 fence;
-- CUDA graph capture;
-- VMM 支撑的分配;
-- 追踪与分阶段 profiling。
-
-原生并不自动意味着更快。覆盖度、kernel 质量、图形状、硬件、capture 状态与内存
-策略都会产生影响。
+这条路径可以直接控制图优化、设备放置、缓冲区和 CUDA 图回放等机制。实际速度取决于
+模型形状、内核覆盖、硬件和内存策略；使用同一块 GPU 也不意味着两条路径的执行计划相同。
 
 ## Execution provider
 
-`nxrt-ep-api` 定义了原生 EP/kernel 与 `SharedWeightGroup` 契约。具体的原生
-provider 包括 CPU、CUDA 与 QAIRT/QNN（HTP NPU + Adreno GPU）；动态插件 crate 桥接
-Drift 与外部 ORT 风格 provider。`nxrt-session` 提供按需接入的
-`PlacementPlanner`，可结合 `nxrt-cost-model` 与可选内存预算完成异构凸分区放置。
+CPU、CUDA 和 QNN 是工作区内的原生 EP；Drift 和 Linux AMD GPU 也有可由原生
+Session 加载的动态插件。插件还可以通过 ORT 的插件接口接入，不同入口能用到的功能
+取决于各自的 ABI 和设备能力。
 
-一个 EP 通常拥有或提供:
-
-- 设备身份与能力;
-- 算子支持与 kernel factory;
-- 设备 context 与 stream;
-- 分配/拷贝/提交机制;
-- graph-capture 行为;
-- 同步与释放顺序。
-
-它不应拥有 generation policy、请求优先级或全局逐出(eviction)选择。
+EP 负责能力判断、内核编译和设备工作提交。原生 Session 可以按指定的 EP 顺序挑选
+执行方，也能在配置了异构放置时为不同分区选择不同 EP。调用方可以在构建会话时提供
+放置约束和已标定的成本模型。比如，一个加速器能运行矩阵乘但不能运行某个形状算子；
+如果配置允许混合放置，Session 可以把剩余工作交给 CPU，并安排跨分区的数据传输。
 
 ## 后端/设备选择
 
-CLI 支持分别选择后端与 EP。更换模型、后端或 EP 需要重新加载,因为 session 是针对
-某种图执行策略构建的,无法简单地把它的活动状态迁移到另一个 provider。
-
-在编译/可用的前提下,环境变量与 CLI 配置可以选择 CPU、CUDA、WebGPU、CoreML 或
-插件 provider。请求了不可用的 provider 会明确失败,除非显式启用了 fallback。
-
-## 为什么两条路径都保留
-
-1. **对齐:** ORT 为原生正确性调查提供参考。
-2. **覆盖:** 原生不支持的算子仍可通过 ORT 或异构/插件路径获得。
-3. **性能实验:** nxrt 暴露 planner、kernel 与内存选择。
-4. **生态兼容:** 插件 EP 工作保护了对既有硬件后端的访问。
-5. **渐进迁移:** generation 特性可保持后端无关。
+先选择图执行后端，再为它选择可用的设备和 provider。使用原生 CUDA 需要相应的
+构建 feature、兼容硬件和运行库；使用动态插件需要匹配的插件库。会话在加载时绑定
+执行策略，更换后端或 EP 要重新加载会话。要确认模型确实跑在目标设备上，可以查看
+实际分区和回退报告，而不是只看启动参数。
 
 ## 正确地比较性能
 
-> [!warning] 只看后端标签是不够的
-> 只有在模型、精度、EP/设备、batch、上下文、内存策略、graph capture、线程与系统
-> 竞争都被固定并报告时,“原生 vs ORT”才有意义。
+比较原生与 ORT 时，先固定模型产物、精度、设备、批大小和上下文长度，再报告图回放、
+线程和内存策略。这样读者才能判断差异来自哪里。
 
 从这里开始:
 
 - [`docs/benchmarks/README.md`](../../docs/benchmarks/README.md)
-- [`docs/execution/NATIVE_CUDA_DECODE.md`](../../docs/execution/NATIVE_CUDA_DECODE.md)
+- [原生 CUDA 与 ORT CUDA 的构建选择](../../docs/build-features.md)
 - [`docs/execution/CUDA_EP_STATUS.md`](../../docs/execution/CUDA_EP_STATUS.md)
 - [`docs/execution/EP_CONFORMANCE.md`](../../docs/execution/EP_CONFORMANCE.md)
 

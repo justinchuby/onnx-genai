@@ -1,7 +1,7 @@
 # Bare GGUF in-memory construction
 
-The Native CPU model front door opens a regular immutable GGUF source and builds
-an executable typed graph with canonical inference metadata in memory. Shared
+Native GGUF import opens an immutable GGUF source and builds an executable
+typed graph with canonical inference metadata in memory. Shared
 Rust builders live in `nxrt-mobius`; GGUF is an input frontend. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
@@ -13,11 +13,14 @@ require complete typed implementations. Unsupported source semantics
 fail with their actual field. The former bounded graph recipes remain regression
 oracles, rather than the production architecture expansion mechanism.
 
-Native placement resolves once from actual session options and explicit device
-overrides. An unset device is admitted when the canonical resolver selects CPU;
-the prepared capability retains that placement for loading and worker reuse.
-A resolved/explicit accelerator remains outside the current direct-import CPU integration and refuses
-before source admission, without silently selecting CPU.
+The loader resolves the native device from session options and explicit
+overrides before admitting the source, then retains that choice for worker
+reuse. Direct import supports CPU, built-in CUDA in `native-cuda` builds,
+hybrid expert placement, and compatible native plugin placement. The selected
+route must be available and admit the model's graph and weight bindings. An
+unsupported or unavailable device does not silently select CPU. ONNX Runtime
+reference execution uses a compatible model package or exported graph rather
+than the admitted bare GGUF source.
 
 For legacy GGUF companions declaring `clip.has_llava_projector`, the
 `clip.vision.projection_dim` field describes CLIP's own head. The separate
@@ -105,6 +108,74 @@ declared `qwen2vl.rope.dimension_sections` into an explicit INT64
 caller supplies the rotary continuation coordinate independently of the
 physical KV length. Ordinary GGUF builds retain the linear position contract;
 this opt-in graph does not enable multimodal serving.
+
+For an explicit Native CPU image request, `WindowedImageSession` pairs
+admitted decoder and projector sources. It accepts one encoded still-image
+prefill with caller-tokenized text and its image delimiters, then text-only
+appends. The decoder's own embedded `tokenizer.chat_template` must render one
+typed image as a literal opener, placeholder and closer, all distinct special
+tokens in its tokenizer. The complete image probe must contain this triple
+exactly once at the image boundary, and the text control must contain none of
+those tokens. A companion config cannot supply or override these
+roles. Remove the placeholder, keeping the opener and closer immediately around
+the feature insertion. Text-only appends must not contain any of the three
+image tokens. This checks token placement, not how the caller rendered the
+prompt. The same byte-bound image plan
+supplies the projected row count and rotary coordinates. The session returns
+last-row logits and keeps physical KV rows separate from rotary continuation.
+Set `WindowedImageOptions::max_peak_kv_bytes`
+to cap the combined Host payload of committed and replacement K/V tensors.
+Requests exceeding that cap are rejected before allocating the position tape,
+decoding pixels, or executing an append, independently of the physical context
+limit. The cap is not a memory reservation and does not include weights,
+activations, or workspace.
+This API is not a CLI or HTTP serving route and does not admit audio or mixed
+media.
+
+For an explicit Native CPU Engine worker, prepare the original GGUF and its
+windowed `mmproj` with `GgufImportPolicy::windowed_image_max_peak_kv_bytes`.
+Call `Engine::generate_windowed_cpu` with an optional `WindowedImageInput`
+for a stateless image or text request. The Engine binds the prefill tape and
+rotary continuation together after checking the exact splice, context, and
+peak Host KV including retained rollback state. It acquires a scheduler slot
+and the existing Native rollback reservation before decoding pixels or running
+the projector. If projection fails or the caller cancels before projection,
+the prior decoder is not reset.
+The supplied byte slice is bounded before preprocessing;
+this cap is not process RSS accounting. Raw workflow inputs cannot enter this
+route.
+
+To opt into one still image per stateless `/v1/chat/completions` request:
+
+```sh
+nxrt serve /read-only/models/model.gguf --backend native --device cpu \
+  --mmproj /read-only/models/mmproj.gguf \
+  --gguf-windowed-image-max-peak-kv-bytes 1073741824
+```
+
+Send one `image_url` part with text in the user message and request only one
+completion (`n` or `n_cmpl` set to 1, or omitted). The decoder's original template
+must render its image markers, which the server checks before fetching the image.
+Prompt usage counts the exact image features. After a successful turn the
+stateless image KV is retired before response content is published.
+Use a separate ordinary decoder for text-only serving. Responses and Messages
+endpoints do not admit this opt-in image path, nor does it admit audio, mixed
+media, persistent sessions, slots, or CUDA.
+
+The separate Engine-only `GgufImportPolicy::windowed_cuda_image_max_peak_kv_bytes`
+opt-in requires an explicit single-sequence Native CUDA device with governed,
+on-demand Device allocation. Bind the original decoder template and image with
+`PreparedModel::prepare_windowed_chat_prompt` and call
+`Engine::generate_prepared_windowed_cuda` on a dedicated empty Engine. The
+projector and embedding/position producer run on Host; only the decoder runs
+on CUDA, through eager routed inputs without CPU decoder fallback. A request
+retires its logical KV owner on success or failure instead of publishing a
+reusable cache. The worker also enforces the loaded decoder's hard physical
+context before projection and shortens the output budget to the remaining
+context. The byte ceiling bounds the logical KV payload; the Device
+governor separately accounts for actual allocations, including reusable
+physical capacity. This opt-in does not enable CUDA image HTTP, capture,
+speculation, audio, mixed media, or named continuation.
 
 ## Resources
 

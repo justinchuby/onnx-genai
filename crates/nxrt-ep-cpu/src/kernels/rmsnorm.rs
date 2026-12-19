@@ -390,6 +390,64 @@ impl RmsNormKernel {
 }
 
 impl Kernel for RmsNormKernel {
+    fn try_execute_with_addend(
+        &self,
+        inputs: &[TensorView<'_>],
+        addend: &TensorView<'_>,
+        output: &mut TensorMut<'_>,
+    ) -> Result<bool> {
+        use nxrt_ep_api::tensor::host::contiguous_f32_slice;
+        let [x, scale] = inputs else { return Ok(false) };
+        let Some(&width) = x.shape.last() else {
+            return Ok(false);
+        };
+        if !matches!(self.kind, RmsKind::Standard)
+            || self.axis != -1
+            || width == 0
+            || scale.shape != [width]
+            || x.shape != addend.shape
+            || x.shape != output.shape
+            || [x, scale, addend].into_iter().any(|v| {
+                v.is_absent()
+                    || !v.device.is_host_accessible()
+                    || !crate::dtype::can_borrow_dense::<f32>(v)
+            })
+            || output.is_absent()
+        {
+            return Ok(false);
+        }
+        output.validate()?;
+        let x = contiguous_f32_slice(x)?;
+        let scale = contiguous_f32_slice(scale)?;
+        let skip = contiguous_f32_slice(addend)?;
+        let reads = [
+            slice_byte_range(x),
+            slice_byte_range(scale),
+            slice_byte_range(skip),
+        ];
+        if x.is_empty() || !output_direct_write_eligible(output, x.len(), &reads) {
+            return Ok(false);
+        }
+        // SAFETY: the validated dense, aligned Host output covers exactly x.len()
+        // elements and is disjoint from every input. Every slot is written once.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<f32>>(), x.len())
+        };
+        // Keep the reduction identical to the unfused kernel. Publish directly
+        // in the caller's thread without starting a worker team per tile.
+        for ((row, residual), dst) in x
+            .chunks_exact(width)
+            .zip(skip.chunks_exact(width))
+            .zip(out.chunks_exact_mut(width))
+        {
+            let mean_sq = super::simd_sumsq::sum_of_squares(row) / width as f32;
+            let inv = 1.0 / (mean_sq + self.epsilon).sqrt();
+            for (((d, &v), &s), &r) in dst.iter_mut().zip(row).zip(scale).zip(residual) {
+                d.write(r + (v * inv) * s);
+            }
+        }
+        Ok(true)
+    }
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -1711,6 +1769,84 @@ mod tests {
                 want.to_bits(),
                 "0-ULP mismatch at element {idx}: got {got}, want {want}"
             );
+        }
+    }
+
+    #[test]
+    fn rms_add_preserves_separate_rounding_and_declines_broadcast_and_overlap() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let kernel = RmsNormKernel {
+            kind: RmsKind::Standard,
+            axis: -1,
+            epsilon: 1e-5,
+        };
+        for width in [1, 19, 256] {
+            let shape = [3, width];
+            let strides = [width as i64, 1];
+            let n = width * 3;
+            let values: Vec<_> = (0..n).map(|i| (i as f32 - 11.) * 0.147).collect();
+            let x = Owned::f32(&shape, &values);
+            let scales: Vec<_> = (0..width).map(|i| i as f32 * 0.047 - 0.5).collect();
+            let scale = Owned::f32(&[width], &scales);
+            let args = [x.view(), scale.view()];
+            let mut baseline = Owned::f32(&shape, &vec![0.; n]);
+            let mut scratch = vec![0f32; n];
+            kernel
+                .run(
+                    &args,
+                    &mut [baseline.view_mut()],
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(scratch.as_mut_ptr().cast()),
+                        n * 4,
+                    )),
+                )
+                .unwrap();
+            let residual: Vec<_> = (0..n).map(|i| 1.13 - i as f32 * 0.0023).collect();
+            let skip = Owned::f32(&shape, &residual);
+            let mut dst = vec![-17f32; n + 2];
+            let ptr = dst.as_mut_ptr();
+            let mut out = TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(4);
+            let overlap = TensorView::new(
+                DevicePtr(ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            assert!(
+                !kernel
+                    .try_execute_with_addend(&args, &overlap, &mut out)
+                    .unwrap()
+            );
+            assert!(
+                !kernel
+                    .try_execute_with_addend(&args, &scale.view(), &mut out)
+                    .unwrap()
+            );
+            assert!(
+                !kernel
+                    .try_execute_with_addend(&[x.view(), skip.view()], &skip.view(), &mut out)
+                    .unwrap()
+            );
+            assert!(dst.iter().all(|&v| v == -17.));
+            assert!(
+                kernel
+                    .try_execute_with_addend(&args, &skip.view(), &mut out)
+                    .unwrap()
+            );
+            assert_eq!(dst[0], -17.);
+            assert_eq!(dst[n + 1], -17.);
+            for ((&got, r), v) in dst[1..].iter().zip(residual).zip(baseline.to_f32()) {
+                assert_eq!(got.to_bits(), (r + v).to_bits());
+            }
         }
     }
 

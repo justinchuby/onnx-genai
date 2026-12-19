@@ -513,3 +513,66 @@ fn q8_activation_uses_the_ggml_reference_reciprocal_and_halfway_rule() {
         &[127, 5, (-5i8) as u8]
     );
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn direct_strips_keep_projection_bits_and_bound_writes() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let arithmetic = ActivationArithmetic::Float32;
+        let grouped = PackedProjectionPlan::for_current_pool(arithmetic);
+        for (rows, k, n) in [(8, 33, 4), (65, 1024, 33), (19, 1025, 34), (9, 1536, 35)] {
+            let direct = PackedProjectionPlan::for_matrix(arithmetic, rows, k, n);
+            assert!(matches!(direct, PackedProjectionPlan::Strips(_)));
+            let required = direct.layout(rows, k, n).unwrap().bytes() / 4;
+            let old = grouped.layout(rows, k, n).unwrap().bytes() / 4;
+            assert!(required + rows * n <= old);
+            let input: Vec<_> = (0..rows * k).map(|i| (i % 29) as f32 / 13. - 1.).collect();
+            let bias: Vec<_> = (0..n).map(|i| i as f32 / 23.).collect();
+            for format in [
+                BlockFormat::Onnx(Format::Q4_0),
+                BlockFormat::Onnx(Format::Q5_0),
+            ] {
+                let packed = weights(format, k, n);
+                for offsets in [None, Some(bias.as_slice())] {
+                    let run = |plan: PackedProjectionPlan, size, out: &mut [f32]| {
+                        let mut scratch = vec![f32::NAN; size];
+                        plan.project(
+                            format,
+                            &packed,
+                            &input,
+                            rows,
+                            k,
+                            n,
+                            offsets,
+                            &mut ProjectionScratch::test_binding(&mut scratch),
+                            out,
+                        )
+                    };
+                    let mut expected = vec![0.; rows * n];
+                    run(grouped, old, &mut expected).unwrap();
+                    let mut guarded = vec![77.; rows * n + 2];
+                    if required > 0 {
+                        assert!(run(direct, required - 1, &mut guarded[1..=rows * n]).is_err());
+                    }
+                    assert!(run(direct, required, &mut guarded[1..rows * n]).is_err());
+                    assert!(guarded.iter().all(|&x| x == 77.));
+                    run(direct, required, &mut guarded[1..=rows * n]).unwrap();
+                    assert_eq!((guarded[0], guarded[rows * n + 1]), (77., 77.));
+                    for (a, b) in guarded[1..].iter().zip(&expected) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                }
+            }
+        }
+        for (m, k, n) in [(1, 32, 64), (7, 128, 16), (8, 0, 32), (9, 64, 3)] {
+            assert!(matches!(
+                PackedProjectionPlan::for_matrix(arithmetic, m, k, n),
+                PackedProjectionPlan::Float32(_)
+            ));
+        }
+    });
+}

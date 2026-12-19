@@ -12,7 +12,7 @@ use std::{
 use mldrift_sys::v5 as ffi;
 use nxrt_ep_api::{EpError, Result};
 
-/// Private operator domain for Drift whole-graph internal fused operators.
+/// Private operator domain for Drift-internal fused operators.
 /// Kept distinct from shared `pkg.nxrt._private` cross-EP operators.
 pub(crate) const DRIFT_DOMAIN: &str = "pkg.nxrt._private.drift";
 
@@ -30,6 +30,7 @@ pub(crate) mod session_graph;
 mod share_indices;
 mod stream_writeback;
 mod tail_state;
+pub(crate) mod transpose_matmul;
 mod visibility;
 use builder::{Executable, Tensor};
 

@@ -473,7 +473,10 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
 // Pass 2: CpuBlockQuantizedShortConvFusion
 // ═════════════════════════════════════════════════════════════════════════════
 
-pub struct CpuBlockQuantizedShortConvFusion;
+#[derive(Default)]
+pub struct CpuBlockQuantizedShortConvFusion {
+    boundary: Option<nxrt_ir::graph_rewrite::FusionBoundary>,
+}
 
 struct ShortConvSplitMatch {
     pieces: [ValueId; 3],
@@ -644,6 +647,10 @@ fn match_bcx_three_way_split(
 impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
     fn name(&self) -> &str {
         "CpuBlockQuantizedShortConvFusion"
+    }
+
+    fn set_fusion_boundary(&mut self, boundary: nxrt_ir::graph_rewrite::FusionBoundary) {
+        self.boundary = Some(boundary);
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
@@ -996,6 +1003,16 @@ impl OptimizationPass for CpuBlockQuantizedShortConvFusion {
             banks.extend(folded_out_proj.as_ref().map(|out_p| out_p.arithmetic));
             stamp_fused_bank_arithmetics(&mut fused.attributes, &banks, stream_rows);
 
+            // Both banks would disappear into one kernel. Let later passes
+            // consider them separately before changing any graph edges.
+            if let Some(keep) = &self.boundary
+                && (keep(graph, graph.node(in_proj_id), &fused)
+                    || folded_out_proj
+                        .as_ref()
+                        .is_some_and(|out| keep(graph, graph.node(out.node_id), &fused)))
+            {
+                continue;
+            }
             graph.insert_node(fused);
             if let Some(ref out_p) = folded_out_proj {
                 graph.remove_node(out_p.node_id);
@@ -1954,7 +1971,7 @@ mod tests {
         // Missing opset (empty opset_imports and `conv.version == None`) must fail closed.
         sc_graph.clear_opset_imports();
         let sc_nodes_unimported = sc_graph.nodes().len();
-        CpuBlockQuantizedShortConvFusion
+        CpuBlockQuantizedShortConvFusion::default()
             .run(&mut sc_graph, &ctx)
             .unwrap();
         assert_eq!(
@@ -1965,7 +1982,7 @@ mod tests {
 
         // Once default-domain opset >= 29 is imported (`dilation` requires opset 29), ShortConv fuses.
         sc_graph.set_opset_import(String::new(), 29);
-        CpuBlockQuantizedShortConvFusion
+        CpuBlockQuantizedShortConvFusion::default()
             .run(&mut sc_graph, &ctx)
             .unwrap();
         assert_eq!(sc_graph.nodes().len(), 1);
@@ -1981,6 +1998,23 @@ mod tests {
             sc_node.attr("piece_order").and_then(Attribute::as_ints),
             Some(&[0, 2, 1][..])
         );
+    }
+
+    #[test]
+    fn shortconv_checks_each_bank_before_replacing_the_chain() {
+        for width in [96, 32, 64] {
+            let (mut graph, _, y, state) = shortconv_graph(None, None);
+            let nodes = graph.nodes().len();
+            let mut pass = CpuBlockQuantizedShortConvFusion::default();
+            pass.set_fusion_boundary(std::sync::Arc::new(move |_, source, replacement| {
+                assert_eq!(replacement.op_type, OP_SHORTCONV);
+                assert_eq!(replacement.outputs(), vec![Some(y), Some(state)]);
+                source.attr("N").and_then(Attribute::as_int) == Some(width)
+            }));
+            pass.run(&mut graph, &PassContext::new()).unwrap();
+            assert_eq!(graph.nodes().len(), if width == 64 { 1 } else { nodes });
+            graph.validate().unwrap();
+        }
     }
 
     fn bank_arithmetic_names(node: &Node) -> Option<Vec<String>> {
@@ -2001,7 +2035,7 @@ mod tests {
 
         // Uniform integer banks: node-level arithmetic, no per-bank override.
         let (mut uniform, _, _, _) = shortconv_graph(Some(b"q8_0"), Some(b"q8_0"));
-        CpuBlockQuantizedShortConvFusion
+        CpuBlockQuantizedShortConvFusion::default()
             .run(&mut uniform, &ctx)
             .unwrap();
         assert_eq!(uniform.nodes().len(), 1);
@@ -2025,7 +2059,7 @@ mod tests {
 
         // Mixed banks: float32 base with explicit per-bank choices.
         let (mut mixed, _, _, _) = shortconv_graph(Some(b"q8_0"), None);
-        CpuBlockQuantizedShortConvFusion
+        CpuBlockQuantizedShortConvFusion::default()
             .run(&mut mixed, &ctx)
             .unwrap();
         assert_eq!(mixed.nodes().len(), 1);
@@ -2039,7 +2073,7 @@ mod tests {
         // Unimplemented pairing (q8_k on Q8_0) must not fuse.
         let (mut refused, _, _, _) = shortconv_graph(Some(b"q8_k"), None);
         let before = refused.nodes().len();
-        CpuBlockQuantizedShortConvFusion
+        CpuBlockQuantizedShortConvFusion::default()
             .run(&mut refused, &ctx)
             .unwrap();
         assert_eq!(refused.nodes().len(), before);
@@ -2426,7 +2460,7 @@ mod tests {
             sc_graph.add_output(spresent);
 
             let sc_nodes_before = sc_graph.nodes().len();
-            CpuBlockQuantizedShortConvFusion
+            CpuBlockQuantizedShortConvFusion::default()
                 .run(&mut sc_graph, &ctx)
                 .unwrap();
             assert_eq!(

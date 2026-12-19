@@ -158,9 +158,17 @@ pub struct TemplateFunction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TemplateContentPart {
-    Text { text: String },
-    MediaMarker { text: String },
-    ToolReference { name: String },
+    Text {
+        text: String,
+    },
+    /// One structural image slot. No bytes or fetchable locator enter the template.
+    Image,
+    MediaMarker {
+        text: String,
+    },
+    ToolReference {
+        name: String,
+    },
 }
 impl TemplateContent {
     /// Plain prompt paths cannot interpret model-authored tool references.
@@ -173,6 +181,7 @@ impl TemplateContent {
                 for part in parts {
                     match part {
                         TemplateContentPart::Text { text: value } | TemplateContentPart::MediaMarker { text: value } => text.push_str(value),
+                        TemplateContentPart::Image => return Err(ModelIoError::InvalidArgument("a typed image slot requires a model-authored image template; do not flatten it into text".into())),
                         TemplateContentPart::ToolReference { .. } => return Err(ModelIoError::InvalidArgument("tool_reference content requires a chat template that renders typed references; provide a model-authored template instead of a plain prompt".into())),
                     }
                 }

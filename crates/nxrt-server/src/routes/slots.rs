@@ -77,7 +77,7 @@ fn query(value: Result<Query<SlotQuery>, QueryRejection>) -> Result<SlotQuery, A
 }
 async fn model(state: &AppState, query: &SlotQuery) -> Result<Arc<ModelHandle>, ApiError> {
     let handle = super::llama::queried_model(state, &query.model).await?;
-    if !handle.engine.native_slots.iter().any(Option::is_some) {
+    if handle.engine.slot_ids().next().is_none() {
         return Err(unsupported(
             "this model executor has no admitted serial Native slot; select a single-sequence Native decoder",
         ));
@@ -92,14 +92,9 @@ pub(crate) async fn list(
     let query = query(input)?;
     let model = model(&state, &query).await?;
     let mut slots = Vec::new();
-    for (index, native) in model.engine.native_slots.iter().enumerate() {
-        if native.is_none() {
-            continue;
-        }
-        let slot = model
-            .engine
-            .slot_status(crate::worker::WorkerId::new(index))
-            .map_err(operation_error)?;
+    for worker in model.engine.slot_ids() {
+        let index = worker.index();
+        let slot = model.engine.slot_status(worker).map_err(operation_error)?;
         slots.push(json!({"id":index,"is_processing":slot.is_processing,"n_past":slot.n_past,"n_ctx":slot.n_ctx.unwrap_or(0)}));
     }
     if !query.fail_on_no_slot.is_empty() && slots.iter().all(|slot| slot["is_processing"] == true) {

@@ -70,7 +70,7 @@ pub(crate) async fn models(
             can_remove: owned,
             source: source_label,
         });
-        if state.config.speculative_aliases
+        if state.runtime.config.speculative_aliases
             && let Some(loaded) = handle.as_ref()
             && let Ok(pool_status) = loaded
                 .engine
@@ -198,9 +198,9 @@ pub(crate) async fn debug_config(
         workflow_components: facts.components,
         workflow_graph_components: facts.graph_components,
         workflow_declares_generation_loop: facts.declares_generation_loop,
-        max_output_tokens: state.config.max_output_tokens,
-        max_sessions: state.config.max_sessions,
-        max_queue_depth: state.config.max_queue_depth,
+        max_output_tokens: state.runtime.config.max_output_tokens,
+        max_sessions: state.runtime.config.max_sessions,
+        max_queue_depth: state.runtime.config.max_queue_depth,
         parallel: handle.engine.parallel_policy.resolved,
         parallel_policy: handle.engine.parallel_policy.clone(),
         model_max_context: handle.model_max_context,
@@ -260,7 +260,7 @@ pub(crate) async fn debug_kv(
         active_batch_size: snapshot.current_batch_size,
         pending_queue_depth: snapshot.pending_requests,
         available_admission_slots: handle.engine.generation_capacity.available_permits(),
-        rejected_requests: snapshot.rejections,
+        rejected_requests: crate::metrics::rejections(),
         engine_kv_introspection: "unavailable: engine does not yet expose KV page statistics",
         batch_supported: batching.supported,
         effective_max_batch: batching.effective_max_batch as u64,
@@ -334,7 +334,7 @@ pub(crate) async fn admin_set_vram_limit(
 pub(crate) async fn debug_profile(
     State(state): State<AppState>,
 ) -> Result<Json<DebugProfileResponse>, ApiError> {
-    let stages = nxrt_ort::profile::snapshot()
+    let stages = nxrt_serving::profile::snapshot()
         .into_iter()
         .map(|stage| ProfileStage {
             stage: stage.stage,
@@ -358,7 +358,7 @@ pub(crate) async fn debug_profile(
         })
         .collect();
     Ok(Json(DebugProfileResponse {
-        collecting: nxrt_ort::profile::enabled(),
+        collecting: nxrt_serving::profile::enabled(),
         note: "Stage totals accumulate across every request this process has served. Run with ONNX_GENAI_PROFILE=1 to collect them.",
         stages,
         memory_strategy_plans,
@@ -367,8 +367,8 @@ pub(crate) async fn debug_profile(
 
 pub(crate) async fn debug_trace() -> Json<DebugTraceResponse> {
     let latest_trace_id = crate::metrics::latest_trace_id();
-    let recorded_events = perfetto_event_count();
-    let collecting = nxrt_ort::profile::tracing_enabled();
+    let recorded_events = nxrt_serving::profile::perfetto_event_count();
+    let collecting = nxrt_serving::profile::tracing_enabled();
     Json(DebugTraceResponse {
         tracing_span: "http.request",
         latest_trace_id: format!("{latest_trace_id:016x}"),
@@ -393,7 +393,7 @@ pub(crate) async fn debug_trace() -> Json<DebugTraceResponse> {
 /// Workflow diagnostics include graph/node labels and opaque process-local
 /// component session IDs, not user conversation identifiers or tensor payloads.
 pub(crate) async fn debug_trace_perfetto() -> Response {
-    let document = perfetto_trace_document();
+    let document = nxrt_serving::profile::perfetto_trace_document();
     let body = match serde_json::to_vec(&document) {
         Ok(body) => body,
         Err(err) => {
@@ -415,39 +415,6 @@ pub(crate) async fn debug_trace_perfetto() -> Response {
         body,
     )
         .into_response()
-}
-
-fn perfetto_trace_document() -> serde_json::Value {
-    let mut document = nxrt_ort::profile::trace_document();
-    let runtime_events = runtime_trace_events();
-    if !runtime_events.is_empty()
-        && let Some(events) = document
-            .get_mut("traceEvents")
-            .and_then(serde_json::Value::as_array_mut)
-    {
-        events.extend(runtime_events);
-    }
-    document
-}
-
-fn perfetto_event_count() -> usize {
-    nxrt_ort::profile::trace_event_count() + runtime_trace_events().len()
-}
-
-/// Native runtime and execution-provider spans share the engine timeline when
-/// the native backend is present. The server remains usable without it.
-fn runtime_trace_events() -> Vec<serde_json::Value> {
-    #[cfg(feature = "native-backend")]
-    {
-        nxrt_engine::runtime_trace::collected_events()
-            .into_iter()
-            .filter_map(|event| serde_json::to_value(event).ok())
-            .collect()
-    }
-    #[cfg(not(feature = "native-backend"))]
-    {
-        Vec::new()
-    }
 }
 
 /// `GET /v1/admin/models` — list every configured model with loaded/available
@@ -600,7 +567,7 @@ pub(crate) async fn admin_unpin_model(
 pub(crate) async fn admin_reload_models(
     State(state): State<AppState>,
 ) -> Result<Json<crate::registry::ReloadReport>, ApiError> {
-    if state.config.reload_source.is_none() {
+    if state.runtime.config.reload_source.is_none() {
         return Err(ApiError::invalid_request(
             "live reload requires starting the server with --models-config or --models-dir",
         ));
@@ -643,7 +610,7 @@ pub(crate) async fn prometheus_metrics(
     }
     let mut output = crate::metrics::encode_prometheus();
     output.push_str(&crate::metrics::encode_llama_execution(
-        &state.config.execution_metrics.scrape(),
+        &state.runtime.config.execution_metrics.scrape(),
     ));
     let handle = state.registry.any_loaded().map_err(map_registry_error)?;
 
@@ -682,6 +649,7 @@ pub(crate) async fn prometheus_metrics(
             (
                 axum::http::HeaderName::from_static("process-start-time-unix"),
                 state
+                    .runtime
                     .config
                     .execution_metrics
                     .started_unix_seconds()
@@ -759,8 +727,8 @@ impl ResourcesResponse {
     }
 }
 
-impl From<nxrt_scheduler::TierSnapshot> for ResourceTier {
-    fn from(snapshot: nxrt_scheduler::TierSnapshot) -> Self {
+impl From<nxrt_serving::profile::TierSnapshot> for ResourceTier {
+    fn from(snapshot: nxrt_serving::profile::TierSnapshot) -> Self {
         Self {
             used: snapshot.used,
             limit: snapshot.limit,

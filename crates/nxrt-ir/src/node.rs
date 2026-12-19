@@ -416,6 +416,19 @@ impl Node {
             .is_some_and(|artifact| !matches!(artifact.scope, RuntimeArtifactScope::Optional))
     }
 
+    /// True only for a newly attached required artifact not yet issued by a graph.
+    pub fn has_unbound_required_runtime_artifact(&self) -> bool {
+        self.runtime_artifact
+            .as_ref()
+            .is_some_and(|artifact| matches!(artifact.scope, RuntimeArtifactScope::Unbound))
+    }
+
+    pub(crate) fn required_runtime_artifact_is_bound_to(&self, issuer: &Arc<()>) -> bool {
+        self.runtime_artifact.as_ref().is_some_and(|artifact| {
+            matches!(&artifact.scope, RuntimeArtifactScope::Bound(owner) if Arc::ptr_eq(owner, issuer))
+        })
+    }
+
     pub(crate) fn bind_required_artifact(&mut self, issuer: &Arc<()>) {
         let Some(artifact) = self.runtime_artifact.as_mut() else {
             return;
@@ -676,6 +689,39 @@ mod tests {
 #[cfg(test)]
 mod runtime_artifact_tests {
     use super::*;
+
+    #[test]
+    fn required_artifact_binds_once_and_cannot_be_reissued_by_another_graph() {
+        let mut detached = Node::new(NodeId(0), "Runtime", vec![], vec![]);
+        detached.set_required_runtime_artifact(Arc::new(17_u32));
+        assert!(detached.has_unbound_required_runtime_artifact());
+        assert!(detached.runtime_artifact::<u32>().is_none());
+
+        let mut issuer = crate::Graph::new();
+        let id = issuer.insert_node(detached);
+        assert!(!issuer.node(id).has_unbound_required_runtime_artifact());
+        let snapshot = issuer.clone();
+        assert!(snapshot.owns_required_runtime_artifact(snapshot.node(id)));
+        assert!(!snapshot.owns_required_runtime_artifact(issuer.node(id)));
+        assert_eq!(issuer.node(id).runtime_artifact::<u32>(), Some(&17));
+
+        let mut foreign = crate::Graph::new();
+        let transplanted = foreign.insert_node(issuer.node(id).clone());
+        assert_eq!(
+            transplanted, id,
+            "matching arena IDs do not convey authority"
+        );
+        assert!(!foreign.owns_required_runtime_artifact(foreign.node(transplanted)));
+        assert!(!foreign.owns_required_runtime_artifact(issuer.node(id)));
+        assert!(foreign.node(transplanted).requires_runtime_artifact());
+        assert!(
+            foreign
+                .node(transplanted)
+                .runtime_artifact::<u32>()
+                .is_none()
+        );
+    }
+
     #[test]
     fn node_clones_share_actual_typed_owner_and_other_graph_nodes_do_not_replace_it() {
         struct Artifact(usize);
