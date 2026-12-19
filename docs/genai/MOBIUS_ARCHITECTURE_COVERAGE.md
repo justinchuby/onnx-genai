@@ -16,9 +16,9 @@ companion-component coverage, including newer upstream additions.
 
 The newer [llama.cpp revision `aa16847d7c49`](https://github.com/ggml-org/llama.cpp/tree/aa16847d7c49c1094d076dc8e1cdd2413b485a98)
 also declares architectures such as Gemma 4, DeepSeek 4.1, GLM5-Next and
-LFM3. Their presence upstream is not evidence that Rust Mobius executes them.
-In particular, the Rust text frontend does not currently dispatch these
-architecture names.
+LFM3. The Rust text frontend recognizes these architecture names; the
+checkpoint, tensor formats, and target provider determine whether a specific
+model can run. The acceptance records below describe the tested profiles.
 
 The cached `ggml-org/Qwen4-35B-A3B-GGUF` revision
 `a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11` has a three-member Q2_K
@@ -127,6 +127,7 @@ standard or a limit on the port's scope.
 | Qwen2 dense decoder | Bounded full-causal split-half RoPE, actual optional Q/K/V biases and shared RMSNorm/SwiGLU/GQA; explicit field/tensor closure, original keyed backing, F32/representative Q4 weights and F32/F16/BF16 KV numeric acceptance |
 | Qwen3 dense decoder | Bounded full-causal split-half profile with actual per-head Q/K RMS scales before RoPE, GQA and explicit field/tensor closure; full Native outputs, same-GGUF Python/NumPy comparison and separate Engine cancellation/read-only/no-Disk acceptance |
 | Gemma dense decoder | Bounded full-causal split-half profile: tanh GeGLU, effective GGUF RMS scales without a second offset, exact sqrt(hidden) on lookup only and raw tied embedding logits; Native scalar/Q4, same-source hidden64 Python/NumPy and separate Engine acceptance |
+| Sparse-attention and recurrent GGUF decoders | The [synthetic Native CPU fixtures](../../crates/nxrt-mobius/tests/gguf_dsa_mhc_kda.rs) exercise prefill and cached decode for `glm-dsa`, `kimi-k3`, `kimi-k31`, `deepseek41`, `glm5-next`, and other related frontends. They check finite logits on small generated checkpoints, not parity with released weights or accelerator performance. |
 | Qwen3MoE routed decoder | Shared causal/QK-RMS/split-half path with original expert-major gate/up/down banks, full-softmax TopK and selected normalization; standard-op routed construction, four Native primitive tests and executed same-original-GGUF Native/Python/NumPy tensor reference; no tokenizer/checkpoint or public product acceptance implied |
 | Qwen4 experimental text trunk | Dense-valid B1/F32 `qwen4exp` frontend, conditioned n-gram, GDN/QSA and routed/shared FFN with canonical mixed state; synthetic Native/NumPy references and one full Q4_K_M Native CPU checkpoint acceptance; vision, MTP, task padding/packing and GPU remain unvalidated |
 | CLIP + MLP / embedding components | Reusable Native modules plus paired original-source Engine/HTTP/Hub paths; source ownership, image-dependent scores, physical context and cancellation/retry are exercised |
