@@ -6,16 +6,18 @@ use nxrt_ir::graph_rewrite::{PassContext, Result as PassResult};
 pub(super) const OP: &str = "BlockQuantizedSwiGLUResidual";
 pub(super) const LINEAR: &str = "BlockQuantizedMatMulResidual";
 
-/// The residual or input scale may be followed by an output RMS scale.
+/// Projection arguments precede any rotation caches, residual or input
+/// scale, and optional output RMS scale.
 pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
     if n.domain() != nxrt_ir::RUNTIME_DOMAIN {
         return None;
     }
+    let caches = rotary::cache_inputs(n);
     let count = match n.op_type.as_str() {
         OP | norm::OP | norm::SWIGLU => 4,
         LINEAR | norm::LINEAR => 2,
         norm::MULTI => {
-            let count = n.inputs().len().checked_sub(1)?;
+            let count = n.inputs().len().checked_sub(1 + caches)?;
             if !multi::supports_arity(count, n.outputs().len()) {
                 return None;
             }
@@ -27,7 +29,7 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
     if post && !matches!(n.op_type.as_str(), OP | LINEAR | norm::OP) {
         return None;
     }
-    (n.inputs().len() == count + 1 + usize::from(post)).then_some(count)
+    (n.inputs().len() == count + 1 + caches + usize::from(post)).then_some(count)
 }
 
 pub(super) struct Fuse {
@@ -197,9 +199,9 @@ pub(super) fn plain(n: &Node) -> Node {
     node.attributes.remove(norm::POST);
     node.attributes.remove(heads::HEADS);
     node.attributes.remove(output_heads::ATTR);
-    node.set_inputs(
-        n.inputs()[..n.inputs().len() - 1 - usize::from(n.attr(norm::POST).is_some())].to_vec(),
-    );
+    node.attributes.remove(rotary::ATTR);
+    let count = projection_inputs(n).expect("validated projection boundary");
+    node.set_inputs(n.inputs()[..count].to_vec());
     node
 }
 
@@ -272,7 +274,7 @@ impl Host {
     fn args<'a, T>(&self, inputs: &'a [T]) -> &'a [T] {
         &inputs[..inputs
             .len()
-            .saturating_sub(1 + usize::from(self.post.is_some()))]
+            .saturating_sub(1 + self.layouts.cache_inputs() + usize::from(self.post.is_some()))]
     }
     fn include(&self, req: ep::WorkspaceRequirement) -> ep::WorkspaceRequirement {
         self.post.as_ref().map_or(req, |p| p.include(req))

@@ -270,11 +270,16 @@ counts only the plain widths.
 When a normalized projection feeds a private head split and transpose,
 the provider can publish the bank directly in `[B,H,S,D]` order. A
 matching standard `RotaryEmbedding` can run on this four-dimensional
-view with the same position and cache inputs. Banks qualify independently.
+view with the same position and cache inputs. For explicit full-width
+split-half or interleaved rotation with a head dimension divisible by
+eight and shared per-token F32 cosine and sine tensors, publication
+applies the bias and rotation while reading the IOSurface. This avoids
+a separate read and rewrite of the projected heads. Indexed and partial
+rotation stay in the host graph. Banks qualify independently.
 An exposed intermediate, mismatched head count or bank wider than the
 activation keeps its original layout. Host fallback reuses the finished
 RMS activation workspace for one bank at a time. Single-token decode
-requires no permutation.
+requires no permutation and still applies any folded rotation.
 
 Placement prices plain transfers beyond work already needed on the host.
 A bias addition or a head permutation can consume a surface directly.
