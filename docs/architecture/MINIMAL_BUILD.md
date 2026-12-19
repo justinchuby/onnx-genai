@@ -230,8 +230,8 @@ Keep tracking lightweight and reproducible:
 | CPU `full` default | TBD | TBD | TBD | Not measured |
 | CPU minimal fixture | TBD | TBD | TBD | Not measured |
 
-This extends [DESIGN §33.6](DESIGN.md#336-tracking-metrics) from ORT deployment
-size to native-EP full-versus-minimal artifacts.
+Compare the two native artifacts from the same commit, toolchain, and build
+profile so the size difference reflects operator selection.
 
 ## 7. Developer experience and maintainability
 

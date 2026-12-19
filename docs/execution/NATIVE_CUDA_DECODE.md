@@ -13,8 +13,13 @@ between this path and the optional ONNX Runtime CUDA reference backend.
 
 ```sh
 cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
-ONNX_GENAI_EP=cuda target/release/nxrt generate ./model --prompt "Hello" --backend native --profile
+target/release/nxrt generate ./model --prompt "Hello" --backend native --device cuda
 ```
+
+Use `--device cuda:1` to choose device 1, or set `ONNX_GENAI_DEVICE` for the
+same native device selection through the environment. `ONNX_GENAI_EP`
+configures the session's provider list; use `--device` for explicit native
+device selection.
 
 Use a package that declares a decoder compatible with native CUDA. If placement
 or performance is unexpected, check the selected backend, actual device, and
