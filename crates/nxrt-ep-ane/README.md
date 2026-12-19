@@ -121,7 +121,15 @@ into the selected view, clears its unused tail and publishes only valid rows.
 Direct normalization and residual addition can eliminate both explicit
 activation copies for matching regions.
 The cache retains the original byte owners for the provider lifetime and
-serializes access to the same bank. Use a separate provider per loaded model.
+serializes access to the same bank. Without a `ProgramPool`, banks with
+the same input and ordered output widths also share activation storage.
+Each port and allocation size has a distinct slot. The provider locks
+that group from input preparation through synchronous execution and
+output publication. Worker pools keep independent storage per bank so
+different stages can overlap and paired requests can rendezvous.
+`Counters::surface_bytes()` reports cumulative full-tile bytes allocated
+and reused across banks, excluding allocator rounding and smaller views.
+Use a separate provider per loaded model.
 Internal FP16 rounding
 can change the greedy token. Small batches and unsupported regions continue
 through the host provider. An admitted device failure propagates to the caller.
