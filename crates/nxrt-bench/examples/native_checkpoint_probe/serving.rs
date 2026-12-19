@@ -342,9 +342,9 @@ impl Config {
                         && self
                             .drift_search
                             .as_ref()
-                            .is_some_and(|s| s.split_probes.is_some())
+                            .is_some_and(|s| s.split_probes.is_some() || m.weighted_guard())
                         && m.ane_tile_candidates.is_empty(),
-                    "model {i} ane_tile_search_max={max} requires split_probes, fixed attention and positive decode_steps. Omit ane_tile_candidates"
+                    "model {i} ane_tile_search_max={max} requires split_probes or weighted decode_guard, fixed attention and positive decode_steps. Omit ane_tile_candidates"
                 );
             }
             let mut widths = std::collections::HashSet::new();
@@ -559,23 +559,37 @@ impl Config {
             );
         }
         #[cfg(feature = "ane")]
-        if let Some(probes) = search.guard_cut_probes {
-            let i = search.decode_guard.context(
-                "guard_cut_probes requires decode_guard. Choose the follower model to calibrate",
-            )?;
+        ensure!(
+            search.guard_cut_probes.is_none() || search.decode_guard.is_some(),
+            "guard_cut_probes requires decode_guard. Choose the follower model to calibrate"
+        );
+        #[cfg(feature = "ane")]
+        if let Some(i) = search.decode_guard {
             let variants = plans
                 .iter()
                 .filter(|p| p.decode_guard == Some(i) && p.cut(i).is_none())
                 .count();
+            let model = &self.models[i];
+            let tiles = if model.weighted_guard() && model.ane_tile_search_max.is_some() {
+                ensure!(
+                    model.tile_probes() > 0,
+                    "model {i} weighted guard needs positive ane_tile_probes. Omit the field to measure one alternative"
+                );
+                model.tile_probes()
+            } else {
+                0
+            };
+            let cuts = search.guard_cut_probes.map_or(0, NonZeroUsize::get);
+            // Every additional full width can propose its own prefix cuts.
+            let total = tiles
+                .checked_add(1)
+                .and_then(|widths| widths.checked_mul(cuts.checked_add(1)?))
+                .and_then(|count| (count - 1).checked_mul(variants))
+                .and_then(|extra| extra.checked_add(usize::from(search.combine_guard_cuts)))
+                .and_then(|extra| (plans.len() + reserved).checked_add(extra));
             ensure!(
-                probes
-                    .get()
-                    .checked_mul(variants)
-                    .and_then(|n| n.checked_add(usize::from(search.combine_guard_cuts)))
-                    .and_then(|extra| (plans.len() + reserved).checked_add(extra))
-                    .is_some_and(|total| total <= search.max_candidates.get()),
-                "guard_cut_probes={probes} for {variants} guard variants plus {} explicit or reserved placements exceeds max_candidates={}. Reduce probes or raise the search limit",
-                plans.len() + reserved,
+                total.is_some_and(|n| n <= search.max_candidates.get()),
+                "guard_cut_probes={cuts} and ane_tile_probes={tiles} for {variants} guard variants exceed max_candidates={}. Reduce probes or raise the search limit",
                 search.max_candidates
             );
         }
@@ -769,6 +783,17 @@ impl Model {
             PipelineScope::All
         } else {
             PipelineScope::Prefill
+        }
+    }
+
+    fn weighted_guard(&self) -> bool {
+        #[cfg(feature = "ane")]
+        {
+            self.guard_prompt_weights.is_some()
+        }
+        #[cfg(not(feature = "ane"))]
+        {
+            false
         }
     }
 
@@ -1156,7 +1181,14 @@ fn serve(
     if let Some(max) = tile_search
         && let Some(probes) = NonZeroUsize::new(model.tile_probes())
     {
-        for tile_rows in profile.prefill_tile_candidates(demand.anchor, max, probes)? {
+        let widths = if model.weighted_guard() {
+            let mut lengths = extra_rows.clone();
+            lengths.push(base);
+            profile.workload_tile_candidates(&lengths, max)?
+        } else {
+            profile.prefill_tile_candidates(demand.anchor, max, probes)?
+        };
+        for tile_rows in widths {
             let alternative = nxrt_ep_ane::prefill::Profile {
                 tile_rows,
                 ..profile
@@ -2629,9 +2661,9 @@ fn with_workers<T>(
                         },
                         drift: library,
                         split: drift.decode_only.contains(&i),
-                        tile_search: model
-                            .ane_tile_search_max
-                            .filter(|_| !validated && split_probes::tile_owner(drift) == Some(i)),
+                        tile_search: model.ane_tile_search_max.filter(|_| {
+                            !validated && split_probes::tile_owner(config, drift) == Some(i)
+                        }),
                         cut: drift.cut(i),
                     },
                     replay,
@@ -3474,6 +3506,46 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_width_follows_request_mass_and_preserves_the_peer_route() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 100, "ane_max_regions": 1, "setup_us_per_region": 0,
+            "runs": 1, "models": [model(1), model(1)]
+        }))?;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let guard = Placement {
+            whole: vec![1],
+            decode_only: vec![0],
+            decode_guard: Some(0),
+            ..Default::default()
+        };
+        for (weights, expected) in [([9, 1], 96), ([1, 9], 433)] {
+            let weights = weights.map(|n| std::num::NonZeroU32::new(n).unwrap());
+            config.models[0].guard_prompt_weights = Some(weights.to_vec());
+            let demand = fleet_prefix::Demand::weighted(nz(96), &[nz(433)], &weights, &[])?;
+            let mut inputs = [ready(), ready()];
+            inputs[1].offers.clear();
+            let bank = inputs[0].offers[0].clone();
+            for width in [nz(96), nz(433)] {
+                let offers = demand.estimates(|rows| {
+                    Ok(vec![RegionEstimate {
+                        prefill_saved_us: if rows == width { 20. } else { 4. },
+                        ..bank.clone()
+                    }])
+                })?;
+                inputs[0].tile_offers.push((width, offers));
+            }
+            let mut winner = guard.clone();
+            winner.tile_rows.push((0, nz(expected)));
+            assert_eq!(
+                split_probes::tile_candidates(&config, &guard, &inputs)?,
+                [winner]
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn tile_search_ranks_strict_fleet_gains_within_the_probe_limit() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
@@ -3552,7 +3624,7 @@ mod tests {
             assert_eq!(plans[1].staged, [1]);
             for plan in plans {
                 assert_eq!(plan.decode_only, [1]);
-                assert!(split_probes::tile_owner(&plan).is_none());
+                assert!(split_probes::tile_owner(&config, &plan).is_none());
                 let applied = config.for_candidate(&plan);
                 assert_eq!(applied.models[1].ane_tile_rows.get(), expected);
                 assert_eq!(applied.models[0].ane_tile_rows, default_tile_rows());
@@ -3780,7 +3852,7 @@ mod tests {
         let best = &pairs[0];
         assert_eq!(best.whole, [1]);
         assert_eq!(best.decode_only, [0, 2]);
-        assert!(split_probes::tile_owner(best).is_none());
+        assert!(split_probes::tile_owner(&config, best).is_none());
         let applied = config.for_candidate(best);
         assert_eq!(applied.models[0].ane_tile_rows.get(), 96);
         assert_eq!(best.literal, [2]);
@@ -4191,6 +4263,23 @@ mod tests {
             assert!(weighted.placements().is_err());
             weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(12).unwrap();
             assert_eq!(weighted.placements().unwrap(), plans);
+            weighted.models[0].ane_tile_search_max = NonZeroUsize::new(480);
+            // One additional width plus both cuts, alongside the combined trial.
+            weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(14).unwrap();
+            assert!(weighted.placements().is_err());
+            weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(15).unwrap();
+            assert_eq!(weighted.placements().unwrap(), plans);
+            assert_eq!(split_probes::tile_owner(&weighted, extra), Some(0));
+            let mut alternative = extra.clone();
+            alternative
+                .tile_rows
+                .push((0, NonZeroUsize::new(192).unwrap()));
+            assert_eq!(split_probes::tile_owner(&weighted, &alternative), None);
+            alternative.tile_rows.clear();
+            alternative.decode_guard = None;
+            assert_eq!(split_probes::tile_owner(&weighted, &alternative), None);
+            weighted.models[0].ane_tile_probes = Some(usize::MAX);
+            assert!(weighted.placements().is_err());
             assert!(serde_json::from_value::<Vec<std::num::NonZeroU32>>(json!([1, 0])).is_err());
             let mut auto = guarded.clone();
             auto.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);
