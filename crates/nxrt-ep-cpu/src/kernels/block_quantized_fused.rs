@@ -507,22 +507,38 @@ fn run_col_strips(
     rows: usize,
     k: usize,
     shard_limit: usize,
-    strip: impl Fn(usize, usize) -> Result<()> + Sync,
+    scratch: &mut [f32],
+    width: usize,
+    strip: impl Fn(usize, usize, &mut [f32]) -> Result<()> + Sync,
 ) -> Result<()> {
     let Some(chunk_cols) = choose_fused_col_chunk(n, rows, k, shard_limit) else {
-        return strip(0, n);
+        return strip(0, n, scratch);
     };
-    let err_slot = std::sync::Mutex::new(None::<EpError>);
-    run_bounded_fused_tiles(shard_limit, n.div_ceil(chunk_cols), |idx| {
-        let col_start = idx * chunk_cols;
-        if let Err(e) = strip(col_start, (n - col_start).min(chunk_cols)) {
-            let mut guard = err_slot.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(e);
-            }
-        }
-    });
-    err_slot.into_inner().unwrap().map_or(Ok(()), Err)
+    let count = scratch
+        .len()
+        .checked_div(width)
+        .unwrap_or(0)
+        .min(shard_limit);
+    let slots =
+        crate::scoped_scratch::ScratchSlots::new("packed projection", scratch, width, count)?;
+    let failure = crate::scoped_scratch::DispatchFailure::new();
+    super::block_quantized_matmul::run_indexed_tiles(
+        shard_limit,
+        n.div_ceil(chunk_cols),
+        |shard, idx| {
+            let start = idx * chunk_cols;
+            let project = |buf: &mut [f32]| strip(start, (n - start).min(chunk_cols), buf);
+            let result = if shard < count {
+                // SAFETY: each logical shard drains strips sequentially and
+                // all callbacks join before this workspace can be reused.
+                unsafe { slots.with_slot(shard, project) }
+            } else {
+                project(&mut [])
+            };
+            failure.record(result);
+        },
+    );
+    failure.finish()
 }
 
 /// Integer projection of a freshly produced `input [rows, k]` into
@@ -544,24 +560,32 @@ fn project_integer_bank(
     let quantized = QuantizedActivations::new(op, &dots, input, rows, k, storage)?;
     let (activations, stride) = quantized.rows(bank.dot.arithmetic());
     let n = bank.n;
-    run_col_strips(n, rows, k, shard_limit, |col_start, col_len| {
-        let ptr = dst;
-        // SAFETY: column strips are disjoint and `dst` owns `rows * n` floats.
-        unsafe {
-            integer_col_strip(
-                bank,
-                activations,
-                stride,
-                rows,
-                bias,
-                col_start,
-                col_len,
-                n,
-                col_start,
-                ptr.0,
-            )
-        }
-    })
+    run_col_strips(
+        n,
+        rows,
+        k,
+        shard_limit,
+        &mut [],
+        0,
+        |col_start, col_len, _| {
+            let ptr = dst;
+            // SAFETY: column strips are disjoint and `dst` owns `rows * n` floats.
+            unsafe {
+                integer_col_strip(
+                    bank,
+                    activations,
+                    stride,
+                    rows,
+                    bias,
+                    col_start,
+                    col_len,
+                    n,
+                    col_start,
+                    ptr.0,
+                )
+            }
+        },
+    )
 }
 
 /// Integer counterpart of `project_col_strip_serial`: each output equals the
@@ -1640,6 +1664,21 @@ impl BlockQuantizedSwiGluKernel {
         let mut fallback_hidden = Vec::new();
         let mut fallback_out = Vec::new();
         let mut fallback_quantized = Vec::new();
+        // Reuse idle output staging for decoded strips. Both input banks
+        // and the down projection run sequentially, with different K.
+        let shard_limit = current_shard_limit();
+        let width = |k| super::block_quantized_matmul::strip_scratch_width(rows, k);
+        let gate_width = if self.integer[..2].iter().any(Option::is_none) {
+            width(self.k)
+        } else {
+            0
+        };
+        let down_width = if self.has_down && self.integer[2].is_none() {
+            width(self.n_ff)
+        } else {
+            0
+        };
+        let mut scratch: &mut [f32] = &mut [];
         // Stage 1 writes every element of `hidden_ptr` via raw pointer writes
         // before Stage 2 forms `&[f32]`, and Stage 2 writes every element of
         // `out_ptr` before reading it, avoiding multi-megabyte single-threaded
@@ -1656,6 +1695,11 @@ impl BlockQuantizedSwiGluKernel {
                 std::ptr::NonNull::<f32>::dangling().as_ptr()
             };
             let o = if direct_out {
+                let needed = |w: usize| w * shard_limit.min(out_elems.checked_div(w).unwrap_or(0));
+                let len = needed(gate_width).max(needed(down_width));
+                // SAFETY: direct output never uses o_reg. Its exclusive
+                // extent is out_elems floats, disjoint from h_reg and q_reg.
+                scratch = unsafe { init_workspace_f32(o_reg, len) };
                 None
             } else if self.has_down && rows == 1 && self.integer.get(2).copied().flatten().is_none()
             {
@@ -1691,7 +1735,6 @@ impl BlockQuantizedSwiGluKernel {
 
         let stage1_dst_ptr = if self.has_down { hidden_ptr } else { out_ptr };
         let stage1_send = SendMutPtr(stage1_dst_ptr);
-        let shard_limit = current_shard_limit();
 
         // Stage 1: Fused `gate` + `up` + `SiLU(gate) * up` in L1-resident `32 x 64`
         // stack tiles (`24 KiB` total per worker), preserving exact 0-ULP order.
@@ -1738,7 +1781,8 @@ impl BlockQuantizedSwiGluKernel {
                             mr: usize,
                             c0: usize,
                             sub: usize,
-                            tile: *mut f32|
+                            tile: *mut f32,
+                            scratch: &mut [f32]|
          -> Result<()> {
             match bank {
                 Some(bank) => {
@@ -1769,7 +1813,7 @@ impl BlockQuantizedSwiGluKernel {
                             x_sub,
                             mr,
                             force_multirow,
-                            &mut [],
+                            scratch,
                             bias,
                             c0,
                             sub,
@@ -1825,6 +1869,7 @@ impl BlockQuantizedSwiGluKernel {
                     c0,
                     sub,
                     gate_tile.as_mut_ptr(),
+                    &mut [],
                 )?;
                 project_tile(
                     up_bank,
@@ -1836,6 +1881,7 @@ impl BlockQuantizedSwiGluKernel {
                     c0,
                     sub,
                     up_tile.as_mut_ptr(),
+                    &mut [],
                 )?;
                 silu_f32_chunk(&gate_tile[..sub], &mut silu_tile[..sub]);
                 // SAFETY: Each tile owns disjoint columns `c0..c0 + sub`.
@@ -1850,95 +1896,84 @@ impl BlockQuantizedSwiGluKernel {
             Ok(())
         };
 
-        let compute_swiglu_strip_multirow = |col_start: usize, col_len: usize| -> Result<()> {
-            let mut gate_tile = [0.0f32; ROW_STEP * SUB_COLS];
-            let mut up_tile = [0.0f32; ROW_STEP * SUB_COLS];
-            let mut silu_tile = [0.0f32; ROW_STEP * SUB_COLS];
-            let ptr = stage1_send;
+        let compute_swiglu_strip_multirow =
+            |col_start: usize, col_len: usize, scratch: &mut [f32]| -> Result<()> {
+                let mut gate_tile = [0.0f32; ROW_STEP * SUB_COLS];
+                let mut up_tile = [0.0f32; ROW_STEP * SUB_COLS];
+                let mut silu_tile = [0.0f32; ROW_STEP * SUB_COLS];
+                let ptr = stage1_send;
 
-            // Keep each `SUB_COLS`-wide weight strip of `w_gate` and `w_up` L2-resident
-            // across all activation rows instead of re-streaming the full column chunk
-            // from DRAM on every `ROW_STEP` tile during prefill.
-            let mut c0 = col_start;
-            let col_end = col_start + col_len;
-            while c0 < col_end {
-                let sub = (col_end - c0).min(SUB_COLS);
-                for row_base in (0..rows).step_by(ROW_STEP) {
-                    let mr = (rows - row_base).min(ROW_STEP);
-                    let tile_elems = mr * sub;
-                    // `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
-                    project_tile(
-                        gate_bank,
-                        self.fmt_gate,
-                        gate_meta,
-                        b_gate.as_deref(),
-                        row_base,
-                        mr,
-                        c0,
-                        sub,
-                        gate_tile.as_mut_ptr(),
-                    )?;
-                    project_tile(
-                        up_bank,
-                        self.fmt_up,
-                        up_meta,
-                        b_up.as_deref(),
-                        row_base,
-                        mr,
-                        c0,
-                        sub,
-                        up_tile.as_mut_ptr(),
-                    )?;
-                    silu_f32_chunk(&gate_tile[..tile_elems], &mut silu_tile[..tile_elems]);
-                    for r in 0..mr {
-                        let s_row = &silu_tile[r * sub..(r + 1) * sub];
-                        let u_row = &up_tile[r * sub..(r + 1) * sub];
-                        let row_off = (row_base + r) * self.n_ff + c0;
-                        // SAFETY: Each tile owns disjoint columns `c0..c0 + sub`
-                        // in every row; raw pointer writes initialize every float
-                        // without requiring pre-zeroing.
-                        unsafe {
-                            let dst = ptr.0.add(row_off);
-                            for c in 0..sub {
-                                dst.add(c).write(s_row[c] * u_row[c]);
+                // Keep each `SUB_COLS`-wide weight strip of `w_gate` and `w_up` L2-resident
+                // across all activation rows instead of re-streaming the full column chunk
+                // from DRAM on every `ROW_STEP` tile during prefill.
+                let mut c0 = col_start;
+                let col_end = col_start + col_len;
+                while c0 < col_end {
+                    let sub = (col_end - c0).min(SUB_COLS);
+                    for row_base in (0..rows).step_by(ROW_STEP) {
+                        let mr = (rows - row_base).min(ROW_STEP);
+                        let tile_elems = mr * sub;
+                        // `gate_tile` and `up_tile` each hold `ROW_STEP * SUB_COLS >= mr * sub`.
+                        project_tile(
+                            gate_bank,
+                            self.fmt_gate,
+                            gate_meta,
+                            b_gate.as_deref(),
+                            row_base,
+                            mr,
+                            c0,
+                            sub,
+                            gate_tile.as_mut_ptr(),
+                            scratch,
+                        )?;
+                        project_tile(
+                            up_bank,
+                            self.fmt_up,
+                            up_meta,
+                            b_up.as_deref(),
+                            row_base,
+                            mr,
+                            c0,
+                            sub,
+                            up_tile.as_mut_ptr(),
+                            scratch,
+                        )?;
+                        silu_f32_chunk(&gate_tile[..tile_elems], &mut silu_tile[..tile_elems]);
+                        for r in 0..mr {
+                            let s_row = &silu_tile[r * sub..(r + 1) * sub];
+                            let u_row = &up_tile[r * sub..(r + 1) * sub];
+                            let row_off = (row_base + r) * self.n_ff + c0;
+                            // SAFETY: Each tile owns disjoint columns `c0..c0 + sub`
+                            // in every row; raw pointer writes initialize every float
+                            // without requiring pre-zeroing.
+                            unsafe {
+                                let dst = ptr.0.add(row_off);
+                                for c in 0..sub {
+                                    dst.add(c).write(s_row[c] * u_row[c]);
+                                }
                             }
                         }
                     }
+                    c0 += sub;
                 }
-                c0 += sub;
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
-        let compute_swiglu_strip = |col_start: usize, col_len: usize| -> Result<()> {
-            if rows == 1 {
-                compute_swiglu_strip_m1(col_start, col_len)
-            } else {
-                compute_swiglu_strip_multirow(col_start, col_len)
-            }
-        };
-
-        if let Some(chunk_cols) =
-            choose_fused_col_chunk(self.n_ff, rows, self.k.saturating_mul(2), shard_limit)
-        {
-            let num_tiles = self.n_ff.div_ceil(chunk_cols);
-            let err_slot = std::sync::Mutex::new(None::<EpError>);
-            run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
-                let col_start = idx * chunk_cols;
-                let col_len = (self.n_ff - col_start).min(chunk_cols);
-                if let Err(e) = compute_swiglu_strip(col_start, col_len) {
-                    let mut guard = err_slot.lock().unwrap();
-                    if guard.is_none() {
-                        *guard = Some(e);
-                    }
+        run_col_strips(
+            self.n_ff,
+            rows,
+            self.k.saturating_mul(2),
+            shard_limit,
+            scratch,
+            gate_width,
+            |start, len, buf| {
+                if rows == 1 {
+                    compute_swiglu_strip_m1(start, len)
+                } else {
+                    compute_swiglu_strip_multirow(start, len, buf)
                 }
-            });
-            if let Some(e) = err_slot.into_inner().unwrap() {
-                return Err(e);
-            }
-        } else {
-            compute_swiglu_strip(0, self.n_ff)?;
-        }
+            },
+        )?;
 
         // Stage 2: Optional `down` projection directly from L2-hot `hidden_slice` into `out_ptr`.
         // SAFETY: Stage 1 above completed without error and initialized every
@@ -1983,59 +2018,34 @@ impl BlockQuantizedSwiGluKernel {
                 b_down.as_deref(),
             )?;
             let out_send = SendMutPtr(out_ptr);
-            if let Some(chunk_cols) = choose_fused_col_chunk(self.n, rows, self.n_ff, shard_limit) {
-                let num_tiles = self.n.div_ceil(chunk_cols);
-                let err_slot = std::sync::Mutex::new(None::<EpError>);
-                run_bounded_fused_tiles(shard_limit, num_tiles, |idx| {
+            run_col_strips(
+                self.n,
+                rows,
+                self.n_ff,
+                shard_limit,
+                scratch,
+                down_width,
+                |start, len, buf| {
                     let ptr = out_send;
-                    let col_start = idx * chunk_cols;
-                    let col_len = (self.n - col_start).min(chunk_cols);
-                    // SAFETY: Disjoint 16-col-aligned strips in `out_ptr`.
-                    let res = unsafe {
+                    // SAFETY: the dispatch assigns disjoint columns in all rows.
+                    unsafe {
                         project_col_strip_serial(
                             fmt_down,
                             down_meta,
                             hidden_slice,
                             rows,
                             false,
-                            &mut [],
+                            buf,
                             b_down.as_deref(),
-                            col_start,
-                            col_len,
+                            start,
+                            len,
                             self.n,
-                            col_start,
+                            start,
                             ptr.0,
                         )
-                    };
-                    if let Err(e) = res {
-                        let mut guard = err_slot.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(e);
-                        }
                     }
-                });
-                if let Some(e) = err_slot.into_inner().unwrap() {
-                    return Err(e);
-                }
-            } else {
-                // SAFETY: `out_ptr` owns `rows * self.n` floats.
-                unsafe {
-                    project_col_strip_serial(
-                        fmt_down,
-                        down_meta,
-                        hidden_slice,
-                        rows,
-                        false,
-                        &mut [],
-                        b_down.as_deref(),
-                        0,
-                        self.n,
-                        self.n,
-                        0,
-                        out_ptr,
-                    )?;
-                }
-            }
+                },
+            )?;
         }
 
         if let Some(staged_ptr) = out_staging_ptr {
@@ -4015,6 +4025,88 @@ mod tests {
             kernel.set_constant_inputs(&constant);
             assert_eq!(run(&kernel), streamed, "rows={rows}");
             assert!(short.used(Tier::Host) < rows8_total as u64);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn swiglu_lends_only_direct_output_staging_to_wide_banks() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let format = BlockFormat::Onnx(Format::Q4_0);
+        let bytes = format.block_bytes();
+        // Isolate gate/up and down. Include a partial column and row tile.
+        for (k, ff) in [(1056usize, 64usize), (64, 1056)] {
+            let n = 257;
+            let mut attrs = integer_node_attrs(ActivationArithmetic::Float32, &["float32"; 3]);
+            attrs.insert("K".into(), Attribute::Int(k as i64));
+            attrs.insert("N_ff".into(), Attribute::Int(ff as i64));
+            attrs.insert("N".into(), Attribute::Int(n as i64));
+            attrs.insert(
+                "formats".into(),
+                Attribute::Strings(vec![b"gguf:q4_0".to_vec(); 3]),
+            );
+            let kernel = BlockQuantizedSwiGluFactory::default()
+                .build(&make_node(OP_SWIGLU, attrs))
+                .unwrap();
+            let gate = rand_packed(format, k, ff, 72);
+            let up = rand_packed(format, k, ff, 73);
+            let down = rand_packed(format, ff, n, 74);
+            let shape = |k: usize, n| [n, k.div_ceil(format.qk()), bytes];
+            let stride = |s: [usize; 3]| [(s[1] * bytes) as i64, bytes as i64, 1];
+            let gs = shape(k, ff);
+            let ds = shape(ff, n);
+            let gstr = stride(gs);
+            let dstr = stride(ds);
+            pool.install(|| {
+                for rows in [16, 17, 33] {
+                    let x = rand_f32(rows * k, 75);
+                    let xs = [rows, k];
+                    let xstr = [k as i64, 1];
+                    let inputs = [
+                        test_view(&x, &xs, &xstr),
+                        test_view(&gate, &gs, &gstr),
+                        test_view(&up, &gs, &gstr),
+                        test_view(&down, &ds, &dstr),
+                    ];
+                    let run = |workspace, pad: usize| {
+                        let mut y = vec![42.; rows * (n + pad)];
+                        kernel
+                            .execute_impl(
+                                &inputs,
+                                &mut [mut_f32(&mut y, &[rows, n], &[(n + pad) as i64, 1])],
+                                workspace,
+                            )
+                            .unwrap();
+                        y.chunks_exact(n + pad)
+                            .flat_map(|row| {
+                                assert!(row[n..].iter().all(|&v| v == 42.));
+                                row[..n].iter().map(|v| v.to_bits())
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let len = kernel.workspace_for_rows(rows).unwrap().bytes();
+                    let mut backing = vec![f32::NAN; len.div_ceil(4) + 1];
+                    let ws = WorkspaceView::new(
+                        nxrt_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                        len,
+                    );
+                    let expected = run(None, 0);
+                    assert_eq!(expected, run(Some(ws), 0));
+                    let staging = &backing[rows * ff..];
+                    let width = 4 * k.max(ff);
+                    let borrowed = (rows * n / width).min(2) * width;
+                    assert!(staging[..borrowed].iter().all(|v| v.is_finite()));
+                    assert!(staging[borrowed..].iter().all(|v| v.is_nan()));
+                    if borrowed == 2 * width {
+                        assert!(staging[..borrowed].iter().any(|&v| v != 0.));
+                    }
+                    assert_eq!(expected, run(Some(ws), 1));
+                    assert!(backing.last().unwrap().is_nan());
+                }
+            });
         }
     }
 
