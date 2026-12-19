@@ -159,12 +159,15 @@ pub(super) fn retry(
     Some(candidate)
 }
 
-pub(super) fn tile_owner(placement: &Placement) -> Option<usize> {
+pub(super) fn tile_owner(config: &Config, placement: &Placement) -> Option<usize> {
     let &[i] = placement.decode_only.as_slice() else {
         return None;
     };
+    // Weighted workloads search only the full guard. Ordinary split
+    // shortlists own their own trials, even when a guard also exists.
+    let guard = config.models.get(i)?.weighted_guard();
     (placement.recovery.is_none()
-        && placement.decode_guard.is_none()
+        && placement.decode_guard.is_some() == guard
         && placement.tile_rows.is_empty()
         && placement.cuts.is_empty())
     .then_some(i)
@@ -175,7 +178,7 @@ pub(super) fn tile_candidates(
     placement: &Placement,
     ready: &[Ready],
 ) -> anyhow::Result<Vec<Placement>> {
-    let Some(i) = tile_owner(placement) else {
+    let Some(i) = tile_owner(config, placement) else {
         return Ok(vec![]);
     };
     let entry = &ready[i];

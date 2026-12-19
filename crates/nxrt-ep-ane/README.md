@@ -1284,6 +1284,18 @@ The shared residency budget counts the bank and its setup cost once.
 Decode savings retain their original per-step estimate. This pricing
 applies both to full prefill and to individual prefix cuts.
 
+To search widths for a weighted guard, set `ane_tile_search_max` on
+the guarded model to a multiple of 32 such as 480. Omit
+`ane_tile_candidates` and `split_probes`. The EP proposes widths
+at launch or padding changes across the prompt lengths, including exact
+single-launch widths. Each width competes for the same fleet budget
+using the configured request frequencies. The probe measures up to
+`ane_tile_probes` additional widths (default one, minimum one) with
+strictly higher estimated fleet savings. Each can propose its own cuts.
+For one whole reference, one guard, one extra width and two cuts per
+width, set `max_candidates` to at least seven. The baseline remains
+eligible even if every proposed width fails on the device.
+
 On reopening a guard, the longest approved prompt determines the
 available banks. Lengths assigned to whole Drift still count toward
 request volume and contribute zero ANE savings. If a cut loses funding,

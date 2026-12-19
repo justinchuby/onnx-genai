@@ -27,6 +27,42 @@ impl Profile {
 }
 
 impl Profile {
+    /// Widths at which at least one prefill can improve its launch count
+    /// or padding. A shared residency planner can score each width across
+    /// all owners before deciding which alternatives warrant device trials.
+    pub fn workload_tile_candidates(
+        self,
+        lengths: &[NonZeroUsize],
+        max_rows: NonZeroUsize,
+    ) -> Result<Vec<NonZeroUsize>> {
+        self.validate()?;
+        Self::validate_prefill_tile_limit(max_rows)?;
+        let Some(&anchor) = lengths.iter().max() else {
+            return Ok(vec![]);
+        };
+        if self.min_rows.get() == 1
+            || lengths
+                .iter()
+                .any(|n| n.get() < 2 || n.get() > i32::MAX as usize)
+        {
+            return Err(error(
+                "tile search requires a prefill-only profile and multi-token prompts within the signed 32-bit row limit",
+            ));
+        }
+        let mut caps = std::collections::BTreeSet::new();
+        let limit = max_rows
+            .get()
+            .min(anchor.get().next_multiple_of(TILE_GROUP));
+        for rows in lengths {
+            tiles::workload_caps(rows.get(), limit, &mut caps);
+        }
+        Ok(caps
+            .into_iter()
+            .filter_map(NonZeroUsize::new)
+            .filter(|&width| width != self.tile_rows)
+            .collect())
+    }
+
     /// Propose one additional prefill bank for a distribution of prompt lengths.
     /// Keep the baseline estimated savings for each prompt before maximizing
     /// total savings. Repeated lengths carry their observed frequency.
@@ -39,20 +75,10 @@ impl Profile {
         lengths: &[NonZeroUsize],
         max_rows: NonZeroUsize,
     ) -> Result<Option<NonZeroUsize>> {
-        self.validate()?;
-        Self::validate_prefill_tile_limit(max_rows)?;
+        let caps = self.workload_tile_candidates(lengths, max_rows)?;
         let Some(&anchor) = lengths.iter().max() else {
             return Ok(None);
         };
-        if self.min_rows.get() == 1
-            || lengths
-                .iter()
-                .any(|n| n.get() < 2 || n.get() > i32::MAX as usize)
-        {
-            return Err(error(
-                "tile search requires a prefill-only profile and multi-token prompts within the signed 32-bit row limit",
-            ));
-        }
         let mut regions: Vec<_> = graph
             .nodes()
             .iter()
@@ -65,13 +91,6 @@ impl Profile {
             .collect();
         if regions.is_empty() {
             return Ok(None);
-        }
-        let mut caps = std::collections::BTreeSet::new();
-        let limit = max_rows
-            .get()
-            .min(anchor.get().next_multiple_of(TILE_GROUP));
-        for rows in lengths {
-            tiles::workload_caps(rows.get(), limit, &mut caps);
         }
         let mut score = |tile_rows, saved: &mut [f64]| {
             let profile = Self { tile_rows, ..self };
@@ -92,8 +111,7 @@ impl Profile {
         let mut trial = vec![0.; lengths.len()];
         let mut best = baseline.iter().sum::<f64>();
         let mut choice = None;
-        for cap in caps {
-            let width = NonZeroUsize::new(cap).unwrap();
+        for width in caps {
             score(width, &mut trial);
             let saved = trial.iter().sum::<f64>();
             if saved > best && trial.iter().zip(&baseline).all(|(a, b)| a >= b) {
@@ -603,6 +621,13 @@ mod tests {
         let cap = nz(480);
         let long = nz(460);
         let short = nz(63);
+        let widths = p.workload_tile_candidates(&[short, long], cap)?;
+        assert!(widths.contains(&short) && widths.contains(&long) && widths.contains(&nz(160)));
+        assert!(!widths.contains(&p.tile_rows));
+        assert_eq!(
+            widths,
+            p.workload_tile_candidates(&[long, short, long], cap)?
+        );
         assert_eq!(p.workload_prefill_tile(&graph, &[long], cap)?, Some(long));
         // Three launches at width 160 trade 20 extra rows on the long
         // prompt for 64 fewer rows on the short one.
