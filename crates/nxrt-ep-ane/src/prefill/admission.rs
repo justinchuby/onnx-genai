@@ -31,13 +31,20 @@ impl Profile {
                 continue;
             };
             let mut shapes = vec![vec![rows.get(), depth]];
-            for id in node.inputs()[1..node.inputs().len().min(4)]
-                .iter()
-                .flatten()
-            {
-                if let Some(weight) = g.initializer(*id) {
-                    shapes.push(weight.dims().to_vec())
-                }
+            // Preserve optional bias positions in interleaved multi-projections.
+            for slot in &node.inputs()[1..] {
+                shapes.push(
+                    slot.and_then(|id| {
+                        g.initializer(id).map(|w| w.dims().to_vec()).or_else(|| {
+                            g.value(id)
+                                .shape()
+                                .iter()
+                                .map(|dim| dim.as_static())
+                                .collect::<Option<Vec<_>>>()
+                        })
+                    })
+                    .unwrap_or_default(),
+                );
             }
             let Some(mut region) = Region::parse(node, &shapes) else {
                 continue;
