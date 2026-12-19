@@ -13,6 +13,8 @@ use super::past_state::NativePastMap;
 /// tensor copies or buffer re-imports.
 pub(crate) struct NativeSlotState {
     past: NativePastMap,
+    // Acquired on first execution, after the empty admission snapshot.
+    cpu_kv: Option<super::DecodeCpuKvState>,
     current_len: usize,
     kv_dirty_rows: usize,
     active: bool,
@@ -22,6 +24,7 @@ impl NativeSlotState {
     pub(crate) fn empty() -> Self {
         Self {
             past: NativePastMap::empty(),
+            cpu_kv: None,
             current_len: 0,
             kv_dirty_rows: usize::MAX,
             active: false,
@@ -37,6 +40,7 @@ impl NativeSlotState {
     }
 
     pub(crate) fn assign(&mut self) {
+        self.cpu_kv = None;
         self.past = NativePastMap::empty();
         self.current_len = 0;
         self.kv_dirty_rows = usize::MAX;
@@ -44,6 +48,7 @@ impl NativeSlotState {
     }
 
     pub(crate) fn deactivate(&mut self) {
+        self.cpu_kv = None;
         self.past = NativePastMap::empty();
         self.current_len = 0;
         self.kv_dirty_rows = usize::MAX;
@@ -61,7 +66,6 @@ impl NativeDecodeSession {
         if self.requested_slot_batch >= 2
             && self.cuda.is_none()
             && self.supports_past_snapshots()
-            && self.cpu_kv.is_none()
             && self.conditioning_identity.is_none()
         {
             self.requested_slot_batch
@@ -90,6 +94,7 @@ impl NativeDecodeSession {
         impl Drop for SlotSwapGuard<'_> {
             fn drop(&mut self) {
                 self.session.release_step_transient_buffers();
+                std::mem::swap(&mut self.session.cpu_kv, &mut self.slot.cpu_kv);
                 std::mem::swap(&mut self.session.past, &mut self.slot.past);
                 std::mem::swap(&mut self.session.current_len, &mut self.slot.current_len);
                 std::mem::swap(
@@ -109,6 +114,16 @@ impl NativeDecodeSession {
         }
 
         self.release_step_transient_buffers();
+        if let Some(template) = &self.cpu_kv
+            && slot.cpu_kv.is_none()
+        {
+            anyhow::ensure!(
+                slot.current_len == 0,
+                "missing CPU KV for a nonempty row; discard this batch and restart the affected request"
+            );
+            slot.cpu_kv = Some(template.empty_slot(&self.session)?);
+        }
+        std::mem::swap(&mut self.cpu_kv, &mut slot.cpu_kv);
         std::mem::swap(&mut self.past, &mut slot.past);
         std::mem::swap(&mut self.current_len, &mut slot.current_len);
         std::mem::swap(&mut self.kv_dirty_rows, &mut slot.kv_dirty_rows);
@@ -125,12 +140,19 @@ impl NativeDecodeSession {
         &self,
         slot: &NativeSlotState,
     ) -> anyhow::Result<NativeSlotState> {
+        // BatchedDecodeSession snapshots at admission, before any forward.
+        // Never silently lose a live in-place cache if that contract changes.
+        anyhow::ensure!(
+            slot.cpu_kv.is_none(),
+            "CPU KV row already materialized; capture its admission baseline before the first forward"
+        );
         slot.past.require_host_completion()?;
         let past = slot
             .past
             .clone_admitted(self.semantic_payload_scope.as_ref())?;
         Ok(NativeSlotState {
             past,
+            cpu_kv: None,
             current_len: slot.current_len,
             kv_dirty_rows: slot.kv_dirty_rows,
             active: slot.active,

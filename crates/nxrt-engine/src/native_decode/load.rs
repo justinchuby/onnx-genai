@@ -1822,7 +1822,7 @@ impl NativeDecodeSession {
         if decoder.requested_slot_batch >= 2
             && !matches!(decoder.has_semantic_node_state(), Ok(false))
         {
-            // Multi-slot continuous batching only swaps `NativePastMap` and
+            // Multi-slot continuous batching swaps `NativePastMap`, CPU KV and
             // sequence cursors; refuse slot batching when the graph holds
             // mutable per-node execution state (e.g. seeded RNGs) or when its
             // node-state inventory cannot be verified.

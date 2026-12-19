@@ -2511,6 +2511,7 @@ name = "nxrt"
 version = "0.1.0-dev.8"
 dependencies = [
  "anyhow",
+ "axum",
  "nxrt-comfyui-config",
  "nxrt-engine",
  "nxrt-kv",
@@ -2520,6 +2521,7 @@ dependencies = [
  "nxrt-preprocess",
  "nxrt-scheduler",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

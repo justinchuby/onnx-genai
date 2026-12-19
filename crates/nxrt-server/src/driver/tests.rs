@@ -2180,12 +2180,10 @@ mod driver_delivery_tests {
         let elapsed = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             route_continuous_events(
-                (0..4)
-                    .map(|id| ContinuousBatchEvent::Token {
-                        handle,
-                        token: token(id),
-                    })
-                    .collect(),
+                (0..4).map(|id| ContinuousBatchEvent::Token {
+                    handle,
+                    token: token(id),
+                }),
                 &mut routes,
                 &mut abandoned,
             );

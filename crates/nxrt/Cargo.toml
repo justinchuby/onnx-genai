@@ -33,5 +33,9 @@ nxrt-preprocess = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

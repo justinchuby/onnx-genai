@@ -947,6 +947,38 @@ impl<'a> ContinuousBatchManager<'a> {
         self.admit_available_rows();
     }
 
+    /// Publish queued admissions before events, moving each item directly to
+    /// the receiver. Call after registering a submit handle for immediate
+    /// completions, or let the next drive_step deliver them.
+    pub fn publish_ready(&mut self, receiver: &mut impl crate::BatchReceiver) {
+        for admission in self.admissions.drain(..) {
+            receiver.admission(admission);
+        }
+        for event in self.events.drain(..) {
+            receiver.event(event);
+        }
+    }
+
+    /// Advance a serving batch once, allowing backfill between calls.
+    /// Admission precedes the forward. When the last row retires, reconcile
+    /// the declared workflow emit even if all results were already delivered.
+    /// On failure retire this manager and fail any outstanding routes. Never
+    /// replay results already published to a consumer.
+    pub fn drive_step(&mut self, receiver: &mut impl crate::BatchReceiver) -> anyhow::Result<()> {
+        self.publish_ready(receiver);
+        self.admit_pending();
+        self.publish_ready(receiver);
+        if self.has_pending_work() {
+            self.step()?;
+            self.publish_ready(receiver);
+        }
+        if self.is_idle() {
+            self.drain()
+                .context("reconcile continuous batch workflow emit after delivery")?;
+        }
+        Ok(())
+    }
+
     /// Drain token/result events emitted by previous `submit` or `step` calls.
     pub fn poll(&mut self) -> Vec<ContinuousBatchEvent> {
         self.events.drain(..).collect()

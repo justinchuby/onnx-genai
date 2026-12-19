@@ -27,7 +27,7 @@ use crate::worker::{
 #[cfg(test)]
 use crate::worker::{WorkerHandle, WorkerPool};
 use crate::world_model::{ProducedWorldOutput, WorldExecutionRequest};
-use nxrt_engine::multimodal::MultimodalInput;
+pub(crate) use nxrt_engine::GenerationMedia;
 
 #[cfg(feature = "native-backend")]
 use super::*;
@@ -242,12 +242,6 @@ pub(crate) enum SpeculativeControlOp {
     Detach {
         kind: nxrt_engine::SpeculativeSidecarKind,
     },
-}
-
-pub(crate) enum GenerationMedia {
-    Tensors(MultimodalInput),
-    #[cfg(feature = "native-backend")]
-    WindowedCpu(Box<nxrt_engine::multimodal::windowed_image::PreparedWindowedChatImage>),
 }
 
 pub(crate) enum DriverCommand {

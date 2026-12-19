@@ -1105,23 +1105,51 @@ impl DecodeCpuKvState {
         Ok(())
     }
 
+    /// Allocate only the bindings of an admitted slot, never the history
+    /// or the high-water capacity of an earlier conversation.
+    pub(super) fn empty_slot(&self, session: &InferenceSession) -> anyhow::Result<Self> {
+        let scope = self.metadata_scope.as_ref();
+        let mut state_metadata = admit_cpu_metadata(
+            scope,
+            Self::container_descriptor_bytes(&self.bindings, &self.pairs, &self.binding_metadata)?,
+        )?;
+        let pairs = self.pairs.clone();
+        let mut bindings = Vec::with_capacity(pairs.len());
+        let mut binding_metadata = Vec::with_capacity(pairs.len());
+        let capacity = self.max_len.min(512);
+        for (binding, pair) in self.bindings.iter().zip(&pairs) {
+            let (empty, grant) = Self::allocate_like(session, binding, pair, capacity, 0, scope)?;
+            bindings.push(empty);
+            binding_metadata.push(grant);
+        }
+        audit_cpu_metadata(
+            &mut state_metadata,
+            Self::container_descriptor_bytes(&bindings, &pairs, &binding_metadata)?,
+        )?;
+        Ok(Self {
+            bindings,
+            pairs,
+            max_len: capacity,
+            logical_len: 0,
+            binding_metadata,
+            state_metadata,
+            metadata_scope: scope.cloned(),
+        })
+    }
+
     /// Re-bind one KV pair at `capacity`, carrying its first `live` rows over.
     fn regrow(
         session: &InferenceSession,
         binding: &mut DeviceIoBinding,
-        (present, past): &(String, String),
+        pair: &(String, String),
         capacity: usize,
         live: usize,
         metadata_scope: Option<&crate::ProcessorAllocationScope>,
     ) -> anyhow::Result<(DeviceIoBinding, Option<crate::ProcessorExternalAdmission>)> {
-        let mut metadata = admit_cpu_metadata(
-            metadata_scope,
-            binding_metadata_bound(past, present, binding.physical_shape().len())?,
-        )?;
         // Staging shapes and the OwnedHostArray byte shape are temporary,
         // separately admitted and retained until their backing is dropped.
         let _scratch = admit_cpu_metadata(metadata_scope, std::mem::size_of::<usize>())?;
-        let physical = binding.physical_shape().to_vec();
+        let physical = binding.physical_shape();
         let dtype = binding.dtype;
         let row_bytes = physical[3] * dtype.byte_size();
         // Both the old binding and owned live-row staging remain funded
@@ -1132,11 +1160,32 @@ impl DecodeCpuKvState {
             live,
             super::NativeSnapshotPurpose::Independent,
         )?);
-        let mut grown_physical = physical;
+        let (mut grown, metadata) =
+            Self::allocate_like(session, binding, pair, capacity, live, metadata_scope)?;
+        for (block, rows) in carried.iter().enumerate() {
+            grown.write_bytes(block_offset(block, capacity, row_bytes), rows)?;
+        }
+        Ok((grown, metadata))
+    }
+
+    fn allocate_like(
+        session: &InferenceSession,
+        binding: &DeviceIoBinding,
+        (present, past): &(String, String),
+        capacity: usize,
+        live: usize,
+        metadata_scope: Option<&crate::ProcessorAllocationScope>,
+    ) -> anyhow::Result<(DeviceIoBinding, Option<crate::ProcessorExternalAdmission>)> {
+        let mut metadata = admit_cpu_metadata(
+            metadata_scope,
+            binding_metadata_bound(past, present, binding.physical_shape().len())?,
+        )?;
+        let dtype = binding.dtype;
+        let mut grown_physical = binding.physical_shape().to_vec();
         grown_physical[2] = capacity;
         let mut logical = grown_physical.clone();
         logical[2] = live;
-        let mut grown = if binding.fixed_physical_strides() {
+        let grown = if binding.fixed_physical_strides() {
             session.allocate_device_binding_fixed_strides(
                 past.clone(),
                 present.clone(),
@@ -1153,9 +1202,6 @@ impl DecodeCpuKvState {
                 logical,
             )?
         };
-        for (block, rows) in carried.iter().enumerate() {
-            grown.write_bytes(block_offset(block, capacity, row_bytes), rows)?;
-        }
         audit_cpu_metadata(
             &mut metadata,
             grown

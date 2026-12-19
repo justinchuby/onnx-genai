@@ -523,9 +523,13 @@ pub(super) fn run_static_batch_until_idle(
         }
 
         cancel_abandoned_pending_admissions(&mut manager, &mut routes);
-        manager.admit_pending();
-        route_continuous_admissions(manager.poll_admissions(), &mut routes);
-        if let Err(err) = manager.step() {
+        if let Err(err) = manager.drive_step(&mut BatchRoutes {
+            routes: &mut routes,
+            abandoned: &mut abandoned,
+        }) {
+            if routes.is_empty() {
+                tracing::error!(error = %format!("{err:#}"), steps = manager.occupancy().steps, "continuous batch failed after route retirement");
+            }
             let mut failure = DriverFailure::from_engine_error(&err);
             failure.message = format!("continuous batch generation failed: {err:#}");
             for (_, mut route) in routes.drain() {
@@ -540,28 +544,8 @@ pub(super) fn run_static_batch_until_idle(
             reported_occupancy = publish_batch_occupancy(manager.occupancy(), reported_occupancy);
             break;
         }
-        route_continuous_admissions(manager.poll_admissions(), &mut routes);
-        route_continuous_events(manager.poll(), &mut routes, &mut abandoned);
         reported_occupancy = publish_batch_occupancy(manager.occupancy(), reported_occupancy);
         if manager.is_idle() {
-            // Ending the batch's declared pass is what reconciles its emit with
-            // the tokens its executor committed, row by row. Doing it here
-            // rather than dropping the manager is what keeps that check on the
-            // path this server actually takes.
-            //
-            // The failure is *logged*, not routed: by the time the batch is
-            // idle every route has been removed by the terminal event that
-            // retired it, so there is nobody left to tell. What the log says is
-            // that the tokens this batch already delivered are not the tokens
-            // its declared workflow published — which is an operator-facing
-            // fact about the build, not a per-request error.
-            if let Err(err) = manager.drain() {
-                tracing::error!(
-                    error = %format!("{err:#}"),
-                    steps = reported_occupancy.steps,
-                    "the continuous batch's declared emit disagrees with the tokens its                      executor committed"
-                );
-            }
             break;
         }
     }
@@ -749,8 +733,7 @@ pub(super) fn submit_to_continuous_manager(
                     metrics: GenerationMetrics::start(),
                 },
             );
-            route_continuous_admissions(manager.poll_admissions(), routes);
-            route_continuous_events(manager.poll(), routes, abandoned);
+            manager.publish_ready(&mut BatchRoutes { routes, abandoned });
         }
         Err(err) => {
             crate::metrics::generation_queue_cancelled();
@@ -761,8 +744,23 @@ pub(super) fn submit_to_continuous_manager(
     }
 }
 
+struct BatchRoutes<'a> {
+    routes: &'a mut HashMap<usize, DriverRoute>,
+    abandoned: &'a mut HashMap<usize, DriverRoute>,
+}
+
+impl nxrt_engine::BatchReceiver for BatchRoutes<'_> {
+    fn admission(&mut self, admission: ContinuousBatchAdmission) {
+        route_continuous_admissions([admission], self.routes);
+    }
+
+    fn event(&mut self, event: ContinuousBatchEvent) {
+        route_continuous_events([event], self.routes, self.abandoned);
+    }
+}
+
 pub(super) fn route_continuous_admissions(
-    admissions: Vec<ContinuousBatchAdmission>,
+    admissions: impl IntoIterator<Item = ContinuousBatchAdmission>,
     routes: &mut HashMap<usize, DriverRoute>,
 ) {
     for admission in admissions {
@@ -812,7 +810,7 @@ pub(super) fn cancel_abandoned_pending_admissions(
 }
 
 pub(super) fn route_continuous_events(
-    events: Vec<ContinuousBatchEvent>,
+    events: impl IntoIterator<Item = ContinuousBatchEvent>,
     routes: &mut HashMap<usize, DriverRoute>,
     abandoned: &mut HashMap<usize, DriverRoute>,
 ) {
@@ -1573,38 +1571,6 @@ pub(super) fn run_generation(
         permit,
     } = pending;
     let metrics = GenerationMetrics::start();
-    #[cfg(feature = "native-backend")]
-    let (tensors, windowed) = match input {
-        Some(GenerationMedia::Tensors(input)) => (Some(input), None),
-        Some(GenerationMedia::WindowedCpu(input)) => (None, Some(input)),
-        None => (None, None),
-    };
-    #[cfg(not(feature = "native-backend"))]
-    let tensors = input.map(|GenerationMedia::Tensors(input)| input);
-    let bound = match tensors
-        .map(|input| {
-            input.bind(
-                PipelineGenerateRequest::new(request.clone())
-                    .with_tool_call_policy(tool_call_policy.clone()),
-            )
-        })
-        .transpose()
-    {
-        Ok(bound) => bound,
-        Err(error) => {
-            let failure = DriverFailure::internal(format!("{error:#}"));
-            publish_slot_completion(engine, completion);
-            drop(permit);
-            let _ = admission.send(Err(failure.clone()));
-            let _ = events.try_send(DriverEvent::Error(failure));
-            return;
-        }
-    };
-    // Tensor-bound requests keep their declared workflow transaction. Plain
-    // Native streams select a committed decoder cursor explicitly below.
-    let _ = delivery_mode; // Also consumed by reference-only feature builds.
-    let generation_control = generation_control_for_events(&events);
-    let bound = bound.map(|request| request.with_generation_control(generation_control.clone()));
     let mut admission = Some(admission);
     let metrics = std::sync::Arc::new(std::sync::Mutex::new(metrics));
     let mut callback = |token: GenerateToken| -> anyhow::Result<()> {
@@ -1614,111 +1580,40 @@ pub(super) fn run_generation(
             .token();
         deliver_event(&events, DriverEvent::Token(token))
     };
-    let result = 'execute: {
-        let mut admitted = || {
-            if let Some(sender) = admission.take() {
-                let _ = sender.send(Ok(()));
-            }
-        };
-        #[cfg(feature = "native-backend")]
-        if let Some(image) = windowed {
-            break 'execute if session_id.is_some() || tool_call_policy.observes_output() {
-                Err(anyhow::anyhow!(
-                    "windowed CPU image generation is stateless and has no tool-call execution contract; remove the session and tool options"
-                ))
-            } else {
-                engine.generate_prepared_windowed_cpu(
-                    *image,
-                    request.options,
-                    Some(generation_control),
-                    Some(&mut admitted),
-                    Some(&mut callback),
-                )
-            };
+    let mut admitted = || {
+        if let Some(sender) = admission.take() {
+            let _ = sender.send(Ok(()));
         }
-        break 'execute match (bound, session_id) {
-            // A request carrying tensors is still a request in a conversation.
-            // Dropping the session here would lose every `scope: session` cell
-            // the package declares — silently, since the generation still
-            // succeeds — which is exactly the multimodal multi-turn case
-            // sessions were opened up for.
-            (Some(bound), session) => {
-                let bound = match session {
-                    Some(session) => bound.with_session_id(session.to_string()),
-                    None => bound,
-                };
-                #[cfg(feature = "native-backend")]
-                {
-                    if matches!(delivery_mode, GenerationDelivery::Streaming) {
-                        // The bound request retains the cancellation control.
-                        // Drop its other owner before the runtime converts it
-                        // into the exclusive committed-stream authority.
-                        drop(generation_control);
-                        engine.generate_with_pipeline_stream_callbacks(
-                            bound,
-                            Some(&mut admitted),
-                            Some(&mut callback),
-                            &mut NativeBatchSink {
-                                events: events.clone(),
-                                metrics: metrics.clone(),
-                            },
-                        )
-                    } else {
-                        engine.generate_with_pipeline_callbacks(
-                            bound,
-                            Some(&mut admitted),
-                            Some(&mut callback),
-                        )
-                    }
-                }
-                #[cfg(not(feature = "native-backend"))]
-                {
-                    engine.generate_with_pipeline_callbacks(
-                        bound,
-                        Some(&mut admitted),
-                        Some(&mut callback),
-                    )
-                }
-            }
-            #[cfg(feature = "native-backend")]
-            (None, session)
-                if matches!(delivery_mode, GenerationDelivery::Streaming)
-                    && engine.has_native_decode_session() =>
-            {
-                generation_control
-                    .into_streaming()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|authority| {
-                        engine.generate_committed_batches_with_tool_policy_sink(
-                            session,
-                            request,
-                            tool_call_policy,
-                            authority,
-                            Some(&mut admitted),
-                            &mut NativeBatchSink {
-                                events: events.clone(),
-                                metrics: metrics.clone(),
-                            },
-                        )
-                    })
-            }
-            (None, Some(session_id)) => engine.generate_in_session_with_tool_policy_callbacks(
-                session_id,
-                request,
-                tool_call_policy,
-                Some(generation_control),
-                Some(&mut admitted),
-                Some(&mut callback),
-            ),
-            (None, None) => engine.generate_with_tool_policy_callbacks(
-                request,
-                tool_call_policy,
-                Some(generation_control),
-                Some(&mut admitted),
-                Some(&mut callback),
-            ),
-        };
     };
+    #[cfg(feature = "native-backend")]
+    let mut sink =
+        matches!(delivery_mode, GenerationDelivery::Streaming).then(|| NativeBatchSink {
+            events: events.clone(),
+            metrics: metrics.clone(),
+        });
+    #[cfg(feature = "native-backend")]
+    let stream = sink
+        .as_mut()
+        .map(|s| s as &mut dyn nxrt_engine::TokenBatchSink);
+    #[cfg(not(feature = "native-backend"))]
+    let stream = {
+        let _ = delivery_mode;
+        None
+    };
+    let result = engine.serve(
+        nxrt_engine::ServingRequest {
+            request,
+            session_id,
+            media: input,
+            tool_call_policy,
+            control: generation_control_for_events(&events),
+        },
+        nxrt_engine::ServingCallbacks {
+            admitted: Some(&mut admitted),
+            token: Some(&mut callback),
+            stream,
+        },
+    );
     // Commit the readable owner state before any terminal channel can wake a client.
     publish_slot_completion(engine, completion);
     // The engine has committed whatever this turn wrote to the session, so the

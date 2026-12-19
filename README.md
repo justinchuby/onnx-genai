@@ -206,6 +206,8 @@ hard process RSS ceiling.
 
 ## Documentation and development
 
+Build a [custom Rust server](docs/RUST_SERVING.md) with the same generation and continuous batching APIs as `nxrt-server`.
+
 Start with the [documentation index](docs/README.md). Design documents can
 include proposed work; use implementation notes, tests, and dated validation
 records to establish what a particular revision supports.
