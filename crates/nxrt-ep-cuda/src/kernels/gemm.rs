@@ -120,6 +120,7 @@ impl KernelFactory for GemmFactory {
                 .local_opset()
                 .is_some_and(|version| version >= ND_GEMM_OPSET),
             bias_metadata: Mutex::new(BroadcastMetadataCache::new(self.runtime.clone())),
+            warm: Mutex::new(GemmWarmState::default()),
         }))
     }
 }
@@ -134,6 +135,29 @@ pub struct GemmKernel {
     trans_b: bool,
     nd: bool,
     bias_metadata: Mutex<BroadcastMetadataCache>,
+    warm: Mutex<GemmWarmState>,
+}
+
+/// Most-recently-used cuBLASLt plans of the plain (non-batched) GEMM path,
+/// e.g. one per prefill and decode shape, and proof that the last call at a
+/// signature ran without per-call planning or N-D bias metadata.
+#[derive(Debug, Default)]
+struct GemmWarmState {
+    /// Planned with the same heuristic inputs as [`blas::governed_gemm_ex`]
+    /// (typed-minimum alignment, [`blas::WORKSPACE_BYTES`]), so reusing one
+    /// selects the algorithm a per-call plan would.
+    plans: Vec<blas::GemmExPlan>,
+    capture_ready: Option<GemmSignature>,
+}
+
+const GEMM_PLAN_CACHE_CAP: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GemmSignature {
+    a: Vec<usize>,
+    b: Vec<usize>,
+    c: Option<Vec<usize>>,
+    y: Vec<usize>,
 }
 
 /// Resolved `Gemm` problem geometry and the cuBLASLt leading dims / transpose
@@ -329,6 +353,25 @@ impl GemmKernel {
         if g.elements == 0 {
             return Ok(());
         }
+        let capturing = self.runtime.is_capturing()?;
+        let signature = GemmSignature {
+            a: a.shape.to_vec(),
+            b: b.shape.to_vec(),
+            c: bias_plan.map(|c| c.shape.to_vec()),
+            y: y_shape.to_vec(),
+        };
+        let mut warm = self.warm.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "cuda_ep Gemm: warm-state lock was poisoned; recreate the execution session".into(),
+            )
+        })?;
+        let warmed = warm.capture_ready.take();
+        if capturing && warmed.as_ref() != Some(&signature) {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep Gemm: A {:?} B {:?} C {:?} Y {:?} was not warmed before CUDA graph capture; abort capture and execute this signature eagerly first",
+                signature.a, signature.b, signature.c, signature.y
+            )));
+        }
         let bias = bias_plan.filter(|_| self.beta != 0.0);
         let y_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
         if g.k == 0 {
@@ -338,10 +381,11 @@ impl GemmKernel {
         let a_ptr = cuptr(a.data_ptr::<u8>() as *const c_void);
         let b_ptr = cuptr(b.data_ptr::<u8>() as *const c_void);
 
+        let batched = g.batch > 1 && g.transposes_a_storage();
         // SAFETY: The executor provides distinct dense device buffers covering
         // the validated shapes and the live workspace on this stream.
         unsafe {
-            if g.batch > 1 && g.transposes_a_storage() {
+            if batched {
                 let params = self.batched_params(g, a_ptr, b_ptr, y_ptr);
                 blas::governed_strided_batched_gemm(
                     self.runtime.blas(),
@@ -353,16 +397,77 @@ impl GemmKernel {
                 )?;
             } else {
                 let params = self.single_params(g, a.shape.len(), a_ptr, b_ptr, y_ptr);
-                blas::governed_gemm_ex(
+                match warm.plans.iter().position(|plan| plan.supports(&params)) {
+                    Some(0) => {}
+                    Some(index) => {
+                        let plan = warm.plans.remove(index);
+                        warm.plans.insert(0, plan);
+                    }
+                    None => {
+                        if capturing {
+                            return Err(EpError::KernelFailed(
+                                "cuda_ep Gemm: no cuBLASLt plan was warmed for this launch before CUDA graph capture; abort capture and execute it eagerly first".into(),
+                            ));
+                        }
+                        // Zero addresses select the typed-minimum alignment that
+                        // `governed_gemm_ex` plans with.
+                        let typed = GemmEx {
+                            a: 0,
+                            b: 0,
+                            c: 0,
+                            ..params
+                        };
+                        let plan = blas::GemmExPlan::plan_aligned_with_workspace(
+                            self.runtime.blas(),
+                            &typed,
+                            blas::WORKSPACE_BYTES,
+                        )?;
+                        if warm.plans.len() == GEMM_PLAN_CACHE_CAP {
+                            // Queued launches may still use the evicted plan's
+                            // host descriptors.
+                            self.runtime.drain_for_unmap()?;
+                            warm.plans.truncate(GEMM_PLAN_CACHE_CAP - 1);
+                        }
+                        warm.plans.insert(0, plan);
+                    }
+                }
+                let plan = &mut warm.plans[0];
+                let required = plan.workspace_bytes();
+                let (scratch, scratch_bytes) = match workspace {
+                    Some(view) if required != 0 => {
+                        if view.bytes() < required {
+                            return Err(EpError::KernelFailed(format!(
+                                "cuda_ep Gemm: governed cuBLASLt workspace requires {required} bytes, supplied {}",
+                                view.bytes()
+                            )));
+                        }
+                        if capturing {
+                            self.runtime.require_registered_workspace_capture(
+                                view,
+                                "Gemm cuBLASLt workspace",
+                            )?;
+                        }
+                        (view.ptr().0 as u64, view.bytes())
+                    }
+                    None if required != 0 => {
+                        return Err(EpError::KernelFailed(format!(
+                            "cuda_ep Gemm: governed cuBLASLt workspace requires {required} bytes, but none was supplied"
+                        )));
+                    }
+                    _ => (0, 0),
+                };
+                plan.launch(
                     self.runtime.blas(),
                     self.runtime.stream_ptr(),
                     &params,
-                    workspace,
-                    "Gemm",
+                    scratch,
+                    scratch_bytes,
                 )?;
             }
         }
 
+        // Only the plain epilogue reads no shape metadata.
+        let mut nd_bias = false;
         if let Some(c) = bias {
             if y_shape.len() == 2 {
                 let (rs, cs) = bias_strides(c.shape, g.rows, g.n)?;
@@ -374,8 +479,15 @@ impl GemmKernel {
             } else if c.numel() == g.n && c.shape.last() == Some(&g.n) {
                 self.apply_bias(y_ptr, c, g.rows, g.n, 0, 1)?;
             } else {
+                nd_bias = true;
                 self.apply_bias_nd(y_ptr, Some(c), y_shape, g.elements, true)?;
             }
+        }
+        if !batched && !nd_bias {
+            warm.capture_ready = Some(signature);
+        }
+        if capturing {
+            return Ok(());
         }
         self.runtime.synchronize()
     }
@@ -552,9 +664,15 @@ impl Kernel for GemmKernel {
     }
 
     fn capture_support(&self) -> nxrt_ep_api::CaptureSupport {
-        nxrt_ep_api::CaptureSupport::unsupported(
-            "Gemm has no warmed capture contract for cuBLASLt and bias metadata; execute eagerly",
-        )
+        match self.warm.lock() {
+            Ok(state) if state.capture_ready.is_some() => nxrt_ep_api::CaptureSupport::Supported,
+            Ok(_) => nxrt_ep_api::CaptureSupport::unsupported(
+                "requires a plain (non-batched) Gemm warmed at the captured shape whose bias, if any, needs no N-D broadcast metadata",
+            ),
+            Err(_) => nxrt_ep_api::CaptureSupport::unsupported(
+                "Gemm capture readiness is unavailable because its state lock was poisoned",
+            ),
+        }
     }
 }
 
@@ -662,6 +780,7 @@ mod tests {
             trans_b: false,
             nd: true,
             bias_metadata: Mutex::new(BroadcastMetadataCache::new(runtime.clone())),
+            warm: Mutex::new(GemmWarmState::default()),
         };
         // K=0 isolates descriptor preparation and the real Gemm empty-product
         // epilogue without cuBLAS workspace/admission obscuring its counters.
@@ -816,7 +935,7 @@ mod tests {
         );
         let decline = kernel.capture_support();
         assert!(!kernel.cuda_graph_compatible());
-        assert!(format!("{decline:?}").contains("execute eagerly"));
+        assert!(format!("{decline:?}").contains("no N-D broadcast metadata"));
         let error = runtime
             .begin_graph_capture(&[&kernel])
             .unwrap_err()
@@ -862,5 +981,151 @@ mod tests {
         ep.wait_for_deferred_releases().unwrap();
         ep.deallocate(bias).unwrap();
         ep.deallocate(output).unwrap();
+    }
+
+    /// A plain 2-D Gemm reuses one cuBLASLt plan per shape, matches the
+    /// per-call `governed_gemm_ex` result bit for bit, and admits CUDA-graph
+    /// capture only after a warm call at the captured shape.
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires CUDA device; enable gpu-tests"
+    )]
+    fn plain_gemm_reuses_planned_cublaslt_and_admits_capture_once_warm() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider};
+
+        let ep =
+            crate::CudaExecutionProvider::new_default().expect("CUDA device must be available");
+        let runtime = ep.runtime();
+        let (k, n) = (2048usize, 32usize);
+        let upload = |values: &[f32]| {
+            let buffer = ep.allocate(values.len() * 4, 256).unwrap();
+            // SAFETY: the live allocation covers `values`.
+            unsafe {
+                runtime
+                    .htod(
+                        std::slice::from_raw_parts(values.as_ptr().cast(), values.len() * 4),
+                        cuptr(buffer.as_ptr()),
+                    )
+                    .unwrap();
+            }
+            buffer
+        };
+        let a = upload(
+            &(0..64 * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 64.0)
+                .collect::<Vec<_>>(),
+        );
+        let b = upload(
+            &(0..n * k)
+                .map(|i| ((i * 53 % 97) as f32 - 48.0) / 128.0)
+                .collect::<Vec<_>>(),
+        );
+        let c = upload(&(0..n).map(|i| i as f32 / 8.0).collect::<Vec<_>>());
+        let y = ep.allocate(64 * n * 4, 256).unwrap();
+        let reference = ep.allocate(64 * n * 4, 256).unwrap();
+        let workspace = ep.allocate(blas::WORKSPACE_BYTES, 256).unwrap();
+        let workspace_view = WorkspaceView::new(
+            DevicePtrMut(workspace.as_ptr().cast_mut()),
+            blas::WORKSPACE_BYTES,
+        );
+        let kernel = GemmKernel {
+            runtime: runtime.clone(),
+            alpha: 1.,
+            beta: 1.,
+            trans_a: false,
+            trans_b: true,
+            nd: false,
+            bias_metadata: Mutex::new(BroadcastMetadataCache::new(runtime.clone())),
+            warm: Mutex::new(GemmWarmState::default()),
+        };
+        let read = |buffer: &nxrt_ep_api::DeviceBuffer, rows: usize| {
+            let mut bytes = vec![0u8; rows * n * 4];
+            // SAFETY: the live buffer covers `rows * n` f32 values.
+            unsafe { runtime.dtoh(&mut bytes, cuptr(buffer.as_ptr())).unwrap() };
+            bytes
+        };
+        let run = |rows: usize| {
+            let (a_shape, b_shape, c_shape, y_shape) = ([rows, k], [n, k], [n], [rows, n]);
+            let (a_strides, b_strides, c_strides, y_strides) =
+                ([k as i64, 1], [k as i64, 1], [1i64], [n as i64, 1]);
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(a.as_ptr()),
+                    DataType::Float32,
+                    &a_shape,
+                    &a_strides,
+                    ep.device_id(),
+                ),
+                TensorView::new(
+                    DevicePtr(b.as_ptr()),
+                    DataType::Float32,
+                    &b_shape,
+                    &b_strides,
+                    ep.device_id(),
+                ),
+                TensorView::new(
+                    DevicePtr(c.as_ptr()),
+                    DataType::Float32,
+                    &c_shape,
+                    &c_strides,
+                    ep.device_id(),
+                ),
+            ];
+            let mut outputs = [TensorMut::new(
+                DevicePtrMut(y.as_ptr().cast_mut()),
+                DataType::Float32,
+                &y_shape,
+                &y_strides,
+                ep.device_id(),
+            )];
+            kernel
+                .run(&inputs, &mut outputs, Some(workspace_view))
+                .unwrap();
+            // The per-call path this kernel used before planning was cached.
+            let g = kernel.geometry(&a_shape, &b_shape).unwrap();
+            let params = kernel.single_params(
+                g,
+                2,
+                cuptr(a.as_ptr()),
+                cuptr(b.as_ptr()),
+                cuptr(reference.as_ptr()),
+            );
+            // SAFETY: A/B/reference cover the validated shapes; the workspace is live.
+            unsafe {
+                blas::governed_gemm_ex(
+                    runtime.blas(),
+                    runtime.stream_ptr(),
+                    &params,
+                    Some(workspace_view),
+                    "test",
+                )
+                .unwrap();
+            }
+            kernel
+                .apply_bias(cuptr(reference.as_ptr()), &inputs[2], rows, n, 0, 1)
+                .unwrap();
+            assert!(
+                read(&y, rows) == read(&reference, rows),
+                "rows={rows}: planned and per-call cuBLASLt results differ"
+            );
+        };
+
+        assert!(!kernel.capture_support().is_supported());
+        run(1);
+        assert!(kernel.capture_support().is_supported());
+        run(64);
+        run(1);
+        run(64);
+        assert_eq!(
+            kernel.warm.lock().unwrap().plans.len(),
+            2,
+            "alternating shapes must reuse their plans"
+        );
+        assert!(kernel.capture_support().is_supported());
+
+        for buffer in [a, b, c, y, reference, workspace] {
+            ep.deallocate(buffer).unwrap();
+        }
     }
 }
