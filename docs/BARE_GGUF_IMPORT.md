@@ -111,7 +111,9 @@ admitted decoder and projector sources. It accepts one encoded still-image
 prefill with caller-tokenized text and its image delimiters, then text-only
 appends. The decoder's own embedded `tokenizer.chat_template` must render one
 typed image as a literal opener, placeholder and closer, all distinct special
-tokens in its tokenizer. A companion config cannot supply or override these
+tokens in its tokenizer. The complete image probe must contain this triple
+exactly once at the image boundary, and the text control must contain none of
+those tokens. A companion config cannot supply or override these
 roles. Remove the placeholder, keeping the opener and closer immediately around
 the feature insertion. Text-only appends must not contain any of the three
 image tokens. This checks token placement, not how the caller rendered the

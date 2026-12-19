@@ -419,6 +419,17 @@ fn windowed_image_requires_an_unambiguous_decoder_owned_template() {
                 Some(IMAGE_TEMPLATE.replace("c<image>d", "[EOS]<image>d")),
                 "collides with a different decoder token role",
             ),
+            (
+                Some(format!("<image>{IMAGE_TEMPLATE}")),
+                "reserved image token ID 7 in the empty text control",
+            ),
+            (
+                Some(
+                    "{% for part in messages[0].content %}{% if loop.length == 3 and loop.index == 2 %}c<image>d{% endif %}{{ part.text }}{% endfor %}"
+                        .into(),
+                ),
+                "only for a typed image, not the empty text control",
+            ),
         ] {
             let decoder =
                 fixture.qwen2vl_container_with_template(Some(&SECTIONS), template.as_deref());

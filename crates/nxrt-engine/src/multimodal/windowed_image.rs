@@ -71,11 +71,17 @@ impl ImagePromptTokens {
                 .and_then(|id| tokenizer.inner().id_to_token(id)),
         );
         let render = |image| {
-            let mut parts = vec![TemplateContentPart::Text { text: LEFT.into() }];
-            if image {
-                parts.push(TemplateContentPart::Image);
-            }
-            parts.push(TemplateContentPart::Text { text: RIGHT.into() });
+            let parts = vec![
+                TemplateContentPart::Text { text: LEFT.into() },
+                if image {
+                    TemplateContentPart::Image
+                } else {
+                    TemplateContentPart::Text {
+                        text: String::new(),
+                    }
+                },
+                TemplateContentPart::Text { text: RIGHT.into() },
+            ];
             let mut message = ChatMessage::new("user", "");
             message.content = TemplateContent::Parts(parts);
             template.render_with_limited_kwargs(
@@ -94,15 +100,18 @@ impl ImagePromptTokens {
         let (image_before, middle, image_after) = split(&image)?;
         ensure!(
             empty.is_empty() && before == image_before && after == image_after,
-            "decoder tokenizer.chat_template must insert one image span between the probe anchors without changing surrounding text"
+            "decoder tokenizer.chat_template must insert one span only for a typed image, not the empty text control, without changing surrounding text"
         );
-        let tokens = tokenizer.encode_with_options(
-            middle,
-            TokenizationOptions {
-                add_special: false,
-                parse_special: true,
-            },
-        )?;
+        let encode = |text| {
+            tokenizer.encode_with_options(
+                text,
+                TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+        };
+        let tokens = encode(middle)?;
         let &[start, placeholder, end] = tokens.as_slice() else {
             anyhow::bail!(
                 "decoder tokenizer.chat_template must render an image opener, placeholder and closer as three tokens; rendered {} tokens at the image boundary",
@@ -147,6 +156,25 @@ impl ImagePromptTokens {
         ensure!(
             middle == spellings,
             "decoder tokenizer.chat_template must render the three literal special tokens without normalization"
+        );
+        let control_ids = encode(&control).context("tokenize the complete empty text probe")?;
+        if let Some(id) = control_ids.iter().find(|id| tokens.contains(id)) {
+            anyhow::bail!(
+                "decoder tokenizer.chat_template emitted reserved image token ID {id} in the empty text control; keep image tokens inside the typed image slot"
+            );
+        }
+        let image_ids = encode(&image).context("tokenize the complete typed image probe")?;
+        let boundary = image_before.len() + LEFT.len();
+        let left = encode(&image[..boundary])?;
+        let right = encode(&image[boundary + middle.len()..])?;
+        // The text control has no special-token split point, so its ordinary
+        // text can merge across the empty slot. Only the image render must split here.
+        ensure!(
+            image_ids
+                .iter()
+                .eq(left.iter().chain(&tokens).chain(&right))
+                && !left.iter().chain(&right).any(|id| tokens.contains(id)),
+            "decoder tokenizer.chat_template must tokenize as one contiguous image token triple at the proven boundary with no other reserved image tokens"
         );
         Ok(Self {
             start: i64::from(start),
