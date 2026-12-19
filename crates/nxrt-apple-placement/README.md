@@ -35,6 +35,15 @@ dynamic attention. Explicit pipeline cuts, guarded or adaptive prefill
 on those models fail before loading because they need fixed KV sharing.
 Other models in the same search keep their own choices.
 
+For an LFM3 text backbone with attention and short convolutions, omit
+`dynamic_attention` to compare a full prefill split with whole Drift.
+The explicit fixed profile uses the effective context (1 to 131072)
+for full and local KV, preserves the local visibility mask, and carries
+convolution history as separate replacement state. Budget for full
+capacity even on local layers. Keep `dynamic_attention: true` to skip
+the split. This handoff applies to token-only input, without a companion
+model. Layer cuts have separate state and topology requirements.
+
 For example, start with three entries in a serving plan, all with HTTP
 IDs and positive decode steps. Give the third decoder dynamic state.
 Use the same prompt per model across all candidates. Without additional

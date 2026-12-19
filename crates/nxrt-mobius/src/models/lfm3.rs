@@ -211,16 +211,32 @@ enum BoundMixer<'a> {
     ShortConv(&'a ShortConv, Value),
 }
 
+pub(crate) enum CacheProfile {
+    Standard,
+    PreferFixed,
+    FixedWithResiduals,
+}
+
 impl Lfm3 {
-    pub(crate) fn build_with_fixed_kv(
+    pub(crate) fn build_profile(
         &self,
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
-        prefer_fixed_kv: bool,
-    ) -> Result<BuiltModel> {
+        profile: CacheProfile,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
         let context = task.effective_context(self.context);
-        let fixed_kv = prefer_fixed_kv && context > 0 && context <= 131_072;
+        let fixed_kv = !matches!(profile, CacheProfile::Standard)
+            && (1..=131_072).contains(&context)
+            && self
+                .layers
+                .iter()
+                .any(|l| matches!(&l.mixer, Mixer::Attention(_)));
+        if matches!(profile, CacheProfile::FixedWithResiduals) && !fixed_kv {
+            return Err(crate::MobiusError::InvalidArgument(format!(
+                "fixed KV requires an attention layer and context in 1..=131072, got context {context}. Reduce the context or use the standard cache profile"
+            )));
+        }
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("tokens")?;
         let input = match task.sequence_source {
@@ -320,12 +336,7 @@ impl Lfm3 {
             mixers.push(mixer);
         }
         let mut op = graph.ops();
-        let fixed_kv_ctx = if fixed_kv
-            && self
-                .layers
-                .iter()
-                .any(|l| matches!(&l.mixer, Mixer::Attention(_)))
-        {
+        let fixed_kv_ctx = if fixed_kv {
             let super::fixed_attention::Positions {
                 write_start,
                 cache_pos,
@@ -359,6 +370,7 @@ impl Lfm3 {
             SequenceInputKind::InputsEmbeds => input,
         };
         let mut presents = Vec::new();
+        let mut edges = Vec::new();
         let hidden = op.with_scope("model", |op| {
             for (layer_idx, ((layer, mixer), state_group)) in
                 self.layers.iter().zip(mixers).zip(&groups).enumerate()
@@ -407,6 +419,9 @@ impl Lfm3 {
                 })?;
                 presents.extend(state_group.ports.iter().zip(states));
                 hidden = next_hidden;
+                if matches!(profile, CacheProfile::FixedWithResiduals) {
+                    edges.push(hidden.clone());
+                }
             }
             op.with_scope("norm", |op| self.final_norm.forward(op, hidden))
         })?;
@@ -422,6 +437,10 @@ impl Lfm3 {
             };
             self.output.forward(op, logits_hidden)
         })?;
+        let residuals = edges
+            .iter()
+            .map(|edge| graph.check(edge))
+            .collect::<Result<Vec<_>>>()?;
         graph.output("logits", &logits)?;
         graph.output("last_hidden_state", &hidden)?;
         for (p, present) in presents {
@@ -452,14 +471,17 @@ impl Lfm3 {
                 })
                 .collect(),
         );
-        Ok(BuiltModel {
-            graph: graph.finish()?,
-            decoder,
-            source_bindings: self.sources.clone(),
-            input_embedding: self.embedding.binding().clone(),
-            input_vocab: self.vocab,
-            output_vocab: self.vocab,
-            max_sequence_length: context,
-        })
+        Ok((
+            BuiltModel {
+                graph: graph.finish()?,
+                decoder,
+                source_bindings: self.sources.clone(),
+                input_embedding: self.embedding.binding().clone(),
+                input_vocab: self.vocab,
+                output_vocab: self.vocab,
+                max_sequence_length: context,
+            },
+            residuals,
+        ))
     }
 }
